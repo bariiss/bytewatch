@@ -3,28 +3,66 @@
 //! This module knows nothing about the operating system. A platform window
 //! feeds it `Event`s and shows the pixels it renders.
 
+pub mod icon;
 mod layout;
+mod search;
 mod theme;
+mod view;
 
 pub use layout::MIN_SIZE;
 
 use crate::collect::{Notice, Update};
-use crate::gfx::{Align, Canvas, Color, Font, Rect};
-use crate::model::{HISTORY, Model, Rate, Series, SortBy};
+use crate::geo;
+use crate::gfx::{Canvas, Color, Font, Image};
+use crate::model::{AppId, AppTraffic, Connection, Model, Rate, Remote, SortBy};
 use crate::units;
-use layout::{Layout, MARGIN, ROW};
-use theme::Theme;
+use layout::{CONNECTION_ROW, Layout, ROW};
+use search::{Match, Search};
+use std::collections::HashMap;
+use view::{Field, Frame, button_width, website_label};
 
 pub const TITLE: &str = "Bytewatch";
-pub const DEFAULT_SIZE: (f32, f32) = (860.0, 640.0);
+pub const WEBSITE: &str = env!("CARGO_PKG_REPOSITORY");
+pub const DEFAULT_SIZE: (f32, f32) = (880.0, 720.0);
 
-const CLEAR_LABEL: &str = "Show all apps";
-const COLUMNS: [(SortBy, &str); 4] = [
-    (SortBy::Name, "App"),
-    (SortBy::Download, "Download"),
-    (SortBy::Upload, "Upload"),
-    (SortBy::Total, "Session total"),
-];
+const BACK_LABEL: &str = "Back to apps";
+/// Longer than any name or address.
+const LONGEST_QUERY: usize = 100;
+/// What the window shows about the network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    Traffic,
+    Quality,
+}
+
+impl View {
+    const ALL: [Self; 2] = [Self::Traffic, Self::Quality];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Traffic => "Traffic",
+            Self::Quality => "Quality",
+        }
+    }
+
+    fn columns(self) -> [(SortBy, &'static str); 4] {
+        let name = (SortBy::Name, "App");
+        match self {
+            Self::Traffic => [
+                name,
+                (SortBy::Download, "Download"),
+                (SortBy::Upload, "Upload"),
+                (SortBy::Total, "Session total"),
+            ],
+            Self::Quality => [
+                name,
+                (SortBy::Latency, "Latency"),
+                (SortBy::Variation, "Varies by"),
+                (SortBy::Resent, "Sent again"),
+            ],
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {
@@ -34,6 +72,8 @@ pub enum Event {
     /// Positive values move towards the end of the list.
     Scroll(f32),
     Key(Key),
+    /// Typed or pasted.
+    Text(char),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +82,12 @@ pub enum Key {
     Escape,
     Up,
     Down,
+    Enter,
+    Backspace,
+    /// Switches between the views.
+    Tab,
+    /// The system's shortcut for searching.
+    Find,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,32 +96,65 @@ pub enum Response {
     Redraw,
     /// The user pressed the notice button (see `Notice::action`).
     RequestAccess,
+    /// The user wants to see `WEBSITE`.
+    OpenWebsite,
+}
+
+/// Loads and keeps the icons of apps.
+pub struct Icons {
+    load: fn(&str) -> Option<Image>,
+    known: HashMap<String, Option<Image>>,
+}
+
+impl Icons {
+    fn get(&mut self, path: &str) -> Option<&Image> {
+        if !self.known.contains_key(path) {
+            self.known.insert(path.to_owned(), (self.load)(path));
+        }
+        self.known[path].as_ref()
+    }
 }
 
 pub struct App {
     canvas: Canvas,
+    icons: Icons,
     live: Model,
     /// Snapshot shown while paused; measuring continues in `live`.
     frozen: Option<Model>,
     notice: Option<Notice>,
+    view: View,
     sort: SortBy,
     descending: bool,
-    selected: Option<String>,
+    /// App whose chart and connections are shown.
+    selected: Option<AppId>,
+    about: bool,
+    /// Search words for the app list and for the connections of one app.
+    app_query: String,
+    connection_query: String,
+    /// Whether the search field has the keyboard.
+    searching: bool,
     scroll: f32,
     pointer: Option<(f32, f32)>,
     size: (f32, f32),
 }
 
 impl App {
-    pub fn new(font: Font) -> Self {
+    /// `load_icon` finds the icon of a program by its path.
+    pub fn new(font: Font, load_icon: fn(&str) -> Option<Image>) -> Self {
         Self {
             canvas: Canvas::new(font),
+            icons: Icons { load: load_icon, known: HashMap::new() },
             live: Model::default(),
             frozen: None,
             notice: None,
+            view: View::Traffic,
             sort: SortBy::Download,
             descending: true,
             selected: None,
+            about: false,
+            app_query: String::new(),
+            connection_query: String::new(),
+            searching: false,
             scroll: 0.0,
             pointer: None,
             size: DEFAULT_SIZE,
@@ -101,26 +180,95 @@ impl App {
             Event::PointerLeft => self.pointer = None,
             Event::Click(x, y) => return self.click((x, y)),
             Event::Scroll(by) => self.scroll_by(by),
+            Event::Text(c) => self.type_text(c),
+            Event::Key(Key::Space) if self.searching => self.type_text(' '),
             Event::Key(Key::Space) => {
                 self.frozen = if self.frozen.is_some() { None } else { Some(self.live.clone()) };
             }
-            Event::Key(Key::Escape) => self.selected = None,
-            Event::Key(Key::Up) => self.scroll_by(-ROW),
-            Event::Key(Key::Down) => self.scroll_by(ROW),
+            Event::Key(Key::Escape) if self.about => self.about = false,
+            Event::Key(Key::Escape) if self.searching || !self.query().is_empty() => self.clear_search(),
+            Event::Key(Key::Escape) => self.select(None),
+            Event::Key(Key::Tab) => self.show(match self.view {
+                View::Traffic => View::Quality,
+                View::Quality => View::Traffic,
+            }),
+            Event::Key(Key::Backspace) => {
+                self.query_mut().pop();
+                self.scroll = 0.0;
+            }
+            Event::Key(Key::Find) => {
+                self.about = false;
+                self.searching = true;
+            }
+            Event::Key(Key::Enter) => {
+                if self.searching && self.selected.is_none() {
+                    self.open_row(0);
+                }
+            }
+            Event::Key(Key::Up) => self.scroll_by(-self.row_height()),
+            Event::Key(Key::Down) => self.scroll_by(self.row_height()),
         }
         Response::Redraw
     }
 
+    /// Starts each view with the most interesting rows on top.
+    fn show(&mut self, view: View) {
+        self.view = view;
+        self.sort = view.columns()[1].0;
+        self.descending = true;
+        self.scroll = 0.0;
+        self.about = false;
+    }
+
+    fn query(&self) -> &str {
+        if self.selected.is_some() { &self.connection_query } else { &self.app_query }
+    }
+
+    fn query_mut(&mut self) -> &mut String {
+        if self.selected.is_some() { &mut self.connection_query } else { &mut self.app_query }
+    }
+
+    /// Typing anywhere starts a search, so nobody has to aim for the field first.
+    fn type_text(&mut self, c: char) {
+        let query = self.query_mut();
+        if !c.is_control() && query.chars().count() < LONGEST_QUERY {
+            query.push(c);
+            self.searching = true;
+            self.about = false;
+            self.scroll = 0.0;
+        }
+    }
+
+    fn clear_search(&mut self) {
+        self.query_mut().clear();
+        self.searching = false;
+        self.scroll = 0.0;
+    }
+
     fn click(&mut self, at: (f32, f32)) -> Response {
         let layout = self.layout();
-        if let Some(action) = self.notice.and_then(|n| n.action)
+        if self.about {
+            if layout.website_button(self.button_width(website_label())).contains(at) {
+                return Response::OpenWebsite;
+            }
+            self.about = false;
+        } else if layout.about_button().contains(at) {
+            self.about = true;
+        } else if let Some(action) = self.notice.and_then(|n| n.action)
             && layout.footer_button(self.button_width(action)).contains(at)
         {
             return Response::RequestAccess;
-        }
-        if self.selected.is_some() && layout.clear_button(self.button_width(CLEAR_LABEL)).contains(at) {
-            self.selected = None;
-        } else if let Some(&(column, _)) = COLUMNS.iter().find(|(c, _)| layout.column(*c).contains(at)) {
+        } else if let Some(index) = (0..View::ALL.len()).find(|index| layout.tab(*index).contains(at)) {
+            self.show(View::ALL[index]);
+        } else if !self.query().is_empty() && layout.search_clear().contains(at) {
+            self.clear_search();
+        } else if layout.search.contains(at) {
+            self.searching = true;
+        } else if self.selected.is_some() && layout.back_button(self.button_width(BACK_LABEL)).contains(at) {
+            self.select(None);
+        } else if let Some(&(column, _)) =
+            self.view.columns().iter().find(|(c, _)| layout.column(*c).contains(at))
+        {
             if self.sort == column {
                 self.descending = !self.descending;
             } else {
@@ -128,28 +276,95 @@ impl App {
                 self.descending = column != SortBy::Name;
             }
             self.scroll = 0.0;
-        } else if let Some(index) = layout.row_at(at, self.scroll) {
-            let clicked = self
-                .model()
-                .sorted(self.sort, self.descending)
-                .get(index)
-                .map(|(name, _)| (*name).to_owned());
-            // Clicking the selected app again goes back to all apps.
-            if clicked.is_some() {
-                self.selected = if clicked == self.selected { None } else { clicked };
-            }
+        } else if self.selected.is_none()
+            && let Some(index) = layout.row_at(at, self.scroll)
+        {
+            return self.open_row(index);
+        } else if self.searching {
+            self.searching = false;
         } else {
             return Response::Nothing;
         }
         Response::Redraw
     }
 
+    /// Shows the connections of an app in the list. When it was found through a
+    /// connection, the search continues there.
+    fn open_row(&mut self, index: usize) -> Response {
+        let sort = (self.sort, self.descending);
+        let mut rows = found_apps(self.model(), &self.app_query, sort);
+        if index >= rows.len() {
+            return Response::Nothing;
+        }
+        let (id, _, found) = rows.swap_remove(index);
+        let id = id.clone();
+        self.select(Some(id));
+        if let Match::Connection(_, words) = found {
+            self.connection_query = words;
+        }
+        Response::Redraw
+    }
+
+    fn select(&mut self, app: Option<AppId>) {
+        self.selected = app;
+        self.connection_query.clear();
+        self.searching = false;
+        self.scroll = 0.0;
+    }
+
+    fn row_height(&self) -> f32 {
+        if self.selected.is_some() { CONNECTION_ROW } else { ROW }
+    }
+
     fn scroll_by(&mut self, by: f32) {
-        self.scroll = (self.scroll + by).clamp(0.0, self.layout().max_scroll(self.model().apps.len()));
+        let sort = (self.sort, self.descending);
+        let selected = self.selected.as_ref().and_then(|id| self.model().apps.get(id));
+        let count = match selected {
+            Some(app) => found_connections(app, &self.connection_query, sort).len(),
+            None => found_apps(self.model(), &self.app_query, sort).len(),
+        };
+        let end = self.layout().max_scroll(count, self.row_height());
+        self.scroll = (self.scroll + by).clamp(0.0, end);
     }
 
     fn button_width(&self, label: &str) -> f32 {
-        self.canvas.text_width(label, 12.0) + 24.0
+        button_width(&self.canvas, label)
+    }
+
+    pub fn show_about(&mut self) {
+        self.about = true;
+    }
+
+    /// Current speed of everything together.
+    pub fn rate(&self) -> Rate {
+        self.live.overall.rate
+    }
+
+    /// The apps that use the network most right now, ready to print.
+    pub fn busiest(&self, count: usize) -> Vec<String> {
+        let sum = |rate: Rate| rate.rx + rate.tx;
+        let mut apps: Vec<_> = self.live.apps.iter().map(|(id, app)| (sum(app.series.rate), id)).collect();
+        apps.retain(|(rate, _)| *rate >= 1.0);
+        apps.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        apps.into_iter()
+            .take(count)
+            .map(|(rate, id)| format!("{}   {}", id.name, units::rate(rate)))
+            .collect()
+    }
+
+    /// The logo, `size` pixels wide and high.
+    pub fn icon(&mut self, size: usize) -> Image {
+        icon::image(&mut self.canvas, size)
+    }
+
+    /// Both speeds as small black text, for a menu bar.
+    pub fn status_image(&mut self, scale: f32) -> Image {
+        icon::status(&mut self.canvas, self.live.overall.rate, scale)
+    }
+
+    /// Background of the window, for systems that color the title bar.
+    pub fn background(dark: bool) -> Color {
+        if dark { theme::DARK.surface } else { theme::LIGHT.surface }
     }
 
     /// Draws a frame and returns its pixels (0x00RRGGBB, top row first).
@@ -161,301 +376,117 @@ impl App {
         self.canvas.begin(width, height, scale, theme.surface);
 
         let model = self.frozen.as_ref().unwrap_or(&self.live);
-        let selected = self.selected.as_deref().and_then(|name| model.apps.get_key_value(name));
-        let (title, series) = selected.map_or(("All apps", &model.overall), |(n, s)| (n.as_str(), s));
-        let mut frame = Frame { canvas: &mut self.canvas, layout, theme, pointer: self.pointer };
-        frame.header(title, series, selected.is_some(), self.frozen.is_some());
-        frame.chart(series);
-        let rows = model.sorted(self.sort, self.descending);
-        frame.table(&rows, self.sort, self.descending, self.scroll, self.selected.as_deref());
-        frame.footer(self.notice, rows.len());
+        let sort = (self.sort, self.descending);
+        let pointer = self.pointer.filter(|_| !self.about);
+        let mut frame = Frame {
+            canvas: &mut self.canvas,
+            icons: &mut self.icons,
+            layout,
+            theme,
+            view: self.view,
+            pointer,
+        };
+        let selected = self.selected.as_ref().and_then(|id| model.apps.get_key_value(id));
+        let series = selected.map_or(&model.overall, |(_, app)| &app.series);
+        frame.tabs();
+        let paused = self.frozen.is_some();
+        match self.view {
+            View::Traffic => {
+                frame.rates(series);
+                frame.chart(series, paused);
+            }
+            View::Quality => {
+                frame.quality(&series.quality);
+                frame.latency_chart(series, paused);
+            }
+        }
+        if let Some((id, app)) = selected {
+            let text = self.connection_query.as_str();
+            let rows = found_connections(app, text, sort);
+            frame.app_title(id, &app.path);
+            frame.search(&Field { text, hint: "Search connections", active: self.searching });
+            frame.connections(&rows, sort, self.scroll);
+            if rows.is_empty() {
+                nothing_found(&mut frame, text);
+            }
+            let count = count(rows.len(), app.connections.len(), "connection");
+            frame.footer(self.notice, &count, geo::CREDIT);
+        } else {
+            let text = self.app_query.as_str();
+            let rows = found_apps(model, text, sort);
+            frame.search(&Field { text, hint: "Search apps, networks, countries", active: self.searching });
+            frame.apps(&rows, sort, self.scroll);
+            if model.apps.is_empty() {
+                frame.empty_list("No traffic yet", "Apps appear here as soon as they use the network.");
+            } else if rows.is_empty() {
+                nothing_found(&mut frame, text);
+            }
+            let help = match self.view {
+                View::Traffic => "Click an app to see its connections",
+                View::Quality => "Covers TCP connections; UDP does not report its quality",
+            };
+            let count = count(rows.len(), model.apps.len(), "app");
+            frame.footer(self.notice, &count, help);
+        }
         frame.chart_tooltip(series);
+        if self.about {
+            frame.pointer = self.pointer;
+            frame.about();
+        }
         &self.canvas.pixels
     }
 }
 
-/// Chooses which of the two rates a chart line shows.
-type Pick = fn(&Rate) -> f64;
-
-/// Everything needed to draw one frame.
-struct Frame<'a> {
-    canvas: &'a mut Canvas,
-    layout: Layout,
-    theme: Theme,
-    pointer: Option<(f32, f32)>,
+fn found_apps<'a>(
+    model: &'a Model,
+    query: &str,
+    (by, descending): (SortBy, bool),
+) -> Vec<(&'a AppId, &'a AppTraffic, Match)> {
+    let search = Search::new(query);
+    let rows = model.sorted(by, descending).into_iter();
+    rows.filter_map(|(id, app)| Some((id, app, search.app(id, app)?))).collect()
 }
 
-impl Frame<'_> {
-    fn label(&mut self, text: &str, at: (f32, f32), size: f32, color: Color, align: Align) {
-        self.canvas.text(text, at, size, color, align);
-    }
-
-    fn hovers(&self, area: Rect) -> bool {
-        self.pointer.is_some_and(|p| area.contains(p))
-    }
-
-    fn button(&mut self, area: Rect, label: &str) {
-        let fill = if self.hovers(area) { self.theme.grid } else { self.theme.raised };
-        self.canvas.rounded_rect(area, 6.0, fill, 1.0);
-        let center = (area.x + area.w / 2.0, area.y + area.h / 2.0);
-        self.label(label, center, 12.0, self.theme.text, Align::Center);
-    }
-
-    fn header(&mut self, title: &str, series: &Series, filtered: bool, paused: bool) {
-        let t = self.theme;
-        let tiles = [
-            ("Download", t.download, series.rate.rx, series.total.rx),
-            ("Upload", t.upload, series.rate.tx, series.total.tx),
-        ];
-        for (i, (name, color, rate, total)) in tiles.into_iter().enumerate() {
-            let x = MARGIN + i as f32 * 170.0;
-            self.canvas.rounded_rect(Rect::new(x, 22.0, 10.0, 10.0), 3.0, color, 1.0);
-            self.label(name, (x + 16.0, 27.0), 12.0, t.muted, Align::Left);
-            self.label(&units::rate(rate), (x, 53.0), 26.0, t.text, Align::Left);
-            let total = format!("{} this session", units::bytes(total as f64));
-            self.label(&total, (x, 79.0), 12.0, t.muted, Align::Left);
-        }
-
-        let right = self.layout.width - MARGIN;
-        let title = self.canvas.elide(title, 15.0, right - 380.0);
-        self.label(&title, (right, 27.0), 15.0, t.text, Align::Right);
-        if filtered {
-            let width = self.canvas.text_width(CLEAR_LABEL, 12.0) + 24.0;
-            self.button(self.layout.clear_button(width), CLEAR_LABEL);
-        }
-        if paused {
-            let text = "Paused, press Space to resume";
-            self.label(text, (right, 86.0), 12.0, t.text, Align::Right);
-        }
-    }
-
-    fn point(&self, series: &Series, index: usize, value: f64, top: f64) -> (f32, f32) {
-        let plot = self.layout.plot;
-        let age = (series.history.len() - 1 - index) as f32;
-        let x = plot.right() - age / (HISTORY - 1) as f32 * plot.w;
-        (x, plot.bottom() - (value / top) as f32 * plot.h)
-    }
-
-    fn chart(&mut self, series: &Series) {
-        let (t, plot) = (self.theme, self.layout.plot);
-        let step = axis_step(peak(series));
-        let top = step * 2.0;
-        for i in 0..=2u8 {
-            let y = plot.bottom() - f32::from(i) / 2.0 * plot.h;
-            self.canvas.rect(Rect::new(plot.x, y, plot.w, 1.0), t.grid, 1.0);
-            let text = units::axis_rate(step * f64::from(i));
-            self.label(&text, (plot.x - 10.0, y), 11.0, t.muted, Align::Right);
-        }
-        let axis_y = plot.bottom() + 14.0;
-        self.label("2 min ago", (plot.x, axis_y), 11.0, t.muted, Align::Left);
-        self.label("1 min ago", (plot.x + plot.w / 2.0, axis_y), 11.0, t.muted, Align::Center);
-        self.label("now", (plot.right(), axis_y), 11.0, t.muted, Align::Right);
-        if series.history.is_empty() {
-            let center = (plot.x + plot.w / 2.0, plot.y + plot.h / 4.0);
-            self.label("Measuring…", center, 13.0, t.muted, Align::Center);
-            return;
-        }
-
-        let lines: [(Color, Pick); 2] = [(t.upload, |r| r.tx), (t.download, |r| r.rx)];
-        for (color, value) in lines {
-            let points: Vec<_> = series
-                .history
-                .iter()
-                .enumerate()
-                .map(|(i, rate)| self.point(series, i, value(rate), top))
-                .collect();
-            let (first, last) = (points[0], points[points.len() - 1]);
-            let mut area = points.clone();
-            area.extend([(last.0, plot.bottom()), (first.0, plot.bottom())]);
-            self.canvas.polygon(area, color, 0.10);
-            self.canvas.polyline(&points, 2.0, color);
-            self.marker(last, color);
-        }
-    }
-
-    fn marker(&mut self, at: (f32, f32), color: Color) {
-        self.canvas.circle(at, 6.0, self.theme.surface);
-        self.canvas.circle(at, 4.0, color);
-    }
-
-    /// Crosshair and values for the second under the pointer.
-    fn chart_tooltip(&mut self, series: &Series) {
-        let (t, plot) = (self.theme, self.layout.plot);
-        let Some((px, _)) = self.pointer.filter(|p| plot.contains(*p)) else { return };
-        let age = ((plot.right() - px) / plot.w * (HISTORY - 1) as f32).round() as usize;
-        let Some(index) = series.history.len().checked_sub(age + 1) else { return };
-        let rate = series.history[index];
-        let top = axis_step(peak(series)) * 2.0;
-        let (down, up) = (self.point(series, index, rate.rx, top), self.point(series, index, rate.tx, top));
-        self.canvas.rect(Rect::new(down.0, plot.y, 1.0, plot.h), t.muted, 0.6);
-        self.marker(up, t.upload);
-        self.marker(down, t.download);
-
-        let size = (164.0, 72.0);
-        let x = if down.0 + 14.0 + size.0 > plot.right() { down.0 - 14.0 - size.0 } else { down.0 + 14.0 };
-        let card = Rect::new(x, plot.y + 4.0, size.0, size.1);
-        let border = Rect::new(card.x - 1.0, card.y - 1.0, card.w + 2.0, card.h + 2.0);
-        self.canvas.rounded_rect(border, 8.0, t.grid, 1.0);
-        self.canvas.rounded_rect(card, 7.0, t.surface, 1.0);
-        let when = if age == 0 { "Now".to_owned() } else { format!("{age} s ago") };
-        self.label(&when, (card.x + 12.0, card.y + 15.0), 11.0, t.muted, Align::Left);
-        for (i, (name, color, value)) in
-            [("Download", t.download, rate.rx), ("Upload", t.upload, rate.tx)].into_iter().enumerate()
-        {
-            let y = card.y + 36.0 + i as f32 * 20.0;
-            self.canvas.rounded_rect(Rect::new(card.x + 12.0, y - 4.0, 8.0, 8.0), 2.0, color, 1.0);
-            self.label(name, (card.x + 26.0, y), 12.0, t.muted, Align::Left);
-            self.label(&units::rate(value), (card.right() - 12.0, y), 12.0, t.text, Align::Right);
-        }
-    }
-
-    fn table(
-        &mut self,
-        rows: &[(&str, &Series)],
-        sort: SortBy,
-        descending: bool,
-        scroll: f32,
-        selected: Option<&str>,
-    ) {
-        let (t, layout) = (self.theme, self.layout);
-        for (column, name) in COLUMNS {
-            self.column_header(column, name, (sort == column).then_some(descending));
-        }
-        let header = layout.table_header;
-        self.canvas.rect(Rect::new(header.x, header.bottom(), header.w, 1.0), t.grid, 1.0);
-        if rows.is_empty() {
-            let at = (layout.width / 2.0, layout.rows.y + 40.0);
-            self.label("No app has used the network yet.", at, 13.0, t.muted, Align::Center);
-            return;
-        }
-
-        // The bar follows the sorted column, so its length always explains the order.
-        let (bar_color, magnitude): (Color, fn(&Series) -> f64) = match sort {
-            SortBy::Download => (t.download, |s| s.rate.rx),
-            SortBy::Upload => (t.upload, |s| s.rate.tx),
-            SortBy::Name | SortBy::Total => (t.neutral, |s| (s.total.rx + s.total.tx) as f64),
-        };
-        let largest = rows.iter().map(|(_, s)| magnitude(s)).fold(0.0, f64::max);
-
-        self.canvas.clip(layout.rows);
-        let first = (scroll / ROW) as usize;
-        let visible = (layout.rows.h / ROW) as usize + 2;
-        for (index, (name, series)) in rows.iter().enumerate().skip(first).take(visible) {
-            let row = layout.row(index, scroll);
-            let y = row.y + row.h / 2.0;
-            let is_selected = selected == Some(*name);
-            if is_selected || (self.hovers(row) && self.hovers(layout.rows)) {
-                let alpha = if is_selected { 1.0 } else { 0.6 };
-                self.canvas.rounded_rect(row, 6.0, t.raised, alpha);
-            }
-            let shown = self.canvas.elide(name, 13.0, layout.name_width());
-            self.label(&shown, (row.x + 8.0, y), 13.0, t.text, Align::Left);
-            if let Some(bar) = layout.bar.filter(|_| largest > 0.0) {
-                let width = (magnitude(series) / largest) as f32 * bar.w;
-                if width >= 0.5 {
-                    self.canvas.rounded_rect(
-                        Rect::new(bar.x, y - 3.0, width.max(2.0), 6.0),
-                        3.0,
-                        bar_color,
-                        1.0,
-                    );
-                }
-            }
-            let total = (series.total.rx + series.total.tx) as f64;
-            for (column, text, quiet) in [
-                (SortBy::Download, units::rate(series.rate.rx), series.rate.rx < 1.0),
-                (SortBy::Upload, units::rate(series.rate.tx), series.rate.tx < 1.0),
-                (SortBy::Total, units::bytes(total), false),
-            ] {
-                let color = if quiet { t.muted } else { t.text };
-                let at = (layout.column(column).right() - 8.0, y);
-                self.label(&text, at, 13.0, color, Align::Right);
-            }
-        }
-        self.canvas.clip_none();
-        self.scrollbar(rows.len(), scroll);
-    }
-
-    fn column_header(&mut self, column: SortBy, name: &str, sorted: Option<bool>) {
-        let cell = self.layout.column(column);
-        let y = cell.y + cell.h / 2.0;
-        let active = sorted.is_some() || self.hovers(cell);
-        let color = if active { self.theme.text } else { self.theme.muted };
-        let (x, align) = if column == SortBy::Name {
-            (cell.x + 8.0, Align::Left)
-        } else {
-            (cell.right() - 8.0, Align::Right)
-        };
-        self.label(name, (x, y), 12.0, color, align);
-        if let Some(descending) = sorted {
-            let width = self.canvas.text_width(name, 12.0);
-            let x = if align == Align::Left { x + width + 9.0 } else { x - width - 9.0 };
-            let tip = if descending { 2.5 } else { -2.5 };
-            self.canvas.polygon(vec![(x - 3.5, y - tip), (x + 3.5, y - tip), (x, y + tip)], color, 1.0);
-        }
-    }
-
-    fn scrollbar(&mut self, count: usize, scroll: f32) {
-        let rows = self.layout.rows;
-        let max = self.layout.max_scroll(count);
-        if max > 0.0 {
-            let height = (rows.h * rows.h / (rows.h + max)).max(24.0);
-            let y = rows.y + (rows.h - height) * (scroll / max);
-            self.canvas.rounded_rect(
-                Rect::new(rows.right() + 6.0, y, 4.0, height),
-                2.0,
-                self.theme.neutral,
-                0.6,
-            );
-        }
-    }
-
-    fn footer(&mut self, notice: Option<Notice>, count: usize) {
-        let (t, footer) = (self.theme, self.layout.footer);
-        self.canvas.rect(Rect::new(0.0, footer.y, footer.w, 1.0), t.grid, 1.0);
-        let y = footer.y + footer.h / 2.0 + 0.5;
-        let Some(notice) = notice else {
-            let apps = if count == 1 { "1 app".to_owned() } else { format!("{count} apps") };
-            self.label(&apps, (MARGIN, y), 12.0, t.muted, Align::Left);
-            let help = "Click an app to see its chart";
-            self.label(help, (footer.w - MARGIN, y), 12.0, t.muted, Align::Right);
-            return;
-        };
-        let mut room = footer.w - 2.0 * MARGIN;
-        if let Some(action) = notice.action {
-            let width = self.canvas.text_width(action, 12.0) + 24.0;
-            self.button(self.layout.footer_button(width), action);
-            room -= width + 12.0;
-        }
-        let text = self.canvas.elide(notice.text, 12.0, room);
-        self.label(&text, (MARGIN, y), 12.0, t.text, Align::Left);
-    }
+fn found_connections<'a>(
+    app: &'a AppTraffic,
+    query: &str,
+    (by, descending): (SortBy, bool),
+) -> Vec<(Option<Remote>, &'a Connection)> {
+    let search = Search::new(query);
+    let mut rows = app.sorted_connections(by, descending);
+    rows.retain(|(remote, _)| search.connection(*remote));
+    rows
 }
 
-fn peak(series: &Series) -> f64 {
-    series.history.iter().map(|r| r.rx.max(r.tx)).fold(0.0, f64::max)
+fn nothing_found(frame: &mut Frame<'_>, query: &str) {
+    let title = format!("Nothing matches \u{201c}{}\u{201d}", query.trim());
+    frame.empty_list(&title, "Try a network, a country, an AS number or an address. Esc clears the search.");
 }
 
-/// Distance between the two gridlines above zero: 1, 2 or 5 times a power of
-/// ten, so that twice the step covers `peak`.
-fn axis_step(peak: f64) -> f64 {
-    let half = (peak / 2.0).max(5_000.0);
-    let power = 10f64.powf(half.log10().floor());
-    [1.0, 2.0, 5.0, 10.0].into_iter().map(|m| m * power).find(|step| *step >= half).unwrap_or(half)
+/// "1 app", "12 apps" or "3 of 12 apps".
+fn count(shown: usize, all: usize, one: &str) -> String {
+    let plural = if all == 1 { "" } else { "s" };
+    if shown == all { format!("{all} {one}{plural}") } else { format!("{shown} of {all} {one}{plural}") }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Reading, Traffic};
+    use crate::gfx::Rect;
+    use crate::model::{Owner, Protocol, Quality, Reading, Remote, Traffic, Usage};
+    use std::sync::Arc;
+
+    fn usage(name: &str, rx: u64, tx: u64) -> Usage {
+        let remote = Remote { address: [8, 8, 8, 8].into(), port: 443, protocol: Protocol::Tcp };
+        let owner = Arc::new(Owner::from(name));
+        let traffic = Traffic { rx, tx };
+        let quality = Quality::new(rx as f64 / 1e6, 0.001, 0, traffic);
+        Usage { owner, remote: Some(remote), traffic, quality }
+    }
 
     fn app(names: &[&str]) -> App {
-        let mut app = App::new(Font::system().expect("a system font"));
-        let apps = names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| ((*n).to_owned(), Traffic { rx: 1000 * (i as u64 + 1), tx: 10 }))
-            .collect();
+        let mut app = App::new(Font::system().expect("a system font"), |_| None);
+        let apps = names.iter().enumerate().map(|(i, name)| usage(name, 1000 * (i as u64 + 1), 10)).collect();
         let reading = Reading { total: Traffic { rx: 9000, tx: 90 }, apps, complete: true };
         app.update(Update { reading, seconds: 1.0, notice: None });
         app.render(860, 640, 1.0, true);
@@ -472,34 +503,101 @@ mod tests {
     }
 
     #[test]
-    fn axis_steps_are_round_and_cover_the_peak() {
-        assert_eq!(axis_step(0.0), 5_000.0);
-        assert_eq!(axis_step(10_000.0), 5_000.0);
-        assert_eq!(axis_step(11_000.0), 10_000.0);
-        assert_eq!(axis_step(7.3e6), 5e6);
-        for exponent in 1..12 {
-            let peak = 3.7 * 10f64.powi(exponent);
-            assert!(axis_step(peak) * 2.0 >= peak);
-        }
-    }
-
-    #[test]
-    fn clicking_a_row_selects_and_clears_it() {
+    fn clicking_an_app_shows_its_connections() {
         let mut app = app(&["small", "large"]);
-        let row = app.layout().row(0, 0.0);
-        click(&mut app, row);
-        assert_eq!(app.selected.as_deref(), Some("large"));
-        click(&mut app, row);
+        let first = app.layout().row(0, ROW, 0.0);
+        click(&mut app, first);
+        assert_eq!(app.selected, Some("large".into()));
+        assert_eq!(click(&mut app, first), Response::Nothing);
+        app.render(860, 640, 1.0, true);
+        let back = app.layout().back_button(app.button_width(BACK_LABEL));
+        click(&mut app, back);
         assert_eq!(app.selected, None);
     }
 
     #[test]
-    fn clicking_below_the_last_row_keeps_the_selection() {
+    fn clicking_below_the_last_row_does_nothing() {
         let mut app = app(&["only"]);
-        let (first, fourth) = (app.layout().row(0, 0.0), app.layout().row(3, 0.0));
-        click(&mut app, first);
-        click(&mut app, fourth);
-        assert_eq!(app.selected.as_deref(), Some("only"));
+        let fourth = app.layout().row(3, ROW, 0.0);
+        assert_eq!(click(&mut app, fourth), Response::Nothing);
+        assert_eq!(app.selected, None);
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        text.chars().for_each(|c| assert_eq!(app.handle(Event::Text(c)), Response::Redraw));
+    }
+
+    #[test]
+    fn typing_searches_and_enter_opens_the_first_result() {
+        let mut app = app(&["mail", "browser"]);
+        type_text(&mut app, "mai");
+        app.handle(Event::Key(Key::Space)); // Does not pause while searching.
+        assert!(app.frozen.is_none());
+        app.render(560, 460, 1.0, true);
+        app.handle(Event::Key(Key::Enter));
+        assert_eq!(app.selected, Some("mail".into()));
+        assert_eq!(app.query(), "");
+        app.handle(Event::Key(Key::Escape));
+        assert_eq!((app.selected.as_ref(), app.query()), (None, "mai "));
+        app.handle(Event::Key(Key::Escape));
+        assert_eq!(app.query(), "");
+    }
+
+    #[test]
+    fn a_search_for_a_network_continues_in_the_connections() {
+        let mut app = app(&["mail"]);
+        type_text(&mut app, "mail google");
+        app.handle(Event::Key(Key::Enter));
+        assert_eq!((app.selected.is_some(), app.query()), (true, "google"));
+        let clear = app.layout().search_clear();
+        click(&mut app, clear);
+        assert_eq!(app.query(), "");
+        type_text(&mut app, "zzz");
+        app.render(860, 640, 2.0, false);
+        app.handle(Event::Key(Key::Enter)); // Nothing to open here.
+        assert!(app.selected.is_some());
+    }
+
+    #[test]
+    fn the_quality_view_starts_with_the_slowest_app() {
+        let mut app = app(&["fast", "slow"]);
+        let tab = app.layout().tab(1);
+        click(&mut app, tab);
+        assert_eq!((app.view, app.sort), (View::Quality, SortBy::Latency));
+        for (width, height) in [(560, 460), (880, 720)] {
+            app.render(width, height, 1.0, true);
+        }
+        app.handle(Event::Key(Key::Find));
+        app.handle(Event::Key(Key::Enter));
+        assert_eq!(app.selected, Some("slow".into()));
+        app.render(560, 460, 2.0, false);
+        app.handle(Event::Key(Key::Tab));
+        assert_eq!((app.view, app.sort), (View::Traffic, SortBy::Download));
+    }
+
+    #[test]
+    fn counts_are_readable() {
+        assert_eq!((count(1, 1, "app"), count(0, 2, "app")), ("1 app".into(), "0 of 2 apps".into()));
+    }
+
+    #[test]
+    fn about_opens_links_and_closes() {
+        let mut app = app(&["a"]);
+        let button = app.layout().about_button();
+        click(&mut app, button);
+        assert!(app.about);
+        app.render(560, 440, 1.0, false);
+        let link = app.layout().website_button(app.button_width(website_label()));
+        assert_eq!(click(&mut app, link), Response::OpenWebsite);
+        app.handle(Event::Key(Key::Escape));
+        assert!(!app.about);
+    }
+
+    #[test]
+    fn menus_list_the_busiest_apps() {
+        let app = app(&["small", "large"]);
+        assert_eq!(app.busiest(1), ["large   2.01 KB/s"]);
+        assert_eq!(app.rate().rx, 9000.0);
     }
 
     #[test]
@@ -516,12 +614,12 @@ mod tests {
     fn pausing_freezes_the_view_but_not_the_measurement() {
         let mut app = app(&["a"]);
         app.handle(Event::Key(Key::Space));
-        let total = Traffic { rx: 500, tx: 0 };
-        let reading = Reading { total, apps: vec![("a".into(), total)], complete: true };
+        let apps = vec![usage("a", 500, 0)];
+        let reading = Reading { total: Traffic { rx: 500, tx: 0 }, apps, complete: true };
         app.update(Update { reading, seconds: 1.0, notice: None });
-        assert_eq!(app.model().apps["a"].total.rx, 1000);
+        assert_eq!(app.model().apps[&"a".into()].series.total.rx, 1000);
         app.handle(Event::Key(Key::Space));
-        assert_eq!(app.model().apps["a"].total.rx, 1500);
+        assert_eq!(app.model().apps[&"a".into()].series.total.rx, 1500);
     }
 
     #[test]
@@ -529,7 +627,7 @@ mod tests {
         let names: Vec<String> = (0..60).map(|i| format!("app {i}")).collect();
         let mut app = app(&names.iter().map(String::as_str).collect::<Vec<_>>());
         app.handle(Event::Scroll(1e9));
-        assert_eq!(app.scroll, app.layout().max_scroll(60));
+        assert_eq!(app.scroll, app.layout().max_scroll(60, ROW));
         app.handle(Event::Scroll(-1e9));
         assert_eq!(app.scroll, 0.0);
     }

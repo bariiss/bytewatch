@@ -1,37 +1,61 @@
 use crate::gfx::Color;
 
-/// Colors by role. Both sets are checked for contrast and for color-blind
-/// separation between the download and upload series.
+/// Colors by role, taken from the logo: ink, blue and orange. Both sets are
+/// checked for contrast and for color-blind separation between the download and
+/// upload series.
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
+    /// Window background, with the chart directly on it.
     pub surface: Color,
+    /// The list and everything that floats.
+    pub sheet: Color,
+    /// Buttons, fields and the row under the pointer.
     pub raised: Color,
+    /// The chosen tab.
+    pub tab: Color,
     pub grid: Color,
     pub text: Color,
     pub muted: Color,
     pub download: Color,
     pub upload: Color,
+    /// Connection quality, which is about neither direction.
+    pub latency: Color,
+    pub good: Color,
+    pub fair: Color,
+    pub poor: Color,
     pub neutral: Color,
 }
 
 pub const LIGHT: Theme = Theme {
-    surface: 0xffffff,
-    raised: 0xf3f3f2,
-    grid: 0xe4e4e2,
-    text: 0x191919,
-    muted: 0x666666,
-    download: 0x257de0,
-    upload: 0xf47230,
-    neutral: 0x9a9a98,
+    surface: 0xf2f4f7,
+    sheet: 0xffffff,
+    raised: 0xe8ebf0,
+    tab: 0xffffff,
+    grid: 0xd5dae2,
+    text: 0x14171d,
+    muted: 0x5c6573,
+    download: 0x1f78dc,
+    upload: 0xe8621c,
+    latency: 0x7a4fd6,
+    good: 0x1e8e4a,
+    fair: 0xb57700,
+    poor: 0xd0342c,
+    neutral: 0x9aa3b0,
 };
 
 pub const DARK: Theme = Theme {
-    surface: 0x191919,
-    raised: 0x262626,
-    grid: 0x333333,
-    text: 0xefefef,
-    muted: 0x9c9c9c,
-    download: 0x338ced,
-    upload: 0xe76624,
-    neutral: 0x7c7c7a,
+    surface: 0x15181e,
+    sheet: 0x1d2128,
+    raised: 0x2a2f39,
+    tab: 0x434b5a,
+    grid: 0x343a46,
+    text: 0xf1f3f6,
+    muted: 0x9aa2b1,
+    download: 0x3d95f5,
+    upload: 0xf0702c,
+    latency: 0xa585f5,
+    good: 0x3fbf74,
+    fair: 0xe0a526,
+    poor: 0xf2665e,
+    neutral: 0x6b7484,
 };

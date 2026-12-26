@@ -7,6 +7,7 @@ use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::PathBuf;
 
 pub const ATOM: u32 = 4;
+pub const CARDINAL: u32 = 6;
 pub const RESOURCE_MANAGER: u32 = 23;
 pub const STRING: u32 = 31;
 pub const WM_NAME: u32 = 39;
@@ -116,13 +117,18 @@ impl Connection {
         Ok(String::from_utf8_lossy(reply.extra.get(..length).unwrap_or_default()).into_owned())
     }
 
-    /// Key symbols by key code, without modifiers.
-    pub fn key_symbols(&mut self) -> io::Result<Vec<(u8, u32)>> {
+    /// Key symbols by key code, without and with Shift.
+    pub fn key_symbols(&mut self) -> io::Result<Vec<(u8, [u32; 2])>> {
         let (first, last) = self.setup.keycodes;
         let count = last.saturating_sub(first).saturating_add(1);
         let reply = self.call(Request::new(101, 0).bytes(&[first, count, 0, 0]))?;
         let per_key = usize::from(reply.head[1]).max(1) * 4;
-        Ok((first..=last).zip(reply.extra.chunks_exact(per_key).map(|k| u32_at(k, 0))).collect())
+        let symbols = reply.extra.chunks_exact(per_key).map(|key| {
+            let plain = u32_at(key, 0);
+            let shifted = if per_key > 4 { u32_at(key, 4) } else { 0 };
+            [plain, if shifted == 0 { plain } else { shifted }]
+        });
+        Ok((first..=last).zip(symbols).collect())
     }
 
     pub fn create_window(&mut self, width: u16, height: u16) -> io::Result<(u32, u32)> {

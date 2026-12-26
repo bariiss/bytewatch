@@ -2,7 +2,7 @@
 
 use bytewatch::gfx::Font;
 use bytewatch::model::{Model, SortBy};
-use bytewatch::{collect, platform, ui, units};
+use bytewatch::{collect, platform, run, ui, units};
 use std::cell::RefCell;
 use std::process::ExitCode;
 
@@ -10,8 +10,10 @@ const HELP: &str = "\
 Bytewatch: see which apps are using your network, live.
 
 Usage: bytewatch [OPTION]
+       bytewatch run [--] COMMAND [ARGUMENT...]
 
   (no option)    Open the window
+  run            Run a command, then print how much of the network it used
   --text         Print live usage to the terminal
   --version      Print the version
   --help         Print this help";
@@ -23,7 +25,10 @@ fn main() -> ExitCode {
     }
     platform::harden();
     // macOS may add its own "-psn_…" argument when an app is opened from Finder.
-    let argument = std::env::args().nth(1).filter(|a| !a.starts_with("-psn"));
+    let argument = std::env::args_os()
+        .nth(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .filter(|a| !a.starts_with("-psn"));
     if argument.is_some() {
         platform::attach_console();
     }
@@ -38,6 +43,13 @@ fn main() -> ExitCode {
         Some("--text") => {
             print_usage();
             ExitCode::SUCCESS
+        }
+        Some("run") => {
+            let mut command: Vec<_> = std::env::args_os().skip(2).collect();
+            if command.first().is_some_and(|first| first == "--") {
+                command.remove(0);
+            }
+            std::process::exit(run::run(&command))
         }
         Some("--version" | "-V") => {
             println!("bytewatch {}", env!("CARGO_PKG_VERSION"));
@@ -56,7 +68,7 @@ fn main() -> ExitCode {
 
 fn open_window() -> Result<(), String> {
     let font = Font::system().ok_or("no usable TrueType font found; install one such as DejaVu Sans")?;
-    platform::run(ui::App::new(font))
+    platform::run(ui::App::new(font, platform::app_icon))
 }
 
 fn print_usage() {
@@ -72,18 +84,13 @@ fn print_usage() {
         model.apply(update.reading, update.seconds);
         let (rate, total) = (model.overall.rate, model.overall.total);
         let row = |name: &str, down: String, up: String, total: String| {
-            println!("{name:<32.32} {down:>12} {up:>12} {total:>14}");
+            println!("{name:<40.40} {down:>12} {up:>12} {total:>14}");
         };
         row("App", "Download".into(), "Upload".into(), "Session total".into());
-        row(
-            "All apps",
-            units::rate(rate.rx),
-            units::rate(rate.tx),
-            units::bytes((total.rx + total.tx) as f64),
-        );
-        for (name, series) in model.sorted(SortBy::Total, true).into_iter().take(10) {
-            let total = units::bytes((series.total.rx + series.total.tx) as f64);
-            row(name, units::rate(series.rate.rx), units::rate(series.rate.tx), total);
+        row("All apps", units::rate(rate.rx), units::rate(rate.tx), units::bytes(total.sum() as f64));
+        for (id, app) in model.sorted(SortBy::Total, true).into_iter().take(10) {
+            let (rate, total) = (app.series.rate, units::bytes(app.series.total.sum() as f64));
+            row(&id.to_string(), units::rate(rate.rx), units::rate(rate.tx), total);
         }
         println!();
     });

@@ -32,6 +32,37 @@ pub fn axis_rate(bytes_per_second: f64) -> String {
     format!("{number} {unit}/s")
 }
 
+/// A duration in milliseconds, or in seconds when it is long.
+pub fn time(seconds: f64) -> String {
+    let ms = seconds * 1000.0;
+    if ms < 9.95 {
+        format!("{ms:.1} ms")
+    } else if ms < 999.5 {
+        format!("{ms:.0} ms")
+    } else {
+        format!("{seconds:.1} s")
+    }
+}
+
+/// Axis labels sit on round numbers of milliseconds.
+pub fn axis_time(seconds: f64) -> String {
+    format!("{:.0} ms", seconds * 1000.0)
+}
+
+/// A part of a whole, given from 0 to 1.
+pub fn share(part: f64) -> String {
+    let percent = part * 100.0;
+    if percent <= 0.0 {
+        "0%".into()
+    } else if percent < 0.1 {
+        "<0.1%".into()
+    } else if percent < 9.95 {
+        format!("{percent:.1}%")
+    } else {
+        format!("{percent:.0}%")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,6 +82,12 @@ mod tests {
         assert_eq!(bytes(999_700.0), "1.00 MB");
         assert_eq!(bytes(9_996.0), "10.0 KB");
         assert_eq!(bytes(99_960.0), "100 KB");
+    }
+
+    #[test]
+    fn times_and_shares_are_short() {
+        assert_eq!([0.0087, 0.0234, 0.9996].map(time), ["8.7 ms", "23 ms", "1.0 s"]);
+        assert_eq!([0.0, 0.0002, 0.0123, 0.5].map(share), ["0%", "<0.1%", "1.2%", "50%"]);
     }
 
     #[test]

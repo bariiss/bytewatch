@@ -1,10 +1,11 @@
 //! What `/proc` and `/sys` say about sockets, processes and interfaces.
 
 use super::{Inode, Port, TCP, UDP};
-use crate::collect::names;
-use crate::model::Traffic;
+use crate::collect::owners::{Owners, Process};
+use crate::model::{Owner, Traffic};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::sync::Arc;
 
 /// Open sockets by protocol and local port.
 pub fn open_ports() -> HashMap<Port, Vec<Inode>> {
@@ -26,36 +27,47 @@ fn socket_line(line: &str) -> Option<(u16, Inode)> {
     (inode != 0).then_some((port, inode))
 }
 
-/// App names by socket inode, for every process we may look into.
-pub fn socket_owners() -> HashMap<Inode, String> {
-    let mut owners = HashMap::new();
-    for process in fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let path = process.path();
-        if !process.file_name().to_string_lossy().starts_with(|c: char| c.is_ascii_digit()) {
-            continue;
-        }
-        let mut name = None;
-        for descriptor in fs::read_dir(path.join("fd")).into_iter().flatten().flatten() {
+/// Owners by socket inode, for every process we may look into.
+pub fn socket_owners(owners: &mut Owners) -> HashMap<Inode, Arc<Owner>> {
+    owners.forget_ended(process);
+    let mut found = HashMap::new();
+    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse().ok()) else { continue };
+        let mut owner = None;
+        for descriptor in fs::read_dir(entry.path().join("fd")).into_iter().flatten().flatten() {
             let Ok(target) = fs::read_link(descriptor.path()) else { continue };
             let inode = target
                 .to_str()
                 .and_then(|t| t.strip_prefix("socket:[")?.strip_suffix(']')?.parse::<Inode>().ok());
             if let Some(inode) = inode {
-                let name = name.get_or_insert_with(|| process_name(&path));
-                owners.insert(inode, name.clone());
+                owner = owner.or_else(|| owners.find(pid, process, arguments));
+                found.extend(owner.clone().map(|owner| (inode, owner)));
             }
         }
     }
-    owners
+    found
 }
 
-fn process_name(process: &std::path::Path) -> String {
-    let command = || Some(fs::read_to_string(process.join("comm")).ok()?.trim().to_owned());
-    fs::read_link(process.join("exe"))
-        .ok()
-        .and_then(|exe| names::from_path(&exe.to_string_lossy()))
-        .or_else(command)
-        .unwrap_or_else(|| "Unknown".to_owned())
+pub fn process(pid: u32) -> Option<Process> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (parent, started) = parent_and_start(&stat)?;
+    let path = match fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(_) => fs::read_to_string(format!("/proc/{pid}/comm")).ok()?.trim().to_owned(),
+    };
+    Some(Process { parent, started, path })
+}
+
+/// Fields 4 and 22 of `/proc/PID/stat`. The program name before them is in
+/// parentheses and can contain anything.
+fn parent_and_start(stat: &str) -> Option<(u32, u64)> {
+    let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace().skip(1);
+    Some((fields.next()?.parse().ok()?, fields.nth(17)?.parse().ok()?))
+}
+
+pub fn arguments(pid: u32) -> Vec<String> {
+    let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    line.split(|b| *b == 0).map(|argument| String::from_utf8_lossy(argument).into_owned()).collect()
 }
 
 /// Names of the interfaces that carry traffic off this machine. Bridges and
@@ -116,5 +128,14 @@ mod tests {
         let line = "   1: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 34567 1";
         assert_eq!(socket_line(line), Some((8080, 34567)));
         assert_eq!(socket_line("garbage"), None);
+    }
+
+    #[test]
+    fn knows_our_own_process_and_its_parent() {
+        let this = process(std::process::id()).unwrap();
+        assert!(this.path.contains("bytewatch") || this.path.contains("unittests"));
+        assert_eq!(this.parent, std::os::unix::process::parent_id());
+        assert_eq!(arguments(std::process::id())[0], std::env::args().next().unwrap());
+        assert_eq!(parent_and_start("7 (a) (b) S 3 4 5"), None);
     }
 }

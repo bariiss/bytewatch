@@ -9,14 +9,16 @@ pub mod privileges;
 mod proc;
 mod sockets;
 
+use super::owners::Owners;
 use super::{Counters, Notice};
-use crate::model::{Reading, Traffic};
+use crate::model::{Owner, Reading, Traffic, Usage};
 use packets::Capture;
 use sockets::SocketCounters;
 use std::collections::HashMap;
 use std::ffi::c_int;
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::sync::Arc;
 
 unsafe extern "C" {
     fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
@@ -37,8 +39,8 @@ const LIMITED: Notice = Notice {
 };
 
 enum Source {
-    Packets(Capture),
-    Sockets { counters: SocketCounters, owners: HashMap<Inode, String> },
+    Packets { capture: Capture, counters: SocketCounters },
+    Sockets { counters: SocketCounters, sockets: HashMap<Inode, Arc<Owner>>, owners: Owners },
 }
 
 pub struct Collector {
@@ -51,8 +53,12 @@ impl Collector {
         // Failing leaves the limited view, which says so on screen.
         let _ = privileges::raise();
         let source = Capture::start().map_or_else(
-            |_| Source::Sockets { counters: SocketCounters::default(), owners: HashMap::new() },
-            Source::Packets,
+            |_| Source::Sockets {
+                counters: SocketCounters::default(),
+                sockets: HashMap::new(),
+                owners: Owners::default(),
+            },
+            |capture| Source::Packets { capture, counters: SocketCounters::default() },
         );
         let mut this = Self { source, interfaces: Counters::new() };
         this.sample(); // Sets the baseline.
@@ -61,13 +67,20 @@ impl Collector {
 
     pub fn sample(&mut self) -> Reading {
         let apps = match &mut self.source {
-            Source::Packets(capture) => capture.sample(),
-            Source::Sockets { counters, owners } => {
+            Source::Packets { capture, counters } => capture.sample(&counters.sample()),
+            Source::Sockets { counters, sockets, owners } => {
                 let active = counters.sample();
-                if active.iter().any(|(inode, _)| !owners.contains_key(inode)) {
-                    *owners = proc::socket_owners();
+                if active.iter().any(|socket| !sockets.contains_key(&socket.inode)) {
+                    *sockets = proc::socket_owners(owners);
                 }
-                active.into_iter().filter_map(|(inode, t)| Some((owners.get(&inode)?.clone(), t))).collect()
+                active
+                    .into_iter()
+                    .filter_map(|socket| {
+                        let owner = Arc::clone(sockets.get(&socket.inode)?);
+                        let quality = socket.quality();
+                        Some(Usage { owner, remote: Some(socket.remote), traffic: socket.traffic, quality })
+                    })
+                    .collect()
             }
         };
         let mut total = Traffic::default();
@@ -75,6 +88,12 @@ impl Collector {
             total += self.interfaces.delta(name, now);
         }
         Reading { total, apps, complete: false }
+    }
+
+    /// Always true, although the limited view misses some traffic.
+    #[expect(clippy::unused_self, reason = "other systems need it")]
+    pub fn sees_apps(&self) -> bool {
+        true
     }
 
     pub fn notice(&self) -> Option<Notice> {

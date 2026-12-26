@@ -16,11 +16,12 @@ sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.pl
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/AppIcon.iconset"
-cargo run --quiet --release --locked --example icon -- "$work/icon.png" 1024
+icon() {
+	cargo run --quiet --release --locked --example icon -- "$work/AppIcon.iconset/$1.png" "$2"
+}
 for size in 16 32 128 256 512; do
-	sips -z $size $size "$work/icon.png" --out "$work/AppIcon.iconset/icon_${size}x${size}.png" > /dev/null
-	double=$((size * 2))
-	sips -z $double $double "$work/icon.png" --out "$work/AppIcon.iconset/icon_${size}x${size}@2x.png" > /dev/null
+	icon "icon_${size}x${size}" $size
+	icon "icon_${size}x${size}@2x" $((size * 2))
 done
 iconutil --convert icns --output "$app/Contents/Resources/AppIcon.icns" "$work/AppIcon.iconset"
 

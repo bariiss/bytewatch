@@ -4,12 +4,14 @@
 //! NetworkStatistics is a private framework, so it is loaded at run time. If a
 //! future macOS removes it, Bytewatch still shows the total speed.
 
-use super::{Counters, Notice, names};
-use crate::model::{Reading, Traffic};
+use super::owners::{Owners, Process};
+use super::{Counters, Notice};
+use crate::model::{Owner, Protocol, Quality, Reading, Remote, Traffic, Usage};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ptr::{null, null_mut};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 type Ref = *const c_void;
@@ -23,6 +25,9 @@ unsafe extern "C" {
     fn CFBooleanGetTypeID() -> usize;
     fn CFBooleanGetValue(value: Ref) -> u8;
     fn CFNumberGetValue(number: Ref, kind: isize, out: *mut c_void) -> u8;
+    fn CFDataGetTypeID() -> usize;
+    fn CFDataGetLength(data: Ref) -> isize;
+    fn CFDataGetBytePtr(data: Ref) -> *const u8;
     fn CFStringGetCString(string: Ref, out: *mut c_char, len: isize, encoding: u32) -> u8;
 }
 
@@ -74,6 +79,7 @@ impl Block {
 type CreateFn = unsafe extern "C" fn(Ref, *mut c_void, *const Block) -> *mut c_void;
 type ManagerFn = unsafe extern "C" fn(*mut c_void);
 type QueryFn = unsafe extern "C" fn(*mut c_void, *const Block);
+type DescribeFn = unsafe extern "C" fn(*mut c_void);
 type SetBlockFn = unsafe extern "C" fn(*mut c_void, *const Block);
 
 /// Entry points and dictionary keys resolved from the framework.
@@ -84,12 +90,19 @@ struct Api {
     query_all: QueryFn,
     set_counts_block: SetBlockFn,
     set_removed_block: SetBlockFn,
+    set_description_block: SetBlockFn,
+    describe: DescribeFn,
     key_pid: Ref,
     key_effective_pid: Ref,
     key_process_name: Ref,
     key_rx: Ref,
     key_tx: Ref,
+    key_resent: Ref,
+    key_latency: Ref,
+    key_variation: Ref,
     key_loopback: Ref,
+    key_remote: Ref,
+    key_provider: Ref,
 }
 
 // SAFETY: function pointers and immortal CFString constants, never mutated.
@@ -134,12 +147,23 @@ impl Api {
                 set_removed_block: std::mem::transmute::<*mut c_void, SetBlockFn>(symbol(
                     c"NStatSourceSetRemovedBlock",
                 )?),
+                set_description_block: std::mem::transmute::<*mut c_void, SetBlockFn>(symbol(
+                    c"NStatSourceSetDescriptionBlock",
+                )?),
+                describe: std::mem::transmute::<*mut c_void, DescribeFn>(symbol(
+                    c"NStatSourceQueryDescription",
+                )?),
                 key_pid: key(c"kNStatSrcKeyPID")?,
                 key_effective_pid: key(c"kNStatSrcKeyEPID")?,
                 key_process_name: key(c"kNStatSrcKeyProcessName")?,
                 key_rx: key(c"kNStatSrcKeyRxBytes")?,
                 key_tx: key(c"kNStatSrcKeyTxBytes")?,
+                key_resent: key(c"kNStatSrcKeyTxReTx")?,
+                key_latency: key(c"kNStatSrcKeyAvgRTT")?,
+                key_variation: key(c"kNStatSrcKeyVarRTT")?,
                 key_loopback: key(c"kNStatSrcKeyInterfaceTypeLoopback")?,
+                key_remote: key(c"kNStatSrcKeyRemote")?,
+                key_provider: key(c"kNStatSrcKeyProvider")?,
             })
         }
     }
@@ -149,9 +173,14 @@ impl Api {
 #[derive(Default)]
 struct Source {
     last: Traffic,
+    resent: u64,
     /// The socket existed before we started, so its first value is a baseline.
     needs_baseline: bool,
+    owner: Option<Arc<Owner>>,
 }
+
+/// Address of a shared `Owner`, which stays valid while the entry holds it.
+type AppProcess = usize;
 
 #[derive(Default)]
 struct State {
@@ -159,8 +188,8 @@ struct State {
     /// Set after the first full query: later sockets are counted from zero.
     primed: bool,
     sources: HashMap<u64, Source>,
-    names: HashMap<i32, String>,
-    pending: HashMap<String, Traffic>,
+    owners: Owners,
+    pending: HashMap<(AppProcess, Option<Remote>), Usage>,
     queries_done: u64,
 }
 
@@ -183,18 +212,50 @@ extern "C" fn on_source_added(_: *const Block, source: *mut c_void, _: *mut c_vo
     };
     let counts = Block::new(on_counts as *const c_void, id);
     let removed = Block::new(on_source_removed as *const c_void, id);
+    let described = Block::new(on_description as *const c_void, id);
     // SAFETY: `source` is alive during this callback, and the framework copies
-    // both blocks before returning.
+    // the blocks before returning.
     unsafe {
         (api.set_counts_block)(source, &counts);
         (api.set_removed_block)(source, &removed);
+        (api.set_description_block)(source, &described);
+        (api.describe)(source);
     }
 }
 
-extern "C" fn on_source_removed(block: *const Block) {
+/// The number stored in a block when it was created.
+fn id_of(block: *const Block) -> u64 {
     // SAFETY: the runtime passes the block that is being invoked.
-    let id = unsafe { (*block).id };
-    state().sources.remove(&id);
+    unsafe { (*block).id }
+}
+
+extern "C" fn on_source_removed(block: *const Block) {
+    state().sources.remove(&id_of(block));
+}
+
+/// Arrives right after a socket was opened, while the process and the programs
+/// that started it are most likely still running.
+extern "C" fn on_description(block: *const Block, properties: Ref) {
+    let Some(api) = API.as_ref() else { return };
+    if properties.is_null() {
+        return;
+    }
+    let id = id_of(block);
+    let mut state = state();
+    let owner = state.owners.find(owner_id(api, properties), process, arguments);
+    if let Some(source) = state.sources.get_mut(&id).filter(|source| source.owner.is_none()) {
+        source.owner = owner;
+    }
+}
+
+/// System services such as nsurlsessiond transfer data for other apps. The
+/// "effective" process is the app that asked for it.
+fn owner_id(api: &Api, properties: Ref) -> u32 {
+    [api.key_effective_pid, api.key_pid]
+        .into_iter()
+        .filter_map(|key| u32::try_from(number(properties, key)?).ok())
+        .find(|id| *id > 0)
+        .unwrap_or(0)
 }
 
 extern "C" fn on_counts(block: *const Block, properties: Ref) {
@@ -202,16 +263,21 @@ extern "C" fn on_counts(block: *const Block, properties: Ref) {
     if properties.is_null() {
         return;
     }
-    // SAFETY: the runtime passes the block that is being invoked.
-    let id = unsafe { (*block).id };
+    let id = id_of(block);
     let now = Traffic {
         rx: number(properties, api.key_rx).unwrap_or(0).max(0).cast_unsigned(),
         tx: number(properties, api.key_tx).unwrap_or(0).max(0).cast_unsigned(),
     };
     let mut state = state();
     let Some(source) = state.sources.get_mut(&id) else { return };
+    let resent = number(properties, api.key_resent).unwrap_or(0).max(0).cast_unsigned();
     let delta = now.saturating_sub(source.last);
+    // Both are in seconds, and zero for anything but TCP.
+    let latency = decimal(properties, api.key_latency).unwrap_or(0.0);
+    let variation = decimal(properties, api.key_variation).unwrap_or(0.0);
+    let quality = Quality::new(latency, variation, resent.saturating_sub(source.resent), delta);
     source.last = now;
+    source.resent = resent;
     if std::mem::take(&mut source.needs_baseline) || delta.is_zero() {
         return;
     }
@@ -219,25 +285,28 @@ extern "C" fn on_counts(block: *const Block, properties: Ref) {
         return;
     }
 
-    let pid = number(properties, api.key_pid).unwrap_or(0) as i32;
-    // System services such as nsurlsessiond transfer data for other apps. The
-    // "effective" process is the app that asked for it.
-    let owner = match number(properties, api.key_effective_pid) {
-        Some(effective) if effective > 0 => effective as i32,
-        _ => pid,
-    };
-    let name = match state.names.get(&owner) {
-        Some(name) => name.clone(),
+    let owner = match &source.owner {
+        Some(owner) => Arc::clone(owner),
         None => {
-            let resolved = executable_path(owner).and_then(|p| names::from_path(&p));
-            let name = resolved
-                .or_else(|| string(properties, api.key_process_name))
-                .unwrap_or_else(|| format!("PID {owner}"));
-            state.names.insert(owner, name.clone());
-            name
+            let id = owner_id(api, properties);
+            let owner = state.owners.find(id, process, arguments).unwrap_or_else(|| {
+                let name = string(properties, api.key_process_name).unwrap_or_else(|| format!("PID {id}"));
+                Arc::new(Owner::from(name.replace(char::is_control, "\u{fffd}").as_str()))
+            });
+            if let Some(source) = state.sources.get_mut(&id_of(block)) {
+                source.owner = Some(Arc::clone(&owner));
+            }
+            owner
         }
     };
-    *state.pending.entry(name).or_default() += delta;
+    let remote = remote(api, properties);
+    let usage = state.pending.entry((Arc::as_ptr(&owner).addr(), remote)).or_insert_with(|| Usage {
+        owner,
+        remote,
+        ..Usage::default()
+    });
+    usage.traffic += delta;
+    usage.quality += quality;
 }
 
 extern "C" fn on_query_done(_: *const Block) {
@@ -245,6 +314,19 @@ extern "C" fn on_query_done(_: *const Block) {
     state.primed = true;
     state.queries_done += 1;
     QUERY_DONE.notify_all();
+}
+
+fn decimal(dict: Ref, key: Ref) -> Option<f64> {
+    const FLOAT64: isize = 6;
+    // SAFETY: as in `number`.
+    unsafe {
+        let value = CFDictionaryGetValue(dict, key);
+        if value.is_null() || CFGetTypeID(value) != CFNumberGetTypeID() {
+            return None;
+        }
+        let mut out = 0f64;
+        (CFNumberGetValue(value, FLOAT64, (&raw mut out).cast()) != 0).then_some(out)
+    }
 }
 
 fn number(dict: Ref, key: Ref) -> Option<i64> {
@@ -286,12 +368,91 @@ fn string(dict: Ref, key: Ref) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-fn executable_path(pid: i32) -> Option<String> {
+/// The other end of a socket. Unconnected UDP sockets have none.
+fn remote(api: &Api, properties: Ref) -> Option<Remote> {
+    // SAFETY: `properties` is a valid CFDictionary for the duration of the
+    // callback, and the value's type is checked before it is read.
+    let socket_address = unsafe {
+        let data = CFDictionaryGetValue(properties, api.key_remote);
+        if data.is_null() || CFGetTypeID(data) != CFDataGetTypeID() {
+            return None;
+        }
+        std::slice::from_raw_parts(CFDataGetBytePtr(data), usize::try_from(CFDataGetLength(data)).ok()?)
+    };
+    let tcp = string(properties, api.key_provider).is_some_and(|provider| provider.starts_with("TCP"));
+    parse_address(socket_address, if tcp { Protocol::Tcp } else { Protocol::Udp })
+}
+
+/// Reads a `sockaddr_in` or `sockaddr_in6`.
+fn parse_address(data: &[u8], protocol: Protocol) -> Option<Remote> {
+    const AF_INET: u8 = 2;
+    const AF_INET6: u8 = 30;
+    let address = match *data.get(1)? {
+        AF_INET => Ipv4Addr::from(read::<4>(data, 4)?).into(),
+        AF_INET6 => Ipv6Addr::from(read::<16>(data, 8)?).to_canonical(),
+        _ => return None,
+    };
+    let port = u16::from_be_bytes(read(data, 2)?);
+    (port != 0 && !address.is_unspecified()).then_some(Remote { address, port, protocol })
+}
+
+/// Reads `struct kinfo_proc`, which is available for every process.
+fn process(pid: u32) -> Option<Process> {
+    const CTL_KERN: c_int = 1;
+    const KERN_PROC: c_int = 14;
+    const KERN_PROC_PID: c_int = 1;
+    const PARENT: usize = 560;
+    let mut info = [0u8; 648];
+    let id = c_int::try_from(pid).ok()?;
+    if read_sysctl(&mut [CTL_KERN, KERN_PROC, KERN_PROC_PID, id], &mut info)? != info.len() {
+        return None;
+    }
+    let seconds = u64::from_ne_bytes(read(&info, 0)?);
+    let microseconds = u64::from(u32::from_ne_bytes(read(&info, 8)?));
+
     let mut buffer = [0u8; 4096];
     // SAFETY: the kernel writes at most `buffer.len()` bytes.
-    let len = unsafe { proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-    let path = buffer.get(..usize::try_from(len).ok()?)?;
-    (!path.is_empty()).then(|| String::from_utf8_lossy(path).into_owned())
+    let len = unsafe { proc_pidpath(id, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    let path = buffer.get(..usize::try_from(len).ok()?).filter(|path| !path.is_empty())?;
+    Some(Process {
+        parent: u32::from_ne_bytes(read(&info, PARENT)?),
+        started: seconds * 1_000_000 + microseconds,
+        path: String::from_utf8_lossy(path).into_owned(),
+    })
+}
+
+/// Command line of one of the user's own processes.
+fn arguments(pid: u32) -> Vec<String> {
+    const CTL_KERN: c_int = 1;
+    const KERN_PROCARGS2: c_int = 49;
+    let mut buffer = vec![0u8; 1 << 20]; // The system's limit for arguments.
+    let Ok(id) = c_int::try_from(pid) else { return Vec::new() };
+    let len = read_sysctl(&mut [CTL_KERN, KERN_PROCARGS2, id], &mut buffer).unwrap_or(0);
+    parse_arguments(&buffer[..len])
+}
+
+/// The data holds the argument count, the program's path, padding, the
+/// arguments, and then the environment, which is none of our business.
+fn parse_arguments(data: &[u8]) -> Vec<String> {
+    let count = read(data, 0).map_or(0, u32::from_ne_bytes) as usize;
+    let rest = data.get(4..).unwrap_or_default();
+    let path_end = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
+    let padding = rest[path_end..].iter().take_while(|b| **b == 0).count();
+    rest[path_end + padding..]
+        .split(|b| *b == 0)
+        .take(count)
+        .map(|argument| String::from_utf8_lossy(argument).into_owned())
+        .collect()
+}
+
+fn read_sysctl(name: &mut [c_int], out: &mut [u8]) -> Option<usize> {
+    let mut len = out.len();
+    // SAFETY: both pointers come with their lengths; nothing is written back.
+    let status = unsafe {
+        let count = name.len() as u32;
+        sysctl(name.as_mut_ptr(), count, out.as_mut_ptr().cast(), &mut len, null_mut(), 0)
+    };
+    (status == 0).then_some(len)
 }
 
 /// The framework object and the queue all calls into it must run on.
@@ -372,14 +533,17 @@ impl Collector {
         if let Some(manager) = &self.manager {
             manager.refresh();
             let mut state = state();
-            apps.extend(state.pending.drain());
-            // Process ids are reused, so do not trust cached names forever.
+            apps.extend(state.pending.drain().map(|(_, usage)| usage));
             self.samples += 1;
             if self.samples.is_multiple_of(60) {
-                state.names.clear();
+                state.owners.forget_ended(process);
             }
         }
         Reading { total: self.interface_total(), apps, complete: self.manager.is_some() }
+    }
+
+    pub fn sees_apps(&self) -> bool {
+        self.manager.is_some()
     }
 
     pub fn notice(&self) -> Option<Notice> {
@@ -475,8 +639,32 @@ mod tests {
     }
 
     #[test]
-    fn resolves_our_own_executable() {
-        let path = executable_path(std::process::id() as i32).unwrap();
-        assert!(path.contains("bytewatch"));
+    fn knows_our_own_process_and_its_parent() {
+        let this = process(std::process::id()).unwrap();
+        assert!(this.path.contains("bytewatch"));
+        assert_eq!(this.parent, std::os::unix::process::parent_id());
+        assert!(process(this.parent).unwrap().started <= this.started);
+        assert_eq!(arguments(std::process::id()), std::env::args().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn reads_socket_addresses() {
+        let v4 = [16, 2, 0x01, 0xbb, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+        let remote = parse_address(&v4, Protocol::Tcp).unwrap();
+        assert_eq!(remote.to_string(), "1.2.3.4:443 TCP");
+        let mut v6 = [0u8; 28];
+        v6[..4].copy_from_slice(&[28, 30, 0, 53]);
+        assert_eq!(parse_address(&v6, Protocol::Udp), None);
+        v6[23] = 1;
+        assert_eq!(parse_address(&v6, Protocol::Udp).unwrap().port, 53);
+        assert_eq!(parse_address(&v6[..9], Protocol::Udp), None);
+    }
+
+    #[test]
+    fn arguments_never_include_the_environment() {
+        let data = [&2u32.to_ne_bytes()[..], b"/bin/sh\0\0\0\0sh\0a b\0SECRET=1\0"].concat();
+        assert_eq!(parse_arguments(&data), ["sh", "a b"]);
+        assert!(parse_arguments(&data[..3]).is_empty());
+        assert!(parse_arguments(&[]).is_empty());
     }
 }

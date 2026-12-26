@@ -1,41 +1,60 @@
-//! Renders the app icon to a PNG file.
+//! Renders the logo to a PNG file, or to a resource file that gives
+//! `bytewatch.exe` its icon.
 //!
 //! Usage: cargo run --example icon -- out.png [SIZE]
+//!        cargo run --example icon -- packaging/windows/icon.res
 
-use bytewatch::gfx::{Canvas, Color, Font, Rect, png};
+use bytewatch::gfx::{Font, png};
+use bytewatch::platform::app_icon;
+use bytewatch::ui::App;
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let path = args.next().unwrap_or_else(|| "icon.png".into());
-    let size: usize = args.next().map_or(1024, |s| s.parse().expect("size must be a number"));
-
-    // The canvas has no alpha channel. Drawing on black and on white shows how
-    // much of the background shines through each pixel.
-    let on_black = draw(size, 0x000000);
-    let on_white = draw(size, 0xffffff);
-    let mut rgba = Vec::with_capacity(size * size * 4);
-    for (black, white) in on_black.iter().zip(&on_white) {
-        let alpha = 255 - ((white & 0xff) - (black & 0xff));
-        for shift in [16, 8, 0] {
-            let value = (black >> shift & 0xff) * 255 / alpha.max(1);
-            rgba.push(value.min(255) as u8);
-        }
-        rgba.push(alpha as u8);
-    }
-    std::fs::write(&path, png::encode(size as u32, size as u32, &rgba)).expect("could not write");
+    let mut app = App::new(Font::system().expect("no usable TrueType font found"), app_icon);
+    let mut image = |size: u8| encode(&mut app, usize::from(size));
+    let data = if path.ends_with(".res") {
+        resources(&[16, 24, 32, 48, 64, 128].map(|size| (size, image(size))))
+    } else {
+        let size = args.next().map_or(1024, |s| s.parse().expect("size must be a number"));
+        encode(&mut app, size)
+    };
+    std::fs::write(&path, data).expect("could not write");
 }
 
-/// Two arrows on a rounded tile, on a 1024-point grid.
-fn draw(size: usize, background: Color) -> Vec<u32> {
-    let mut canvas = Canvas::new(Font::system().expect("no usable TrueType font found"));
-    canvas.begin(size, size, size as f32 / 1024.0, background);
-    canvas.rounded_rect(Rect::new(100.0, 100.0, 824.0, 824.0), 186.0, 0x1b1f27, 1.0);
-    let mut arrow = |x: f32, tail: f32, tip: f32, color: Color| {
-        let wing = if tip > tail { tip - 120.0 } else { tip + 120.0 };
-        canvas.polyline(&[(x, tail), (x, tip)], 72.0, color);
-        canvas.polyline(&[(x - 120.0, wing), (x, tip), (x + 120.0, wing)], 72.0, color);
-    };
-    arrow(364.0, 300.0, 724.0, 0x338ced);
-    arrow(660.0, 724.0, 300.0, 0xe76624);
-    canvas.pixels
+fn encode(app: &mut App, size: usize) -> Vec<u8> {
+    png::encode(size as u32, size as u32, app.icon(size).pixels.as_flattened())
+}
+
+/// A compiled Windows resource file (.res) with one icon in several sizes.
+fn resources(images: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    const ICON: u16 = 3;
+    const GROUP_ICON: u16 = 14;
+    let mut file = Vec::new();
+    entry(&mut file, 0, 0, &[]); // Marks the 32-bit format.
+    let mut group = Vec::new();
+    for part in [0, 1, images.len() as u16] {
+        group.extend(u16::to_le_bytes(part));
+    }
+    for (id, (size, data)) in (1u16..).zip(images) {
+        entry(&mut file, ICON, id, data);
+        group.extend([*size, *size, 0, 0, 1, 0, 32, 0]); // One plane, 32 bits per pixel
+        group.extend((data.len() as u32).to_le_bytes());
+        group.extend(id.to_le_bytes());
+    }
+    entry(&mut file, GROUP_ICON, 1, &group);
+    file
+}
+
+fn entry(file: &mut Vec<u8>, kind: u16, name: u16, data: &[u8]) {
+    const HEADER: u32 = 32;
+    file.extend((data.len() as u32).to_le_bytes());
+    file.extend(HEADER.to_le_bytes());
+    // 0xffff says that a number follows instead of a text.
+    for part in [0xffff, kind, 0xffff, name] {
+        file.extend(u16::to_le_bytes(part));
+    }
+    file.extend([0; 16]); // Versions, language and flags
+    file.extend(data);
+    file.resize(file.len().next_multiple_of(4), 0);
 }

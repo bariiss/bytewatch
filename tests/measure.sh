@@ -32,3 +32,11 @@ if [ "$measured" -lt $((expected * 95 / 100)) ] || [ "$measured" -gt $((expected
 	exit 1
 fi
 echo "measured $measured MB, expected about $expected MB"
+
+# One command, measured by "bytewatch run".
+${run[@]+"${run[@]}"} "$bytewatch" run -- curl --silent --fail --output /dev/null \
+	"https://speed.cloudflare.com/__down?bytes=${megabytes}000000" 2> "$output"
+cat "$output"
+grep -Eq '^  curl +(29|3[0-3])[.0-9]* MB down' "$output"
+grep -q '^Latency ' "$output"
+grep -q '^  Cloudflare' "$output"

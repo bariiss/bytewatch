@@ -1,26 +1,45 @@
-//! Windows window: plain Win32 and GDI.
+//! Windows window and notification area icon: plain Win32 and GDI.
+//!
+//! Closing the window leaves the icon in the notification area running.
 
 use crate::collect;
-use crate::ui::{App, DEFAULT_SIZE, Event, Key, MIN_SIZE, Response, TITLE};
+use crate::gfx::{Image, png};
+use crate::ui::{App, DEFAULT_SIZE, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
+use crate::units;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 type Handle = *mut c_void;
 
+const WM_NULL: u32 = 0x0000;
 const WM_DESTROY: u32 = 0x0002;
 const WM_PAINT: u32 = 0x000f;
+const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_SETTINGCHANGE: u32 = 0x001a;
 const WM_GETMINMAXINFO: u32 = 0x0024;
+const WM_SETICON: u32 = 0x0080;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_CHAR: u32 = 0x0102;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MOUSEWHEEL: u32 = 0x020a;
 const WM_MOUSELEAVE: u32 = 0x02a3;
 const WM_DPICHANGED: u32 = 0x02e0;
 /// Posted by the collector thread after each measurement.
 const WM_MEASURED: u32 = 0x8000;
+/// Mouse events on the notification area icon.
+const WM_ICON: u32 = 0x8001;
+/// Sent by a second Bytewatch, which then exits.
+const WM_OPEN: u32 = 0x8002;
+
+const CLASS_NAME: &str = "BytewatchWindow";
+const SHOW_NORMAL: i32 = 1;
+const HIDE: i32 = 0;
 
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
@@ -107,6 +126,34 @@ struct TrackMouse {
     hover_time: u32,
 }
 
+/// `ICONINFO`
+#[repr(C)]
+struct IconInfo {
+    is_icon: i32,
+    hotspot: [u32; 2],
+    mask: Handle,
+    color: Handle,
+}
+
+/// `NOTIFYICONDATAW`
+#[repr(C)]
+struct NotifyIcon {
+    size: u32,
+    window: Handle,
+    id: u32,
+    flags: u32,
+    message: u32,
+    icon: Handle,
+    tip: [u16; 128],
+    state: [u32; 2],
+    info: [u16; 256],
+    version: u32,
+    info_title: [u16; 64],
+    info_flags: u32,
+    guid: [u32; 4],
+    balloon_icon: Handle,
+}
+
 // Compared with the Windows SDK; a mismatch would corrupt memory.
 #[cfg(target_pointer_width = "64")]
 const _: () = {
@@ -114,6 +161,8 @@ const _: () = {
     assert!(size_of::<Message>() == 48);
     assert!(size_of::<PaintStruct>() == 72);
     assert!(size_of::<BitmapInfoHeader>() == 40);
+    assert!(size_of::<NotifyIcon>() == 976);
+    assert!(size_of::<IconInfo>() == 32);
 };
 
 #[link(name = "user32")]
@@ -151,11 +200,66 @@ unsafe extern "system" {
     fn BeginPaint(window: Handle, paint: *mut PaintStruct) -> Handle;
     fn EndPaint(window: Handle, paint: *const PaintStruct) -> i32;
     fn TrackMouseEvent(track: *mut TrackMouse) -> i32;
+    fn SendMessageW(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
+    fn FindWindowW(class: *const u16, title: *const u16) -> Handle;
+    fn SetWindowTextW(window: Handle, title: *const u16) -> i32;
+    fn SetForegroundWindow(window: Handle) -> i32;
+    fn RegisterWindowMessageW(name: *const u16) -> u32;
+    fn ChangeWindowMessageFilterEx(window: Handle, message: u32, action: u32, info: *mut c_void) -> i32;
+    fn CreateIconFromResourceEx(
+        data: *const u8,
+        size: u32,
+        icon: i32,
+        version: u32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> Handle;
+    fn PrivateExtractIconsW(
+        file: *const u16,
+        index: i32,
+        width: i32,
+        height: i32,
+        icons: *mut Handle,
+        ids: *mut u32,
+        count: u32,
+        flags: u32,
+    ) -> u32;
+    fn GetIconInfo(icon: Handle, info: *mut IconInfo) -> i32;
+    fn DestroyIcon(icon: Handle) -> i32;
+    fn GetDC(window: Handle) -> Handle;
+    fn ReleaseDC(window: Handle, context: Handle) -> i32;
+    fn OpenClipboard(window: Handle) -> i32;
+    fn GetClipboardData(format: u32) -> Handle;
+    fn CloseClipboard() -> i32;
+    fn CreatePopupMenu() -> Handle;
+    fn AppendMenuW(menu: Handle, flags: u32, id: usize, text: *const u16) -> i32;
+    fn TrackPopupMenu(
+        menu: Handle,
+        flags: u32,
+        x: i32,
+        y: i32,
+        reserved: i32,
+        window: Handle,
+        area: *const Rect,
+    ) -> i32;
+    fn DestroyMenu(menu: Handle) -> i32;
+    fn GetCursorPos(point: *mut Point) -> i32;
     fn MessageBoxW(window: Handle, text: *const u16, title: *const u16, kind: u32) -> i32;
 }
 
 #[link(name = "gdi32")]
 unsafe extern "system" {
+    fn GetDIBits(
+        context: Handle,
+        bitmap: Handle,
+        first_line: u32,
+        lines: u32,
+        pixels: *mut c_void,
+        info: *mut BitmapInfoHeader,
+        usage: u32,
+    ) -> i32;
+    fn DeleteObject(object: Handle) -> i32;
     fn SetDIBitsToDevice(
         context: Handle,
         x: i32,
@@ -187,6 +291,7 @@ unsafe extern "system" {
         directory: *const u16,
         show: i32,
     ) -> isize;
+    fn Shell_NotifyIconW(action: u32, data: *const NotifyIcon) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -207,6 +312,10 @@ unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn AttachConsole(process: u32) -> i32;
     fn SetDefaultDllDirectories(flags: u32) -> i32;
+    fn GlobalLock(memory: Handle) -> *const u16;
+    fn GlobalUnlock(memory: Handle) -> i32;
+    fn GlobalSize(memory: Handle) -> usize;
+    fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
 }
 
 static APP: Mutex<Option<App>> = Mutex::new(None);
@@ -224,10 +333,18 @@ pub fn run(state: App) -> Result<(), String> {
     const ARROW: usize = 32512;
     const OVERLAPPED_WINDOW: u32 = 0x00cf_0000;
     const DEFAULT_POSITION: i32 = i32::MIN;
-    const SHOW_NORMAL: i32 = 1;
 
+    let (class_name, title) = (wide(CLASS_NAME), wide(TITLE));
+    // SAFETY: both strings are NUL-terminated. The running copy may be hidden, so
+    // it is allowed to come to the front.
+    unsafe {
+        let running = FindWindowW(class_name.as_ptr(), title.as_ptr());
+        if !running.is_null() && PostMessageW(running, WM_OPEN, 0, 0) != 0 {
+            SetForegroundWindow(running);
+            return Ok(());
+        }
+    }
     *app() = Some(state);
-    let (class_name, title) = (wide("BytewatchWindow"), wide(TITLE));
     // SAFETY: every pointer refers to a live local value for the whole call,
     // and the window procedure matches the expected signature.
     let window = unsafe {
@@ -266,8 +383,15 @@ pub fn run(state: App) -> Result<(), String> {
     }
     let size = outer_size(window, DEFAULT_SIZE);
     apply_title_bar_theme(window);
+    set_window_icon(window);
+    add_notification_icon(window);
     // SAFETY: `window` is valid until the message loop ends.
     unsafe {
+        const ALLOW: u32 = 1;
+        // Bytewatch may run as administrator while the sender does not.
+        for message in [WM_OPEN, taskbar_created()] {
+            ChangeWindowMessageFilterEx(window, message, ALLOW, null_mut());
+        }
         SetWindowPos(window, null_mut(), 0, 0, size.x, size.y, SWP_NOMOVE | SWP_NOZORDER);
         ShowWindow(window, SHOW_NORMAL);
     }
@@ -291,6 +415,244 @@ pub fn run(state: App) -> Result<(), String> {
     }
     collect::shutdown();
     Ok(())
+}
+
+/// Keeps Ctrl+C from ending this program. Programs started later are unaffected.
+pub fn ignore_interrupts() {
+    extern "system" fn handled(_: u32) -> i32 {
+        1
+    }
+    // SAFETY: the handler does nothing and lives forever.
+    unsafe { SetConsoleCtrlHandler(handled, 1) };
+}
+
+/// Windows Explorer sends this after it restarted and lost all icons.
+fn taskbar_created() -> u32 {
+    static MESSAGE: LazyLock<u32> = LazyLock::new(|| {
+        let name = wide("TaskbarCreated");
+        // SAFETY: the name is NUL-terminated.
+        unsafe { RegisterWindowMessageW(name.as_ptr()) }
+    });
+    *MESSAGE
+}
+
+fn logo(size: usize) -> Handle {
+    const ICON_VERSION: u32 = 0x0003_0000;
+    let Some(image) = app().as_mut().map(|app| app.icon(size)) else { return null_mut() };
+    let data = png::encode(size as u32, size as u32, image.pixels.as_flattened());
+    let (len, size) = (data.len() as u32, size as i32);
+    // SAFETY: the pointer and length describe `data`, a complete PNG file.
+    unsafe { CreateIconFromResourceEx(data.as_ptr(), len, 1, ICON_VERSION, size, size, 0) }
+}
+
+fn set_window_icon(window: Handle) {
+    const SMALL: usize = 0;
+    const BIG: usize = 1;
+    let points = scale(window) * 16.0;
+    for (kind, size) in [(SMALL, points), (BIG, points * 2.0)] {
+        let icon = logo(size as usize);
+        // SAFETY: the icon stays valid for the life of the process.
+        unsafe { SendMessageW(window, WM_SETICON, kind, icon as isize) };
+    }
+}
+
+/// Whether the icon exists. Without it, closing the window has to quit.
+static HAS_ICON: AtomicBool = AtomicBool::new(false);
+
+fn add_notification_icon(window: Handle) {
+    const ADD: u32 = 0;
+    const WITH_MESSAGE_ICON_TIP: u32 = 1 | 2 | 4;
+    let icon = logo((scale(window) * 16.0) as usize);
+    let data = notify_icon(window, WITH_MESSAGE_ICON_TIP, icon, TITLE);
+    // SAFETY: `data` is a complete structure of the size it states.
+    HAS_ICON.store(unsafe { Shell_NotifyIconW(ADD, &data) } != 0, Ordering::Relaxed);
+}
+
+fn update_notification_icon(window: Handle) {
+    const MODIFY: u32 = 1;
+    const WITH_TIP: u32 = 4;
+    let Some(rate) = app().as_ref().map(App::rate) else { return };
+    let tip = format!("{TITLE}\nDownload {}\nUpload {}", units::rate(rate.rx), units::rate(rate.tx));
+    // SAFETY: as in `add_notification_icon`.
+    unsafe { Shell_NotifyIconW(MODIFY, &notify_icon(window, WITH_TIP, null_mut(), &tip)) };
+}
+
+fn remove_notification_icon(window: Handle) {
+    const DELETE: u32 = 2;
+    // SAFETY: as in `add_notification_icon`.
+    unsafe { Shell_NotifyIconW(DELETE, &notify_icon(window, 0, null_mut(), "")) };
+}
+
+fn notify_icon(window: Handle, flags: u32, icon: Handle, text: &str) -> NotifyIcon {
+    let mut tip = [0u16; 128];
+    // The last character stays zero.
+    for (to, from) in tip[..127].iter_mut().zip(text.encode_utf16()) {
+        *to = from;
+    }
+    NotifyIcon {
+        size: size_of::<NotifyIcon>() as u32,
+        window,
+        id: 1,
+        flags,
+        message: WM_ICON,
+        icon,
+        tip,
+        state: [0; 2],
+        info: [0; 256],
+        version: 0,
+        info_title: [0; 64],
+        info_flags: 0,
+        guid: [0; 4],
+        balloon_icon: null_mut(),
+    }
+}
+
+/// Four bytes per pixel, rows from top to bottom.
+fn bitmap_header(width: i32, height: i32) -> BitmapInfoHeader {
+    BitmapInfoHeader {
+        size: size_of::<BitmapInfoHeader>() as u32,
+        width,
+        height: -height, // Negative means top to bottom.
+        planes: 1,
+        bit_count: 32,
+        compression: 0,
+        image_size: 0,
+        x_per_meter: 0,
+        y_per_meter: 0,
+        colors_used: 0,
+        colors_important: 0,
+    }
+}
+
+/// Icon inside a program file.
+pub fn app_icon(path: &str) -> Option<Image> {
+    const SIZE: usize = 64;
+    // Paths from kernel events start with a device instead of a drive letter.
+    let path = if path.starts_with(r"\Device\") { format!(r"\\?\GLOBALROOT{path}") } else { path.to_owned() };
+    let mut icon: Handle = null_mut();
+    let mut info = IconInfo { is_icon: 0, hotspot: [0; 2], mask: null_mut(), color: null_mut() };
+    let size = SIZE as i32;
+    let mut pixels = vec![[0u8; 4]; SIZE * SIZE];
+    // SAFETY: all buffers are as large as stated and every handle is released.
+    let lines = unsafe {
+        let found = PrivateExtractIconsW(wide(&path).as_ptr(), 0, size, size, &mut icon, &mut 0, 1, 0);
+        if found != 1 || icon.is_null() {
+            return None;
+        }
+        let mut lines = 0;
+        if GetIconInfo(icon, &mut info) != 0 {
+            let mut header = bitmap_header(size, size);
+            let context = GetDC(null_mut());
+            lines =
+                GetDIBits(context, info.color, 0, SIZE as u32, pixels.as_mut_ptr().cast(), &mut header, 0);
+            ReleaseDC(null_mut(), context);
+            DeleteObject(info.mask);
+            DeleteObject(info.color);
+        }
+        DestroyIcon(icon);
+        lines
+    };
+    for pixel in &mut pixels {
+        pixel.swap(0, 2); // Windows stores blue first.
+    }
+    // Very old icons have no opacity and would be invisible.
+    let visible = lines == size && pixels.iter().any(|pixel| pixel[3] > 0);
+    visible.then_some(Image { width: SIZE, height: SIZE, pixels })
+}
+
+fn clipboard_text(window: Handle) -> String {
+    const UNICODE_TEXT: u32 = 13;
+    let mut text = Vec::new();
+    // SAFETY: the clipboard stays open while its memory is read, and the
+    // reading ends at the size of that memory.
+    unsafe {
+        if OpenClipboard(window) == 0 {
+            return String::new();
+        }
+        let memory = GetClipboardData(UNICODE_TEXT);
+        if !memory.is_null() {
+            let data = GlobalLock(memory);
+            if !data.is_null() {
+                let units = std::slice::from_raw_parts(data, GlobalSize(memory) / 2);
+                text.extend(units.iter().copied().take_while(|unit| *unit != 0).take(200));
+                GlobalUnlock(memory);
+            }
+        }
+        CloseClipboard();
+    }
+    String::from_utf16_lossy(&text)
+}
+
+fn show_window(window: Handle) {
+    // SAFETY: `window` is valid.
+    unsafe {
+        ShowWindow(window, SHOW_NORMAL);
+        SetForegroundWindow(window);
+    }
+}
+
+/// Menu of the notification area icon.
+fn show_menu(window: Handle) {
+    const LISTED: usize = 5;
+    const SEPARATOR: u32 = 0x800;
+    const GRAYED: u32 = 0x1;
+    const RETURN_COMMAND_RIGHT_BUTTON: u32 = 0x0100 | 0x0002;
+    const OPEN: usize = 1;
+    const ABOUT: usize = 2;
+    const WEBSITE: usize = 3;
+    const QUIT: usize = 4;
+
+    let busiest = app().as_ref().map(|app| app.busiest(LISTED)).unwrap_or_default();
+    let mut items: Vec<(u32, usize, String)> =
+        busiest.into_iter().map(|app| (0, OPEN, app.replace('&', "&&"))).collect();
+    if items.is_empty() {
+        items.push((GRAYED, 0, "Nothing uses the network right now".into()));
+    }
+    items.extend([
+        (SEPARATOR, 0, String::new()),
+        (0, OPEN, format!("Open {TITLE}")),
+        (0, ABOUT, format!("About {TITLE}")),
+        (0, WEBSITE, format!("{TITLE} on GitHub")),
+        (SEPARATOR, 0, String::new()),
+        (0, QUIT, format!("Quit {TITLE}")),
+    ]);
+    // SAFETY: all strings are NUL-terminated and copied; the menu is destroyed.
+    let chosen = unsafe {
+        let menu = CreatePopupMenu();
+        for (flags, id, text) in &items {
+            AppendMenuW(menu, *flags, *id, wide(text).as_ptr());
+        }
+        let mut at = Point::default();
+        GetCursorPos(&mut at);
+        // Both calls around the menu make it close when the user clicks elsewhere.
+        SetForegroundWindow(window);
+        let chosen = TrackPopupMenu(menu, RETURN_COMMAND_RIGHT_BUTTON, at.x, at.y, 0, window, null());
+        PostMessageW(window, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        chosen
+    };
+    match usize::try_from(chosen).unwrap_or(0) {
+        OPEN => show_window(window),
+        ABOUT => {
+            if let Some(app) = app().as_mut() {
+                app.show_about();
+            }
+            show_window(window);
+            redraw(window);
+        }
+        WEBSITE => open_website(window),
+        // SAFETY: called on the thread that owns the window.
+        QUIT => unsafe {
+            DestroyWindow(window);
+        },
+        _ => {}
+    }
+}
+
+fn open_website(window: Handle) {
+    let (verb, address) = (wide("open"), wide(WEBSITE));
+    // SAFETY: all strings are NUL-terminated and outlive the call.
+    unsafe { ShellExecuteW(window, verb.as_ptr(), address.as_ptr(), null(), null(), SHOW_NORMAL) };
 }
 
 pub fn message_box(text: &str) {
@@ -347,9 +709,16 @@ fn prefers_dark() -> bool {
 
 fn apply_title_bar_theme(window: Handle) {
     const USE_IMMERSIVE_DARK_MODE: u32 = 20;
-    let dark = i32::from(prefers_dark());
-    // SAFETY: the attribute is a 4-byte BOOL. Older versions ignore it.
-    unsafe { DwmSetWindowAttribute(window, USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), 4) };
+    const CAPTION_COLOR: u32 = 35;
+    let dark = prefers_dark();
+    // Windows stores blue first.
+    let color = App::background(dark).swap_bytes() >> 8;
+    let dark = i32::from(dark);
+    // SAFETY: both attributes have 4 bytes. Older versions ignore them.
+    unsafe {
+        DwmSetWindowAttribute(window, USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), 4);
+        DwmSetWindowAttribute(window, CAPTION_COLOR, (&raw const color).cast(), 4);
+    }
 }
 
 fn dispatch(window: Handle, event: Event) {
@@ -358,6 +727,7 @@ fn dispatch(window: Handle, event: Event) {
         Response::Nothing => {}
         Response::Redraw => redraw(window),
         Response::RequestAccess => restart_as_administrator(window),
+        Response::OpenWebsite => open_website(window),
     }
 }
 
@@ -369,14 +739,18 @@ fn redraw(window: Handle) {
 /// Starts an elevated copy, which makes Windows ask for permission, and closes
 /// this one. If the user declines, nothing changes.
 fn restart_as_administrator(window: Handle) {
-    const SHOW_NORMAL: i32 = 1;
     let Ok(program) = std::env::current_exe() else { return };
     let (verb, program) = (wide("runas"), wide(&program.to_string_lossy()));
+    // The new copy looks for a window with our title, and must not find this one.
+    let (waiting, title) = (wide("Restarting as administrator…"), wide(TITLE));
     // SAFETY: all strings are NUL-terminated and outlive the call.
     unsafe {
+        SetWindowTextW(window, waiting.as_ptr());
         let result = ShellExecuteW(window, verb.as_ptr(), program.as_ptr(), null(), null(), SHOW_NORMAL);
         if result > 32 {
             DestroyWindow(window);
+        } else {
+            SetWindowTextW(window, title.as_ptr());
         }
     }
 }
@@ -395,7 +769,20 @@ unsafe extern "system" fn window_procedure(
     match message {
         WM_PAINT => paint(window),
         WM_ERASEBKGND => return 1, // Painting covers everything.
-        WM_MEASURED => redraw(window),
+        WM_MEASURED => {
+            redraw(window);
+            update_notification_icon(window);
+        }
+        WM_ICON => match lparam as u32 {
+            WM_LBUTTONUP => show_window(window),
+            WM_RBUTTONUP => show_menu(window),
+            _ => {}
+        },
+        WM_OPEN => show_window(window),
+        WM_CLOSE if HAS_ICON.load(Ordering::Relaxed) => {
+            // SAFETY: `window` is valid; it only disappears from the screen.
+            unsafe { ShowWindow(window, HIDE) };
+        }
         WM_SETTINGCHANGE => {
             apply_title_bar_theme(window);
             redraw(window);
@@ -420,13 +807,32 @@ unsafe extern "system" fn window_procedure(
         }
         WM_KEYDOWN => {
             let key = match wparam {
-                0x20 => Key::Space,
-                0x1b => Key::Escape,
                 0x26 => Key::Up,
                 0x28 => Key::Down,
                 _ => return 0,
             };
             dispatch(window, Event::Key(key));
+        }
+        WM_CHAR => {
+            const CONTROL_F: usize = 0x06;
+            const CONTROL_V: usize = 0x16;
+            let event = match wparam {
+                0x08 => Event::Key(Key::Backspace),
+                0x09 => Event::Key(Key::Tab),
+                0x0d => Event::Key(Key::Enter),
+                0x1b => Event::Key(Key::Escape),
+                0x20 => Event::Key(Key::Space),
+                CONTROL_F => Event::Key(Key::Find),
+                CONTROL_V => {
+                    clipboard_text(window).trim().chars().for_each(|c| dispatch(window, Event::Text(c)));
+                    return 0;
+                }
+                _ => match char::from_u32(wparam as u32).filter(|c| !c.is_control()) {
+                    Some(c) => Event::Text(c),
+                    None => return 0,
+                },
+            };
+            dispatch(window, event);
         }
         WM_GETMINMAXINFO => {
             // SAFETY: for this message `lparam` points to a MINMAXINFO.
@@ -440,8 +846,12 @@ unsafe extern "system" fn window_procedure(
                 SetWindowPos(window, null_mut(), r.left, r.top, width, height, SWP_NOZORDER);
             }
         }
-        // SAFETY: called on the thread that runs the message loop.
-        WM_DESTROY => unsafe { PostQuitMessage(0) },
+        WM_DESTROY => {
+            remove_notification_icon(window);
+            // SAFETY: called on the thread that runs the message loop.
+            unsafe { PostQuitMessage(0) };
+        }
+        _ if message == taskbar_created() => add_notification_icon(window),
         // SAFETY: forwards the unmodified arguments.
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
@@ -463,19 +873,7 @@ fn paint(window: Handle) {
         && let Some(app) = app().as_mut()
     {
         let pixels = app.render(width as usize, height as usize, scale(window), prefers_dark());
-        let info = BitmapInfoHeader {
-            size: size_of::<BitmapInfoHeader>() as u32,
-            width,
-            height: -height, // Negative: rows run from top to bottom.
-            planes: 1,
-            bit_count: 32,
-            compression: 0,
-            image_size: 0,
-            x_per_meter: 0,
-            y_per_meter: 0,
-            colors_used: 0,
-            colors_important: 0,
-        };
+        let info = bitmap_header(width, height);
         let (w, h) = (width as u32, height as u32);
         // SAFETY: `pixels` holds width * height 32-bit values as described by `info`.
         unsafe { SetDIBitsToDevice(context, 0, 0, w, h, 0, 0, 0, h, pixels.as_ptr().cast(), &info, 0) };

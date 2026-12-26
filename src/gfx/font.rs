@@ -21,6 +21,9 @@ pub struct Font {
     digit_advance: f32,
 }
 
+/// How much an edge moves in bold text, for a font size of 1.
+pub const BOLD: f32 = 0.014;
+
 impl Font {
     /// Loads the interface font of the running system.
     pub fn system() -> Option<Self> {
@@ -82,6 +85,39 @@ impl Font {
         let _ = self.collect(glyph, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0, &mut out);
         for point in out.iter_mut().flatten() {
             *point = (point.0 / self.units_per_em, -point.1 / self.units_per_em);
+        }
+        out
+    }
+
+    /// `outlines`, but bolder. Every edge moves outwards by `BOLD`.
+    pub fn bold_outlines(&self, glyph: u16) -> Vec<Vec<Point>> {
+        let mut out = self.outlines(glyph);
+        let area = |outline: &Vec<Point>| {
+            let next = outline.iter().cycle().skip(1);
+            outline.iter().zip(next).map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum::<f32>()
+        };
+        // Holes run the other way round, so one direction works for both.
+        let outwards = out.iter().map(area).sum::<f32>().signum() * BOLD;
+        for outline in &mut out {
+            outline.dedup_by(|a, b| (a.0 - b.0).hypot(a.1 - b.1) < 1e-4);
+            if outline.len() > 2 && outline.first() == outline.last() {
+                outline.pop();
+            }
+            let count = outline.len();
+            let direction = |from: Point, to: Point| {
+                let length = (to.0 - from.0).hypot(to.1 - from.1).max(1e-6);
+                ((to.0 - from.0) / length, (to.1 - from.1) / length)
+            };
+            *outline = (0..count)
+                .map(|i| {
+                    let at = outline[i];
+                    let before = direction(outline[(i + count - 1) % count], at);
+                    let after = direction(at, outline[(i + 1) % count]);
+                    // Sharp corners would otherwise grow long spikes.
+                    let reach = outwards / (1.0 + before.0 * after.0 + before.1 * after.1).max(0.5);
+                    (at.0 + (before.1 + after.1) * reach, at.1 - (before.0 + after.0) * reach)
+                })
+                .collect();
         }
         out
     }

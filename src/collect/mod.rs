@@ -1,6 +1,7 @@
 //! Reads traffic counters from the operating system once per second.
 
-pub mod names;
+mod names;
+mod owners;
 
 #[cfg(target_os = "linux")]
 #[path = "linux/mod.rs"]
@@ -9,7 +10,7 @@ mod os;
 #[path = "macos.rs"]
 mod os;
 #[cfg(windows)]
-#[path = "windows.rs"]
+#[path = "windows/mod.rs"]
 mod os;
 
 use crate::model::{Reading, Traffic};
@@ -41,19 +42,44 @@ pub fn spawn(on_update: impl Fn(Update) + Send + 'static) {
         .expect("could not start the collector thread");
 }
 
+/// An open measurement. Use it on one thread only: on Linux, starting it turns
+/// on the rights of the calling thread.
+pub struct Session {
+    collector: os::Collector,
+    last: Instant,
+}
+
+impl Session {
+    pub fn start() -> Self {
+        Self { collector: os::Collector::new(), last: Instant::now() }
+    }
+
+    /// Everything since the previous sample.
+    pub fn sample(&mut self) -> Update {
+        let reading = self.collector.sample();
+        let now = Instant::now();
+        let seconds = (now - self.last).as_secs_f64();
+        self.last = now;
+        Update { reading, seconds, notice: self.collector.notice() }
+    }
+
+    /// Whether traffic can be tied to processes at all.
+    pub fn sees_apps(&self) -> bool {
+        self.collector.sees_apps()
+    }
+
+    pub fn notice(&self) -> Option<Notice> {
+        self.collector.notice()
+    }
+}
+
 pub fn run(on_update: impl Fn(Update)) {
-    let mut collector = os::Collector::new();
-    let mut last = Instant::now();
-    let mut next = last + INTERVAL;
+    let mut session = Session::start();
+    let mut next = Instant::now() + INTERVAL;
     loop {
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
-        let mut reading = collector.sample();
-        for (name, _) in &mut reading.apps {
-            names::remove_control_characters(name);
-        }
+        on_update(session.sample());
         let now = Instant::now();
-        on_update(Update { reading, seconds: (now - last).as_secs_f64(), notice: collector.notice() });
-        last = now;
         next += INTERVAL;
         if next < now {
             // The machine slept or stalled: do not fire a burst to catch up.

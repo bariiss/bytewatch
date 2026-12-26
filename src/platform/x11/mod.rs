@@ -4,7 +4,7 @@
 mod protocol;
 
 use crate::collect::{self, Update};
-use crate::ui::{App, DEFAULT_SIZE, Event, Key, MIN_SIZE, Response, TITLE};
+use crate::ui::{App, DEFAULT_SIZE, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
 use protocol::{Connection, Message, read_message, u16_at, u32_at};
 use std::io;
 use std::path::Path;
@@ -26,7 +26,7 @@ struct Window {
     window: u32,
     gc: u32,
     delete_window: u32,
-    keys: Vec<(u8, u32)>,
+    keys: Vec<(u8, [u32; 2])>,
     size: (u16, u16),
     scale: f32,
     dark: bool,
@@ -41,7 +41,7 @@ enum Next {
 }
 
 impl Window {
-    fn open(app: App) -> io::Result<Self> {
+    fn open(mut app: App) -> io::Result<Self> {
         let mut x = Connection::open()?;
         let resources = x.string_property(x.root(), protocol::RESOURCE_MANAGER).unwrap_or_default();
         let scale = scale_from(&resources);
@@ -56,6 +56,11 @@ impl Window {
         x.set_text(window, net_name, utf8, TITLE)?;
         x.set_text(window, protocol::WM_CLASS, protocol::STRING, "bytewatch\0bytewatch\0")?;
         x.set_values(window, protocols, protocol::ATOM, &[delete_window])?;
+        const ICON: usize = 64;
+        let mut icon = vec![ICON as u32, ICON as u32];
+        icon.extend(app.icon(ICON).pixels.iter().map(|[r, g, b, a]| u32::from_be_bytes([*a, *r, *g, *b])));
+        let net_icon = x.atom("_NET_WM_ICON")?;
+        x.set_values(window, net_icon, protocol::CARDINAL, &icon)?;
         let mut hints = [0u32; 18];
         hints[0] = 1 << 4; // Only the minimum size is set.
         (hints[5], hints[6]) = (pixels(MIN_SIZE.0).into(), pixels(MIN_SIZE.1).into());
@@ -113,13 +118,26 @@ impl Window {
         };
         let event = match (head[0] & 0x7f, head[1]) {
             (2, code) => {
-                let symbol = self.keys.iter().find(|(c, _)| *c == code).map(|(_, symbol)| *symbol);
-                match symbol {
-                    Some(0x20) => Event::Key(Key::Space),
-                    Some(0xff1b) => Event::Key(Key::Escape),
-                    Some(0xff52) => Event::Key(Key::Up),
-                    Some(0xff54) => Event::Key(Key::Down),
-                    _ => return Next::Wait,
+                const SHIFT: u16 = 1;
+                const CONTROL: u16 = 4;
+                const ALT: u16 = 8;
+                let modifiers = u16_at(&head, 28);
+                let Some((_, symbols)) = self.keys.iter().find(|(c, _)| *c == code) else {
+                    return Next::Wait;
+                };
+                match symbols[usize::from(modifiers & SHIFT)] {
+                    0x20 => Event::Key(Key::Space),
+                    0xff08 => Event::Key(Key::Backspace),
+                    0xff09 => Event::Key(Key::Tab),
+                    0xff0d | 0xff8d => Event::Key(Key::Enter),
+                    0xff1b => Event::Key(Key::Escape),
+                    0xff52 => Event::Key(Key::Up),
+                    0xff54 => Event::Key(Key::Down),
+                    0x66 if modifiers & CONTROL != 0 => Event::Key(Key::Find),
+                    symbol => match character(symbol).filter(|_| modifiers & (CONTROL | ALT) == 0) {
+                        Some(c) => Event::Text(c),
+                        None => return Next::Wait,
+                    },
                 }
             }
             (4, 1) => Event::Click(point().0, point().1),
@@ -137,13 +155,44 @@ impl Window {
             (33, _) if u32_at(&head, 12) == self.delete_window => return Next::Quit,
             _ => return Next::Wait,
         };
-        if self.app.handle(event) == Response::Nothing { Next::Wait } else { Next::Redraw }
+        match self.app.handle(event) {
+            Response::Nothing => Next::Wait,
+            Response::Redraw | Response::RequestAccess => Next::Redraw,
+            Response::OpenWebsite => {
+                open_website();
+                Next::Wait
+            }
+        }
     }
 
     fn draw(&mut self) -> io::Result<()> {
         let (width, height) = (usize::from(self.size.0), usize::from(self.size.1));
         let pixels = self.app.render(width, height, self.scale, self.dark);
         self.x.put_image(self.window, self.gc, width, pixels)
+    }
+}
+
+/// The letter that a key symbol stands for.
+fn character(symbol: u32) -> Option<char> {
+    match symbol {
+        0x21..=0x7e | 0xa0..=0xff => char::from_u32(symbol),
+        // Turkish letters from the time before Unicode.
+        0x1aa => Some('Ş'),
+        0x1ba => Some('ş'),
+        0x2a9 => Some('İ'),
+        0x2ab => Some('Ğ'),
+        0x2b9 => Some('ı'),
+        0x2bb => Some('ğ'),
+        0x0100_0100..=0x0110_ffff => char::from_u32(symbol - 0x0100_0000),
+        _ => None,
+    }
+}
+
+/// `xdg-open` is how Linux desktops open an address in the user's browser.
+fn open_website() {
+    if let Ok(mut opener) = std::process::Command::new("xdg-open").arg(WEBSITE).spawn() {
+        // Collect its exit status, or it would stay around as a zombie.
+        std::thread::spawn(move || opener.wait());
     }
 }
 

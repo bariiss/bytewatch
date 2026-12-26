@@ -1,4 +1,4 @@
-use super::font::Font;
+use super::font::{BOLD, Font};
 use super::raster::{self, Coverage, Point};
 use std::collections::HashMap;
 use std::f32::consts::TAU;
@@ -39,8 +39,32 @@ pub enum Align {
     Right,
 }
 
-/// Glyph id, pixel size (bits) and horizontal sub-pixel step.
-type GlyphKey = (u16, u32, u8);
+/// Red, green, blue and opacity for each pixel, top row first.
+#[derive(Clone, Debug, Default)]
+pub struct Image {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<[u8; 4]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Weight {
+    Regular,
+    Bold,
+}
+
+/// Size and weight of text.
+#[derive(Clone, Copy, Debug)]
+pub struct Style(pub f32, pub Weight);
+
+impl From<f32> for Style {
+    fn from(size: f32) -> Self {
+        Self(size, Weight::Regular)
+    }
+}
+
+/// Glyph id, weight, pixel size (bits) and horizontal sub-pixel step.
+type GlyphKey = (u16, Weight, u32, u8);
 
 /// Draws in logical points; `scale` maps them to physical pixels.
 #[derive(Debug)]
@@ -105,23 +129,63 @@ impl Canvas {
     }
 
     pub fn rounded_rect(&mut self, area: Rect, radius: f32, color: Color, alpha: f32) {
-        let r = radius.min(area.w / 2.0).min(area.h / 2.0).max(0.0);
-        let corners = [
-            (area.right() - r, area.y + r, 0.75),
-            (area.right() - r, area.bottom() - r, 0.0),
-            (area.x + r, area.bottom() - r, 0.25),
-            (area.x + r, area.y + r, 0.5),
-        ];
-        let outline = corners
-            .iter()
-            .flat_map(|&(cx, cy, turn)| {
-                (0..=8u8).map(move |i| {
-                    let angle = (turn + f32::from(i) / 32.0) * TAU;
-                    (cx + r * angle.cos(), cy + r * angle.sin())
-                })
-            })
-            .collect();
-        self.polygon(outline, color, alpha);
+        self.polygon(rounded(area, radius), color, alpha);
+    }
+
+    /// Draws `image` scaled to `area`, averaging pixels where it gets smaller.
+    pub fn image(&mut self, area: Rect, image: &Image) {
+        let target = self.snap(area);
+        if target.w < 1.0 || target.h < 1.0 {
+            return;
+        }
+        let (step_x, step_y) = (image.width as f32 / target.w, image.height as f32 / target.h);
+        let span = |at: f32, step: f32, limit: usize| {
+            let first = ((at * step) as usize).min(limit.saturating_sub(1));
+            first..(((at + 1.0) * step).round() as usize).clamp(first + 1, limit.max(first + 1))
+        };
+        for row in 0..target.h as usize {
+            for column in 0..target.w as usize {
+                let (x, y) = (target.x + column as f32, target.y + row as f32);
+                if !self.clip.contains((x, y)) {
+                    continue;
+                }
+                let (mut sum, mut count) = ([0u32; 4], 0);
+                for source_y in span(row as f32, step_y, image.height) {
+                    for source_x in span(column as f32, step_x, image.width) {
+                        let [red, green, blue, alpha] =
+                            image.pixels[source_y * image.width + source_x].map(u32::from);
+                        sum[0] += red * alpha;
+                        sum[1] += green * alpha;
+                        sum[2] += blue * alpha;
+                        sum[3] += alpha;
+                        count += 1;
+                    }
+                }
+                let average = |channel: usize| sum[channel].checked_div(sum[3]);
+                if let (Some(red), Some(green), Some(blue)) = (average(0), average(1), average(2)) {
+                    let alpha = sum[3] as f32 / (count * 255) as f32;
+                    let pixel = &mut self.pixels[y as usize * self.width + x as usize];
+                    *pixel = blend(*pixel, (red << 16) | (green << 8) | blue, alpha);
+                }
+            }
+        }
+    }
+
+    /// Draws on a transparent background. The canvas itself has none, but drawing
+    /// on black and on white shows how much of the background is visible.
+    pub fn cutout(&mut self, size: (usize, usize), scale: f32, draw: impl Fn(&mut Self)) -> Image {
+        let mut on = |background| {
+            self.begin(size.0, size.1, scale, background);
+            draw(self);
+            std::mem::take(&mut self.pixels)
+        };
+        let (on_black, on_white) = (on(0x000000), on(0xffffff));
+        let pixels = on_black.iter().zip(&on_white).map(|(black, white)| {
+            let alpha = 255 - (white & 0xff).saturating_sub(black & 0xff);
+            let color = |shift: u32| ((black >> shift & 0xff) * 255 / alpha.max(1)).min(255) as u8;
+            [color(16), color(8), color(0), alpha as u8]
+        });
+        Image { width: size.0, height: size.1, pixels: pixels.collect() }
     }
 
     pub fn circle(&mut self, center: Point, radius: f32, color: Color) {
@@ -129,13 +193,34 @@ impl Canvas {
     }
 
     pub fn polygon(&mut self, outline: Vec<Point>, color: Color, alpha: f32) {
-        self.shape(vec![outline], color, alpha);
+        self.shape(vec![outline], color, |_| alpha);
+    }
+
+    /// Fills a shape whose opacity changes evenly between two heights, each
+    /// given as (y, opacity).
+    pub fn gradient(&mut self, outline: Vec<Point>, color: Color, from: (f32, f32), to: (f32, f32)) {
+        let scale = self.scale;
+        self.shape(vec![outline], color, |row| {
+            let part = (row as f32 / scale - from.0) / (to.0 - from.0);
+            from.1 + (to.1 - from.1) * part.clamp(0.0, 1.0)
+        });
     }
 
     /// Strokes a line through `points` with round joins and caps.
     pub fn polyline(&mut self, points: &[Point], width: f32, color: Color) {
         let half = width / 2.0;
-        let mut parts: Vec<Vec<Point>> = points.iter().map(|&p| circle(p, half)).collect();
+        // Only ends and corners need a circle. In a smooth curve the segments
+        // already meet, and circles would show as beads.
+        let is_corner = |i: usize| {
+            let (Some(&before), Some(&after)) = (points.get(i.wrapping_sub(1)), points.get(i + 1)) else {
+                return true;
+            };
+            let (a, b) = (points[i].0 - before.0, points[i].1 - before.1);
+            let (c, d) = (after.0 - points[i].0, after.1 - points[i].1);
+            a * c + b * d < 0.95 * a.hypot(b) * c.hypot(d)
+        };
+        let mut parts: Vec<Vec<Point>> =
+            (0..points.len()).filter(|&i| is_corner(i)).map(|i| circle(points[i], half)).collect();
         for pair in points.windows(2) {
             let ((ax, ay), (bx, by)) = (pair[0], pair[1]);
             let length = (bx - ax).hypot(by - ay);
@@ -150,10 +235,11 @@ impl Canvas {
                 ]);
             }
         }
-        self.shape(parts, color, 1.0);
+        self.shape(parts, color, |_| 1.0);
     }
 
-    fn shape(&mut self, mut outlines: Vec<Vec<Point>>, color: Color, alpha: f32) {
+    /// `alpha` gives the opacity of a pixel row.
+    fn shape(&mut self, mut outlines: Vec<Vec<Point>>, color: Color, alpha: impl Fn(i32) -> f32) {
         for point in outlines.iter_mut().flatten() {
             *point = (point.0 * self.scale, point.1 * self.scale);
         }
@@ -161,40 +247,49 @@ impl Canvas {
         composite(&mut self.pixels, self.width, self.clip, &coverage, (0, 0), color, alpha);
     }
 
-    pub fn text_width(&self, text: &str, size: f32) -> f32 {
-        text.chars().map(|c| self.font.advance(c).0).sum::<f32>() * size
+    pub fn text_width(&self, text: &str, style: impl Into<Style>) -> f32 {
+        let Style(size, weight) = style.into();
+        text.chars().map(|c| self.font.advance(c).0 + extra_advance(weight)).sum::<f32>() * size
     }
 
     /// Draws one line of text, vertically centred on `y` by its capital letters.
-    pub fn text(&mut self, text: &str, (x, y): Point, size: f32, color: Color, align: Align) {
+    pub fn text(&mut self, text: &str, (x, y): Point, style: impl Into<Style>, color: Color, align: Align) {
+        let style = style.into();
+        let Style(size, weight) = style;
         let offset = match align {
             Align::Left => 0.0,
-            Align::Center => self.text_width(text, size) / 2.0,
-            Align::Right => self.text_width(text, size),
+            Align::Center => self.text_width(text, style) / 2.0,
+            Align::Right => self.text_width(text, style),
         };
         let pixel_size = size * self.scale;
         let baseline = (y * self.scale + self.font.cap_height * pixel_size / 2.0).round() as i32;
         let mut pen = (x - offset) * self.scale;
         for c in text.chars() {
             let (advance, inset) = self.font.advance(c);
-            let at = pen + inset * pixel_size;
+            let extra = extra_advance(weight);
+            let at = pen + (inset + extra / 2.0) * pixel_size;
             let step = ((at - at.floor()) * 4.0) as u8;
             let glyph = self.font.glyph(c);
-            let coverage = self.glyphs.entry((glyph, pixel_size.to_bits(), step)).or_insert_with(|| {
-                let mut outlines = self.font.outlines(glyph);
-                for point in outlines.iter_mut().flatten() {
-                    *point = (point.0 * pixel_size + f32::from(step) / 4.0, point.1 * pixel_size);
-                }
-                raster::fill(&outlines)
-            });
+            let coverage =
+                self.glyphs.entry((glyph, weight, pixel_size.to_bits(), step)).or_insert_with(|| {
+                    let mut outlines = match weight {
+                        Weight::Regular => self.font.outlines(glyph),
+                        Weight::Bold => self.font.bold_outlines(glyph),
+                    };
+                    for point in outlines.iter_mut().flatten() {
+                        *point = (point.0 * pixel_size + f32::from(step) / 4.0, point.1 * pixel_size);
+                    }
+                    raster::fill(&outlines)
+                });
             let origin = (at.floor() as i32, baseline);
-            composite(&mut self.pixels, self.width, self.clip, coverage, origin, color, 1.0);
-            pen += advance * pixel_size;
+            composite(&mut self.pixels, self.width, self.clip, coverage, origin, color, |_| 1.0);
+            pen += (advance + extra) * pixel_size;
         }
     }
 
     /// Shortens `text` with an ellipsis until it fits.
-    pub fn elide(&self, text: &str, size: f32, max_width: f32) -> String {
+    pub fn elide(&self, text: &str, style: impl Into<Style>, max_width: f32) -> String {
+        let size = style.into();
         if self.text_width(text, size) <= max_width {
             return text.to_owned();
         }
@@ -219,6 +314,67 @@ impl Canvas {
     }
 }
 
+/// Bold letters are wider, so they also need more room.
+fn extra_advance(weight: Weight) -> f32 {
+    match weight {
+        Weight::Regular => 0.0,
+        Weight::Bold => BOLD,
+    }
+}
+
+/// Outline of a rectangle with round corners.
+pub fn rounded(area: Rect, radius: f32) -> Vec<Point> {
+    let r = radius.min(area.w / 2.0).min(area.h / 2.0).max(0.0);
+    // Large corners need more points to look round.
+    let steps = (r.sqrt() * 2.0).clamp(8.0, 40.0) as u8;
+    let corners = [
+        (area.right() - r, area.y + r, 0.75),
+        (area.right() - r, area.bottom() - r, 0.0),
+        (area.x + r, area.bottom() - r, 0.25),
+        (area.x + r, area.y + r, 0.5),
+    ];
+    corners
+        .iter()
+        .flat_map(|&(cx, cy, turn)| {
+            (0..=steps).map(move |i| {
+                let angle = (turn + f32::from(i) / f32::from(steps) / 4.0) * TAU;
+                (cx + r * angle.cos(), cy + r * angle.sin())
+            })
+        })
+        .collect()
+}
+
+/// A smooth curve through all points that never rises above or falls below its
+/// neighbors, so it shows no value that was not measured.
+pub fn smooth(points: &[Point]) -> Vec<Point> {
+    const STEPS: u8 = 5;
+    let slope = |i: usize| (points[i + 1].1 - points[i].1) / (points[i + 1].0 - points[i].0);
+    let tangent = |i: usize| {
+        if i == 0 || i + 1 >= points.len() {
+            return 0.0;
+        }
+        let (before, after) = (slope(i - 1), slope(i));
+        // Flat at peaks and valleys; the harmonic mean elsewhere.
+        if before * after <= 0.0 { 0.0 } else { 2.0 * before * after / (before + after) }
+    };
+    let mut curve = Vec::with_capacity(points.len() * usize::from(STEPS));
+    for i in 1..points.len() {
+        let ((x0, y0), (x1, y1)) = (points[i - 1], points[i]);
+        let (width, start, end) = (x1 - x0, tangent(i - 1), tangent(i));
+        curve.extend((0..STEPS).map(|step| {
+            let t = f32::from(step) / f32::from(STEPS);
+            let (t2, t3) = (t * t, t * t * t);
+            let y = (2.0 * t3 - 3.0 * t2 + 1.0) * y0
+                + (t3 - 2.0 * t2 + t) * width * start
+                + (3.0 * t2 - 2.0 * t3) * y1
+                + (t3 - t2) * width * end;
+            (x0 + t * width, y)
+        }));
+    }
+    curve.extend(points.last());
+    curve
+}
+
 fn circle((cx, cy): Point, radius: f32) -> Vec<Point> {
     let steps = if radius > 3.0 { 32 } else { 12 };
     (0..steps)
@@ -236,7 +392,7 @@ fn composite(
     coverage: &Coverage,
     (dx, dy): (i32, i32),
     color: Color,
-    alpha: f32,
+    alpha: impl Fn(i32) -> f32,
 ) {
     if coverage.width == 0 {
         return;
@@ -248,6 +404,7 @@ fn composite(
         if y < top || y >= bottom {
             continue;
         }
+        let alpha = alpha(y);
         for (column, &value) in values.iter().enumerate() {
             let x = coverage.left + dx + column as i32;
             if value > 0.002 && x >= left && x < right {
@@ -270,6 +427,43 @@ fn blend(under: u32, over: u32, alpha: f32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smooth_curves_stay_between_their_points() {
+        let points = [(0.0, 0.0), (1.0, 5.0), (2.0, 5.0), (3.0, 1.0), (4.0, 9.0)];
+        let curve = smooth(&points);
+        for (i, pair) in points.windows(2).enumerate() {
+            let (low, high) = (pair[0].1.min(pair[1].1), pair[0].1.max(pair[1].1));
+            assert!(curve[i * 5..=i * 5 + 5].iter().all(|p| (low..=high).contains(&p.1)), "{curve:?}");
+        }
+        assert_eq!(curve.last(), points.last());
+        assert!(smooth(&[]).is_empty());
+    }
+
+    #[test]
+    fn bold_text_has_more_ink() {
+        let mut canvas = Canvas::new(Font::system().expect("a system font"));
+        let mut ink = |weight| {
+            canvas.begin(200, 40, 1.0, 0x000000);
+            canvas.text("Bytewatch 0o8", (10.0, 20.0), Style(24.0, weight), 0xffffff, Align::Left);
+            canvas.pixels.iter().map(|p| p & 0xff).sum::<u32>() as f32
+        };
+        let ratio = ink(Weight::Bold) / ink(Weight::Regular);
+        assert!((1.15..1.6).contains(&ratio), "{ratio}");
+    }
+
+    #[test]
+    fn images_are_averaged_and_clipped() {
+        let mut canvas = Canvas::new(Font::system().expect("a system font"));
+        canvas.begin(4, 2, 1.0, 0x000000);
+        canvas.clip(Rect::new(0.0, 0.0, 4.0, 1.0));
+        let (white, clear) = ([255; 4], [0; 4]);
+        let image = Image { width: 4, height: 2, pixels: [[white, white, white, clear]; 2].concat() };
+        canvas.image(Rect::new(1.0, 0.0, 2.0, 2.0), &image);
+        assert_eq!(canvas.pixels[..2], [0x000000, 0xffffff]);
+        assert!((0x7f7f7f..=0x808080).contains(&canvas.pixels[2]));
+        assert_eq!(canvas.pixels[4..], [0; 4]); // Outside the clip.
+    }
 
     fn canvas(scale: f32) -> Canvas {
         let mut c = Canvas::new(Font::system().expect("a system font"));

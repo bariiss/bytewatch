@@ -2,10 +2,11 @@
 //! Needs no privileges.
 
 use super::{Inode, SOCK_DGRAM, TCP, open_socket};
-use crate::model::Traffic;
+use crate::model::{Protocol, Quality, Remote, Traffic};
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::AsRawFd;
 
 unsafe extern "C" {
@@ -13,38 +14,55 @@ unsafe extern "C" {
     fn recv(fd: c_int, buffer: *mut c_void, len: usize, flags: c_int) -> isize;
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct TcpSocket {
-    inode: Inode,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TcpSocket {
+    pub inode: Inode,
     cookie: u64,
-    traffic: Traffic,
+    /// Port on this computer.
+    pub port: u16,
+    pub remote: Remote,
+    pub traffic: Traffic,
+    /// Seconds.
+    latency: f64,
+    variation: f64,
+    resent: u64,
+}
+
+impl TcpSocket {
+    pub fn quality(&self) -> Quality {
+        Quality::new(self.latency, self.variation, self.resent, self.traffic)
+    }
 }
 
 /// Byte counters of the sockets seen in the previous sample.
 #[derive(Debug, Default)]
 pub struct SocketCounters {
-    last: Option<HashMap<u64, Traffic>>,
+    last: Option<HashMap<u64, (Traffic, u64)>>,
 }
 
 impl SocketCounters {
     /// Bytes per socket since the previous call. After a failed query the old
     /// counters stay, so the next call catches up.
-    pub fn sample(&mut self) -> Vec<(Inode, Traffic)> {
+    pub fn sample(&mut self) -> Vec<TcpSocket> {
         tcp_sockets().map(|sockets| self.deltas(&sockets)).unwrap_or_default()
     }
 
     /// The first call only sets the baseline. Sockets that appear later are new,
     /// so all of their bytes count.
-    fn deltas(&mut self, sockets: &[TcpSocket]) -> Vec<(Inode, Traffic)> {
-        let now = sockets.iter().map(|s| (s.cookie, s.traffic)).collect();
+    fn deltas(&mut self, sockets: &[TcpSocket]) -> Vec<TcpSocket> {
+        let now = sockets.iter().map(|s| (s.cookie, (s.traffic, s.resent))).collect();
         let Some(before) = self.last.replace(now) else { return Vec::new() };
         sockets
             .iter()
             .map(|s| {
-                let old = before.get(&s.cookie).copied().unwrap_or_default();
-                (s.inode, s.traffic.saturating_sub(old))
+                let (traffic, resent) = before.get(&s.cookie).copied().unwrap_or_default();
+                TcpSocket {
+                    traffic: s.traffic.saturating_sub(traffic),
+                    resent: s.resent.saturating_sub(resent),
+                    ..*s
+                }
             })
-            .filter(|(_, delta)| !delta.is_zero())
+            .filter(|socket| !socket.traffic.is_zero())
             .collect()
     }
 }
@@ -109,11 +127,22 @@ fn parse_diag(mut data: &[u8], found: &mut Vec<TcpSocket>) -> bool {
 fn tcp_socket(message: &[u8]) -> Option<TcpSocket> {
     const ATTRIBUTES: usize = 72;
     const TCP_INFO: u16 = 2;
+    const SEGMENT_SIZE: usize = 16;
+    const RTT: usize = 68;
+    const RTT_VARIATION: usize = 72;
+    const SEGMENTS_RESENT: usize = 100;
     const BYTES_ACKED: usize = 120;
     const BYTES_RECEIVED: usize = 128;
+    const BYTES_RESENT: usize = 208;
     if is_loopback(message[0], message.get(8..24)?) || is_loopback(message[0], message.get(24..40)?) {
         return None;
     }
+    let remote = Remote {
+        address: address(message[0], message.get(24..40)?)?,
+        port: u16::from_be_bytes([message[6], message[7]]),
+        protocol: Protocol::Tcp,
+    };
+    let port = u16::from_be_bytes([message[4], message[5]]);
     let cookie = u64_at(message, 44)?;
     let inode = Inode::from(u32_at(message, 68)?);
     let mut attributes = message.get(ATTRIBUTES..)?;
@@ -122,22 +151,40 @@ fn tcp_socket(message: &[u8]) -> Option<TcpSocket> {
         let body = attributes.get(4..len)?;
         if kind == TCP_INFO {
             let traffic = Traffic { rx: u64_at(body, BYTES_RECEIVED)?, tx: u64_at(body, BYTES_ACKED)? };
-            return (inode != 0).then_some(TcpSocket { inode, cookie, traffic });
+            let microseconds = |at| Some(f64::from(u32_at(body, at)?) / 1e6);
+            let (latency, variation) = (microseconds(RTT)?, microseconds(RTT_VARIATION)?);
+            // Kernels before 4.19 only count the segments.
+            let resent = u64_at(body, BYTES_RESENT).or_else(|| {
+                Some(u64::from(u32_at(body, SEGMENTS_RESENT)?) * u64::from(u32_at(body, SEGMENT_SIZE)?))
+            })?;
+            return (inode != 0).then_some(TcpSocket {
+                inode,
+                cookie,
+                port,
+                remote,
+                traffic,
+                latency,
+                variation,
+                resent,
+            });
         }
         attributes = attributes.get(len.next_multiple_of(4)..)?;
     }
     None
 }
 
-fn is_loopback(family: u8, address: &[u8]) -> bool {
-    const AF_INET: u8 = 2;
-    let v6 = address.split_at_checked(12);
-    family == AF_INET && address[0] == 127
-        || family != AF_INET
-            && v6.is_some_and(|(high, low)| {
-                high == [0; 12] && low == [0, 0, 0, 1]
-                    || high == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] && low[0] == 127
-            })
+const AF_INET: u8 = 2;
+
+fn address(family: u8, bytes: &[u8]) -> Option<IpAddr> {
+    if family == AF_INET {
+        Some(Ipv4Addr::from(*bytes.first_chunk::<4>()?).into())
+    } else {
+        Some(Ipv6Addr::from(*bytes.first_chunk::<16>()?).to_canonical())
+    }
+}
+
+fn is_loopback(family: u8, bytes: &[u8]) -> bool {
+    address(family, bytes).is_some_and(|address| address.is_loopback())
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
@@ -166,11 +213,21 @@ mod tests {
 
     #[test]
     fn new_sockets_count_in_full_after_the_baseline() {
-        let socket = |cookie, rx| TcpSocket { inode: cookie + 100, cookie, traffic: Traffic { rx, tx: 0 } };
+        let remote = Remote { address: Ipv4Addr::LOCALHOST.into(), port: 1, protocol: Protocol::Tcp };
+        let socket = |cookie, rx| TcpSocket {
+            inode: cookie + 100,
+            cookie,
+            port: 9,
+            remote,
+            traffic: Traffic { rx, tx: 0 },
+            latency: 0.02,
+            variation: 0.001,
+            resent: 0,
+        };
         let mut counters = SocketCounters::default();
         assert!(counters.deltas(&[socket(1, 500)]).is_empty());
         let deltas = counters.deltas(&[socket(1, 700), socket(2, 90)]);
-        assert_eq!(deltas, [(101, Traffic { rx: 200, tx: 0 }), (102, Traffic { rx: 90, tx: 0 })]);
+        assert_eq!(deltas, [socket(1, 200), socket(2, 90)]);
         assert!(counters.deltas(&[socket(2, 90)]).is_empty());
     }
 

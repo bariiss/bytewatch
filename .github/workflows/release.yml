@@ -52,7 +52,9 @@ jobs:
         run: |
           cargo build --release --locked --target ${{ matrix.target }}
           cp target/${{ matrix.target }}/release/bytewatch.exe LICENSE dist/
-          cd dist && 7z a bytewatch-${{ matrix.target }}.zip bytewatch.exe LICENSE && rm bytewatch.exe LICENSE
+          ./packaging/windows/console.sh dist/bytewatch.exe dist/bytewatch.com
+          cd dist && 7z a bytewatch-${{ matrix.target }}.zip bytewatch.exe bytewatch.com LICENSE
+          rm bytewatch.exe bytewatch.com LICENSE
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}

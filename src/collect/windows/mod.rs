@@ -4,12 +4,14 @@
 //! Windows only lets administrators listen to these events. Without that right
 //! Bytewatch shows totals and offers to restart as administrator.
 
-use super::{Counters, Notice, names};
-use crate::model::{Reading, Traffic};
+use super::owners::{Owners, Process};
+use super::{Counters, Notice};
+use crate::model::{Owner, Protocol, Quality, Reading, Remote, Traffic, Usage};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr::{null, null_mut};
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 const ERROR_ACCESS_DENIED: u32 = 5;
 const EVENT_TRACE_CONTROL_STOP: u32 = 1;
@@ -54,16 +56,34 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
     fn CloseHandle(handle: *mut c_void) -> i32;
+    fn GetProcessTimes(
+        process: *mut c_void,
+        created: *mut u64,
+        exited: *mut u64,
+        kernel: *mut u64,
+        user: *mut u64,
+    ) -> i32;
     fn QueryFullProcessImageNameW(process: *mut c_void, flags: u32, name: *mut u16, len: *mut u32) -> i32;
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(
+        process: *mut c_void,
+        class: u32,
+        out: *mut c_void,
+        len: u32,
+        written: *mut u32,
+    ) -> i32;
 }
 
 /// What the event thread hands to the collector.
 #[derive(Default)]
 struct Events {
-    traffic: HashMap<u32, Traffic>,
+    traffic: HashMap<(u32, Remote), Traffic>,
     /// Programs started while we are running. Events arrive late, so a short
-    /// program may be gone before anyone could ask Windows for its name.
-    started: HashMap<u32, String>,
+    /// program may be gone before anyone could ask Windows about it.
+    started: HashMap<u32, Process>,
     ended: Vec<u32>,
 }
 
@@ -73,13 +93,17 @@ fn events() -> MutexGuard<'static, Events> {
     EVENTS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+mod tcp;
+
 pub struct Collector {
     /// Windows error code when the event session could not be started.
     session: Result<(), u32>,
     interfaces: Counters<AdapterKey>,
-    names: HashMap<u32, String>,
+    started: HashMap<u32, Process>,
+    owners: Owners,
     /// Processes that ended before the previous sample.
     ended: Vec<u32>,
+    paths: tcp::Paths,
 }
 
 impl Collector {
@@ -87,8 +111,10 @@ impl Collector {
         let mut this = Self {
             session: start_session(),
             interfaces: Counters::new(),
-            names: HashMap::new(),
+            started: HashMap::new(),
+            owners: Owners::default(),
             ended: Vec::new(),
+            paths: tcp::Paths::default(),
         };
         this.sample(); // Sets the baseline.
         this
@@ -97,19 +123,28 @@ impl Collector {
     pub fn sample(&mut self) -> Reading {
         let (traffic, ended) = {
             let mut events = events();
-            self.names.extend(events.started.drain());
+            self.started.extend(events.started.drain());
             (std::mem::take(&mut events.traffic), std::mem::take(&mut events.ended))
         };
+        let paths = if self.session.is_ok() { self.paths.sample() } else { HashMap::new() };
         let apps = traffic
             .into_iter()
-            .map(|(pid, traffic)| {
-                let name = self.names.entry(pid).or_insert_with(|| process_name(pid));
-                (name.clone(), traffic)
+            .map(|((pid, remote), traffic)| {
+                let process = |pid: u32| self.started.get(&pid).cloned().or_else(|| process(pid));
+                let owner = self.owners.find(pid, process, arguments).unwrap_or_else(|| {
+                    const SYSTEM: u32 = 4;
+                    Arc::new(Owner::from(if pid <= SYSTEM { "System" } else { "Ended processes" }))
+                });
+                let quality = paths.get(&(pid, remote)).map_or_else(Quality::default, |path| {
+                    Quality::new(path.latency, path.variation, path.resent, traffic)
+                });
+                Usage { owner, remote: Some(remote), traffic, quality }
             })
             .collect();
-        // Names stay for one more sample, for events that arrive late.
+        // Processes stay for one more sample, for events that arrive late.
         for pid in std::mem::replace(&mut self.ended, ended) {
-            self.names.remove(&pid);
+            self.started.remove(&pid);
+            self.owners.forget(pid);
         }
         let mut total = Traffic::default();
         for (adapter, now) in physical_interfaces() {
@@ -118,6 +153,10 @@ impl Collector {
         // Events arrive up to a second after the interface counters, so a gap
         // between the two is only meaningful when there are no events at all.
         Reading { total, apps, complete: self.session.is_ok() }
+    }
+
+    pub fn sees_apps(&self) -> bool {
+        self.session.is_ok()
     }
 
     pub fn notice(&self) -> Option<Notice> {
@@ -233,24 +272,29 @@ fn start_session() -> Result<(), u32> {
 /// Receives one `EVENT_RECORD`.
 unsafe extern "system" fn on_event(record: *const u8) {
     const PROVIDER: usize = 24;
+    const CREATOR: usize = 12;
+    const TIME: usize = 16;
     const EVENT_ID: usize = 40;
     const USER_DATA_LENGTH: usize = 86;
     const USER_DATA: usize = 96;
     // SAFETY: the system passes a valid EVENT_RECORD (112 bytes) whose data
     // pointer covers `UserDataLength` bytes during the callback.
-    let (provider, id, data) = unsafe {
+    let (provider, id, creator, time, data) = unsafe {
         let provider = record.add(PROVIDER).cast::<Guid>().read_unaligned();
         let id = record.add(EVENT_ID).cast::<u16>().read_unaligned();
+        // A "process started" event is written by the process that started it.
+        let creator = record.add(CREATOR).cast::<u32>().read_unaligned();
+        let time = record.add(TIME).cast::<u64>().read_unaligned();
         let len = record.add(USER_DATA_LENGTH).cast::<u16>().read_unaligned();
         let data = record.add(USER_DATA).cast::<*const u8>().read_unaligned();
         if data.is_null() {
             return;
         }
-        (provider, id, std::slice::from_raw_parts(data, usize::from(len)))
+        (provider, id, creator, time, std::slice::from_raw_parts(data, usize::from(len)))
     };
     if provider == KERNEL_NETWORK {
-        if let Some((pid, traffic)) = transfer(id, data) {
-            *events().traffic.entry(pid).or_default() += traffic;
+        if let Some((pid, remote, traffic)) = transfer(id, data) {
+            *events().traffic.entry((pid, remote)).or_default() += traffic;
         }
     } else if provider == KERNEL_PROCESS {
         const STARTED: u16 = 1;
@@ -258,8 +302,8 @@ unsafe extern "system" fn on_event(record: *const u8) {
         let Some(pid) = u32_at(data, 0) else { return };
         match id {
             STARTED => {
-                if let Some(name) = image_path(data).and_then(|path| names::from_path(&path)) {
-                    events().started.insert(pid, name);
+                if let Some(path) = image_path(data) {
+                    events().started.insert(pid, Process { parent: creator, started: time, path });
                 }
             }
             ENDED => events().ended.push(pid),
@@ -281,9 +325,9 @@ fn u32_at(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_ne_bytes(data.get(at..at + 4)?.try_into().ok()?))
 }
 
-/// Process id and size of a "data sent" or "data received" event. The payload
-/// starts with the process id, the size, and both addresses.
-fn transfer(id: u16, data: &[u8]) -> Option<(u32, Traffic)> {
+/// Reads a "data sent" or "data received" event. The payload starts with the
+/// process id, the size, both addresses and both ports.
+fn transfer(id: u16, data: &[u8]) -> Option<(u32, Remote, Traffic)> {
     let (address_len, received) = match id {
         10 | 42 => (4, false),  // TCP and UDP over IPv4, sent
         11 | 43 => (4, true),   // TCP and UDP over IPv4, received
@@ -292,38 +336,102 @@ fn transfer(id: u16, data: &[u8]) -> Option<(u32, Traffic)> {
         _ => return None,
     };
     let (pid, size) = (u32_at(data, 0)?, u64::from(u32_at(data, 4)?));
-    let remote = data.get(8..8 + address_len)?;
-    let local = data.get(8 + address_len..8 + 2 * address_len)?;
-    let loopback =
-        if address_len == 4 { remote[0] == 127 } else { remote[..15] == [0; 15] && remote[15] == 1 };
-    if loopback || remote == local {
+    let address = |at: usize| -> Option<IpAddr> {
+        let bytes = data.get(at..at + address_len)?;
+        match bytes.first_chunk::<16>() {
+            Some(v6) => Some(Ipv6Addr::from(*v6).to_canonical()),
+            None => Some(Ipv4Addr::from(*bytes.first_chunk::<4>()?).into()),
+        }
+    };
+    let (remote, local) = (address(8)?, address(8 + address_len)?);
+    let port = data.get(8 + 2 * address_len..)?.first_chunk::<2>()?;
+    if remote.is_loopback() || remote == local {
         return None; // Traffic that never leaves this computer.
     }
     let traffic = if received { Traffic { rx: size, tx: 0 } } else { Traffic { rx: 0, tx: size } };
-    Some((pid, traffic))
+    let protocol = if matches!(id, 10 | 11 | 26 | 27) { Protocol::Tcp } else { Protocol::Udp };
+    Some((pid, Remote { address: remote, port: u16::from_be_bytes(*port), protocol }, traffic))
 }
 
-fn process_name(pid: u32) -> String {
+/// Runs `query` with a handle that allows basic questions about a process.
+fn with_process<T>(pid: u32, query: impl FnOnce(*mut c_void) -> Option<T>) -> Option<T> {
     const QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const SYSTEM: u32 = 4;
-    if pid <= SYSTEM {
-        return "System".to_owned();
-    }
-    let mut buffer = [0u16; 1024];
-    let mut len = buffer.len() as u32;
-    // SAFETY: `len` is the buffer's capacity in characters; the handle is closed.
-    let found = unsafe {
+    // SAFETY: no pointers involved; the handle is checked and closed.
+    unsafe {
         let process = OpenProcess(QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
-            false
-        } else {
-            let ok = QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut len);
-            CloseHandle(process);
-            ok != 0
+            return None;
         }
-    };
-    let path = found.then(|| String::from_utf16_lossy(&buffer[..(len as usize).min(buffer.len())]));
-    path.and_then(|p| names::from_path(&p)).unwrap_or_else(|| "Ended processes".to_owned())
+        let answer = query(process);
+        CloseHandle(process);
+        answer
+    }
+}
+
+fn process(pid: u32) -> Option<Process> {
+    const BASIC_INFORMATION: u32 = 0;
+    const PARENT: usize = 5;
+    with_process(pid, |process| {
+        let mut path = [0u16; 1024];
+        let mut len = path.len() as u32;
+        // `PROCESS_BASIC_INFORMATION` is six pointer-sized fields.
+        let mut basic = [0usize; 6];
+        let (mut started, mut unused) = (0u64, [0u64; 3]);
+        // SAFETY: every pointer is valid for writes of the size passed along or
+        // fixed by the function, and `process` is an open handle.
+        unsafe {
+            if QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) == 0 {
+                return None;
+            }
+            let size = size_of_val(&basic) as u32;
+            let out = basic.as_mut_ptr().cast();
+            if NtQueryInformationProcess(process, BASIC_INFORMATION, out, size, null_mut()) != 0 {
+                return None;
+            }
+            let [exited, kernel, user] = &mut unused;
+            GetProcessTimes(process, &mut started, exited, kernel, user);
+        }
+        let path = String::from_utf16_lossy(path.get(..len as usize)?);
+        Some(Process { parent: basic[PARENT] as u32, started, path })
+    })
+}
+
+fn arguments(pid: u32) -> Vec<String> {
+    const COMMAND_LINE: u32 = 60;
+    let line = with_process(pid, |process| {
+        // A `UNICODE_STRING` (length in bytes, capacity, pointer) and its text.
+        let mut buffer = vec![0u64; 9 * 1024];
+        let size = size_of_val(&buffer[..]) as u32;
+        // SAFETY: the buffer is aligned and `size` is its length in bytes.
+        let status = unsafe {
+            NtQueryInformationProcess(process, COMMAND_LINE, buffer.as_mut_ptr().cast(), size, null_mut())
+        };
+        let len = (buffer[0] & 0xffff) as usize / 2;
+        let text = buffer[2..].iter().flat_map(|word| {
+            [*word as u16, (*word >> 16) as u16, (*word >> 32) as u16, (*word >> 48) as u16]
+        });
+        (status == 0).then(|| text.take(len).collect::<Vec<u16>>())
+    });
+    split_command_line(&String::from_utf16_lossy(&line.unwrap_or_default()))
+}
+
+/// Good enough to find a script name: quotes group words, nothing is escaped.
+fn split_command_line(line: &str) -> Vec<String> {
+    let mut arguments = Vec::new();
+    let (mut current, mut quoted) = (String::new(), false);
+    for c in line.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ' ' | '\t' if !quoted => {
+                if !current.is_empty() {
+                    arguments.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(c),
+        }
+    }
+    arguments.extend(Some(current).filter(|last| !last.is_empty()));
+    arguments
 }
 
 /// Hardware address, or the interface index for adapters without one.
@@ -387,18 +495,23 @@ mod tests {
     use super::*;
 
     fn event(pid: u32, size: u32, remote: &[u8], local: &[u8]) -> Vec<u8> {
-        [&pid.to_ne_bytes(), &size.to_ne_bytes(), remote, local, &[0; 4]].concat()
+        [&pid.to_ne_bytes(), &size.to_ne_bytes(), remote, local, &[1, 187, 200, 0]].concat()
     }
 
     #[test]
     fn reads_sent_and_received_events() {
         let v4 = event(42, 1500, &[1, 1, 1, 1], &[10, 0, 0, 2]);
-        assert_eq!(transfer(11, &v4), Some((42, Traffic { rx: 1500, tx: 0 })));
-        assert_eq!(transfer(42, &v4), Some((42, Traffic { rx: 0, tx: 1500 })));
+        let remote = |address: IpAddr, protocol| Remote { address, port: 443, protocol };
+        let tcp = remote([1, 1, 1, 1].into(), Protocol::Tcp);
+        assert_eq!(transfer(11, &v4), Some((42, tcp, Traffic { rx: 1500, tx: 0 })));
+        let udp = remote([1, 1, 1, 1].into(), Protocol::Udp);
+        assert_eq!(transfer(42, &v4), Some((42, udp, Traffic { rx: 0, tx: 1500 })));
         let v6 = event(7, 99, &[0x20; 16], &[0xfe; 16]);
-        assert_eq!(transfer(59, &v6), Some((7, Traffic { rx: 99, tx: 0 })));
+        let udp = remote([0x20; 16].into(), Protocol::Udp);
+        assert_eq!(transfer(59, &v6), Some((7, udp, Traffic { rx: 99, tx: 0 })));
         assert_eq!(transfer(12, &v4), None);
         assert_eq!(transfer(11, &v4[..10]), None);
+        assert_eq!(transfer(11, &v4[..16]), None);
     }
 
     #[test]
@@ -422,9 +535,19 @@ mod tests {
     }
 
     #[test]
-    fn resolves_our_own_process_name() {
-        assert!(process_name(std::process::id()).starts_with("bytewatch"));
-        assert_eq!(process_name(4), "System");
+    fn knows_our_own_process_and_its_parent() {
+        let this = process(std::process::id()).unwrap();
+        assert!(this.path.contains("bytewatch"));
+        assert!(process(this.parent).unwrap().started <= this.started);
+        assert_eq!(arguments(std::process::id()), std::env::args().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn splits_command_lines() {
+        let line = r#""C:\Program Files\nodejs\node.exe"  "C:\x y\npm-cli.js" install"#;
+        let expected = [r"C:\Program Files\nodejs\node.exe", r"C:\x y\npm-cli.js", "install"];
+        assert_eq!(split_command_line(line), expected);
+        assert!(split_command_line("").is_empty());
     }
 
     #[test]

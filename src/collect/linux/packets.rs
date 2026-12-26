@@ -4,11 +4,14 @@
 //! The kernel writes packet headers into a ring of shared memory, so bursts do
 //! not overflow a socket buffer and no system call per packet is needed.
 
+use super::sockets::TcpSocket;
 use super::{Inode, Port, SOCK_DGRAM, TCP, UDP, open_socket, proc};
-use crate::model::Traffic;
+use crate::collect::owners::Owners;
+use crate::model::{Owner, Protocol, Quality, Remote, Traffic, Usage};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_ulong, c_void};
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -40,8 +43,8 @@ struct PollEntry {
 
 #[derive(Default)]
 struct State {
-    traffic: HashMap<Port, Traffic>,
-    owners: HashMap<Port, String>,
+    traffic: HashMap<(Port, Remote), Traffic>,
+    owners: HashMap<Port, Arc<Owner>>,
     /// Ports already looked up since the last sample, found or not.
     looked_up: HashSet<Port>,
     lookup_wanted: bool,
@@ -51,7 +54,13 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     wake_resolver: Condvar,
-    names: Mutex<HashMap<Inode, String>>,
+    processes: Mutex<Processes>,
+}
+
+#[derive(Default)]
+struct Processes {
+    sockets: HashMap<Inode, Arc<Owner>>,
+    owners: Owners,
 }
 
 pub struct Capture(Arc<Shared>);
@@ -66,16 +75,29 @@ impl Capture {
         Ok(Self(shared))
     }
 
-    pub fn sample(&self) -> Vec<(String, Traffic)> {
+    /// `sockets` adds the quality of TCP connections, which packets do not tell.
+    pub fn sample(&self, sockets: &[TcpSocket]) -> Vec<Usage> {
+        let mut qualities: HashMap<(Port, Remote), Quality> = HashMap::new();
+        for socket in sockets {
+            *qualities.entry(((TCP, socket.port), socket.remote)).or_default() += socket.quality();
+        }
         let open = self.0.resolve();
         let mut state = self.0.state();
         let state = &mut *state;
         let traffic = std::mem::take(&mut state.traffic);
         state.looked_up.clear();
-        let apps =
-            traffic.iter().filter_map(|(port, t)| Some((state.owners.get(port)?.clone(), *t))).collect();
+        let apps = traffic
+            .iter()
+            .filter_map(|(key, traffic)| {
+                let (port, remote) = key;
+                let quality = qualities.get(key).copied().unwrap_or_default();
+                let owner = Arc::clone(state.owners.get(port)?);
+                Some(Usage { owner, remote: Some(*remote), traffic: *traffic, quality })
+            })
+            .collect();
+        let active: HashSet<Port> = traffic.into_keys().map(|(port, _)| port).collect();
         // Keep the owner of a closed port while its last bytes trickle in.
-        state.owners.retain(|port, _| open.contains(port) || traffic.contains_key(port));
+        state.owners.retain(|port, _| open.contains(port) || active.contains(port));
         apps
     }
 }
@@ -96,9 +118,9 @@ impl Shared {
             let mut state = self.state();
             while let Some(packet) = ring.next() {
                 if watched.contains(&packet.interface)
-                    && let Some((port, bytes)) = packet.traffic
+                    && let Some((port, remote, bytes)) = packet.traffic
                 {
-                    *state.traffic.entry(port).or_default() += bytes;
+                    *state.traffic.entry((port, remote)).or_default() += bytes;
                     if !state.owners.contains_key(&port) && state.looked_up.insert(port) {
                         state.lookup_wanted = true;
                     }
@@ -132,17 +154,17 @@ impl Shared {
 
     /// Updates the owners of all open ports and returns those ports.
     fn resolve(&self) -> HashSet<Port> {
-        let active: Vec<Port> = self.state().traffic.keys().copied().collect();
+        let active: Vec<Port> = self.state().traffic.keys().map(|(port, _)| *port).collect();
         let sockets = proc::open_ports();
-        let mut names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
-        let unknown = |inodes: &Vec<Inode>| !inodes.iter().any(|inode| names.contains_key(inode));
+        let mut processes = self.processes.lock().unwrap_or_else(PoisonError::into_inner);
+        let unknown = |inodes: &Vec<Inode>| !inodes.iter().any(|inode| processes.sockets.contains_key(inode));
         if active.iter().any(|port| sockets.get(port).is_some_and(unknown)) {
-            *names = proc::socket_owners();
+            processes.sockets = proc::socket_owners(&mut processes.owners);
         }
         let mut state = self.state();
         for (port, inodes) in &sockets {
-            if let Some(name) = inodes.iter().find_map(|inode| names.get(inode)) {
-                state.owners.insert(*port, name.clone());
+            if let Some(owner) = inodes.iter().find_map(|inode| processes.sockets.get(inode)) {
+                state.owners.insert(*port, Arc::clone(owner));
             }
         }
         sockets.into_keys().collect()
@@ -151,7 +173,7 @@ impl Shared {
 
 struct Packet {
     interface: i32,
-    traffic: Option<(Port, Traffic)>,
+    traffic: Option<(Port, Remote, Traffic)>,
 }
 
 /// A `TPACKET_V2` receive ring.
@@ -258,25 +280,36 @@ fn read_frame(frame: &[u8; Ring::FRAME]) -> Packet {
     let start = usize::from(u16::from_ne_bytes([frame[PACKET_START], frame[PACKET_START + 1]]));
     let end = start.saturating_add(word(CAPTURED) as usize).min(frame.len());
     let bytes = u64::from(word(LENGTH));
-    let traffic = frame.get(start..end).and_then(ports).map(|(protocol, source, destination)| {
-        if frame[DIRECTION] == OUTGOING {
-            ((protocol, source), Traffic { rx: 0, tx: bytes })
+    let traffic = frame.get(start..end).and_then(read_header).map(|header| {
+        let (local, (address, port), traffic) = if frame[DIRECTION] == OUTGOING {
+            (header.source, header.destination, Traffic { rx: 0, tx: bytes })
         } else {
-            ((protocol, destination), Traffic { rx: bytes, tx: 0 })
-        }
+            (header.destination, header.source, Traffic { rx: bytes, tx: 0 })
+        };
+        let protocol = if header.protocol == TCP { Protocol::Tcp } else { Protocol::Udp };
+        ((header.protocol, local.1), Remote { address, port, protocol }, traffic)
     });
     Packet { interface: word(INTERFACE).cast_signed(), traffic }
 }
 
-/// Protocol, source port and destination port of an IP packet.
-fn ports(packet: &[u8]) -> Option<(u8, u16, u16)> {
-    let (protocol, start) = match packet.first()? >> 4 {
+/// The interesting parts of an IP packet.
+#[derive(Debug, PartialEq, Eq)]
+struct Header {
+    protocol: u8,
+    source: (IpAddr, u16),
+    destination: (IpAddr, u16),
+}
+
+fn read_header(packet: &[u8]) -> Option<Header> {
+    let v4 = |at: usize| Some(IpAddr::from(Ipv4Addr::from(*packet.get(at..)?.first_chunk::<4>()?)));
+    let v6 = |at: usize| Some(IpAddr::from(Ipv6Addr::from(*packet.get(at..)?.first_chunk::<16>()?)));
+    let (protocol, start, source, destination) = match packet.first()? >> 4 {
         4 => {
             let fragment = u16::from_be_bytes([*packet.get(6)?, *packet.get(7)?]) & 0x1fff;
             if fragment != 0 {
                 return None; // Only the first fragment carries ports.
             }
-            (*packet.get(9)?, usize::from(packet[0] & 0x0f) * 4)
+            (*packet.get(9)?, usize::from(packet[0] & 0x0f) * 4, v4(12)?, v4(16)?)
         }
         6 => {
             let (mut next, mut at) = (*packet.get(6)?, 40);
@@ -284,12 +317,16 @@ fn ports(packet: &[u8]) -> Option<(u8, u16, u16)> {
             while matches!(next, 0 | 43 | 60) {
                 (next, at) = (*packet.get(at)?, at + (usize::from(*packet.get(at + 1)?) + 1) * 8);
             }
-            (next, at)
+            (next, at, v6(8)?, v6(24)?)
         }
         _ => return None,
     };
     let port = |at: usize| Some(u16::from_be_bytes([*packet.get(at)?, *packet.get(at + 1)?]));
-    matches!(protocol, TCP | UDP).then(|| Some((protocol, port(start)?, port(start + 2)?)))?
+    matches!(protocol, TCP | UDP).then_some(Header {
+        protocol,
+        source: (source, port(start)?),
+        destination: (destination, port(start + 2)?),
+    })
 }
 
 #[cfg(test)]
@@ -298,10 +335,11 @@ mod tests {
 
     #[test]
     fn reads_ports_from_ipv4_and_ipv6() {
-        let mut v4 = vec![0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, TCP];
-        v4.resize(20, 0);
+        let ports = |packet: &[u8]| read_header(packet).map(|h| (h.protocol, h.source.1, h.destination.1));
+        let mut v4 = vec![0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, TCP, 0, 0, 1, 2, 3, 4, 10, 0, 0, 1];
         v4.extend_from_slice(&[0x01, 0xbb, 0xc3, 0x50]);
         assert_eq!(ports(&v4), Some((TCP, 443, 50000)));
+        assert_eq!(read_header(&v4).unwrap().source.0, IpAddr::from([1, 2, 3, 4]));
         v4[7] = 5; // A later fragment has no ports.
         assert_eq!(ports(&v4), None);
 
@@ -324,10 +362,12 @@ mod tests {
         frame[42] = 4;
         frame[80] = 0x45;
         frame[89] = UDP;
+        frame[96..100].copy_from_slice(&[9, 9, 9, 9]);
         frame[100..104].copy_from_slice(&[0x13, 0x88, 0x01, 0xbb]);
         let packet = read_frame(&frame);
         assert_eq!(packet.interface, 2);
-        assert_eq!(packet.traffic, Some(((UDP, 5000), Traffic { rx: 0, tx: 1500 })));
+        let remote = Remote { address: [9, 9, 9, 9].into(), port: 443, protocol: Protocol::Udp };
+        assert_eq!(packet.traffic, Some(((UDP, 5000), remote, Traffic { rx: 0, tx: 1500 })));
         frame[14..16].copy_from_slice(&u16::MAX.to_ne_bytes());
         assert_eq!(read_frame(&frame).traffic, None);
     }

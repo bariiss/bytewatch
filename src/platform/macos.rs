@@ -1,8 +1,12 @@
-//! macOS window: AppKit through the Objective-C runtime.
+//! macOS window and menu bar item: AppKit through the Objective-C runtime.
+//!
+//! Closing the window leaves the menu bar item running. One object, the content
+//! view, also acts as delegate of the application, the window and the menu.
 
 use crate::collect;
-use crate::ui::{App, DEFAULT_SIZE, Event, Key, MIN_SIZE, Response, TITLE};
-use std::ffi::{CStr, CString, c_char, c_void};
+use crate::gfx::Image;
+use crate::ui::{App, DEFAULT_SIZE, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -62,13 +66,31 @@ unsafe extern "C" {
         interpolate: bool,
         intent: i32,
     ) -> Id;
+    fn CGDataProviderCreateWithCFData(data: Id) -> Id;
     fn CGImageRelease(image: Id);
+    fn CGBitmapContextCreate(
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bytes_per_row: usize,
+        space: Id,
+        info: u32,
+    ) -> Id;
+    fn CGContextRelease(context: Id);
     fn CGContextDrawImage(context: Id, rect: RectF, image: Id);
     fn CGContextTranslateCTM(context: Id, x: f64, y: f64);
     fn CGContextScaleCTM(context: Id, x: f64, y: f64);
 }
 
+#[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    fn CFDataCreate(allocator: Id, bytes: *const u8, len: isize) -> Id;
+    fn CFRelease(object: Id);
+}
+
+unsafe extern "C" {
+    fn fcntl(file: c_int, command: c_int, ...) -> c_int;
     static _dispatch_main_q: c_void;
     fn dispatch_async_f(queue: *const c_void, context: Id, work: extern "C" fn(Id));
 }
@@ -84,8 +106,26 @@ macro_rules! send {
 }
 
 static APP: Mutex<Option<App>> = Mutex::new(None);
-/// Address of the content view, which lives as long as the process.
-static VIEW: OnceLock<usize> = OnceLock::new();
+/// Objects that live as long as the process, only used on the main thread.
+static OBJECTS: OnceLock<Objects> = OnceLock::new();
+
+struct Objects {
+    view: Id,
+    window: Id,
+    /// Shows the speeds in the menu bar.
+    status_button: Id,
+}
+
+// SAFETY: every access happens on the main thread; see `redraw_on_main`.
+unsafe impl Send for Objects {}
+// SAFETY: as above.
+unsafe impl Sync for Objects {}
+
+/// Asks a running Bytewatch to show its window.
+const OPEN_NOTIFICATION: &str = "io.github.bariiss.bytewatch.open";
+/// With a window the app is in the Dock; without one only in the menu bar.
+const REGULAR: isize = 0;
+const ACCESSORY: isize = 1;
 
 fn app() -> MutexGuard<'static, Option<App>> {
     APP.lock().unwrap_or_else(PoisonError::into_inner)
@@ -97,13 +137,21 @@ pub fn run(state: App) -> Result<(), String> {
     // matches the AppKit headers.
     unsafe {
         let pool = objc_autoreleasePoolPush();
-        let ns_app = send!(class(c"NSApplication"), c"sharedApplication"; Id);
-        const REGULAR: isize = 0;
+        if already_running() {
+            let center = send!(class(c"NSDistributedNotificationCenter"), c"defaultCenter"; Id);
+            send!(center, c"postNotificationName:object:userInfo:deliverImmediately:",
+                string(OPEN_NOTIFICATION) => Id, null_mut() => Id, null_mut() => Id, 1 => i8; ());
+            return Ok(());
+        }
+        let ns_app = shared_application();
         send!(ns_app, c"setActivationPolicy:", REGULAR => isize; i8);
         send!(ns_app, c"setMainMenu:", main_menu() => Id; ());
 
-        // Titled, closable, miniaturizable, resizable.
-        const STYLE: usize = 1 | 2 | 4 | 8;
+        // Titled, closable, miniaturizable, resizable, content below the title bar.
+        const STYLE: usize = 1 | 2 | 4 | 8 | 1 << 15;
+        const TITLE_HIDDEN: isize = 1;
+        const TOOLBAR_UNIFIED: isize = 3;
+        const NO_SEPARATOR: isize = 1;
         const BUFFERED: usize = 2;
         let frame = rect(f64::from(DEFAULT_SIZE.0), f64::from(DEFAULT_SIZE.1));
         let window = send!(class(c"NSWindow"), c"alloc"; Id);
@@ -113,7 +161,6 @@ pub fn run(state: App) -> Result<(), String> {
             return Err("could not create a window".into());
         }
         let view = send!(send!(view_class(), c"alloc"; Id), c"initWithFrame:", frame => RectF; Id);
-        let _ = VIEW.set(view as usize);
         // Mouse moved, entered and exited; while the app is active; follow the view's size.
         const TRACKING: usize = 0x01 | 0x02 | 0x40 | 0x200;
         let tracking = send!(class(c"NSTrackingArea"), c"alloc"; Id);
@@ -121,7 +168,17 @@ pub fn run(state: App) -> Result<(), String> {
             frame => RectF, TRACKING => usize, view => Id, null_mut() => Id; Id);
         send!(view, c"addTrackingArea:", tracking => Id; ());
 
+        send!(window, c"setReleasedWhenClosed:", 0 => i8; ());
+        send!(window, c"setDelegate:", view => Id; ());
         send!(window, c"setTitle:", string(TITLE) => Id; ());
+        send!(window, c"setTitleVisibility:", TITLE_HIDDEN => isize; ());
+        send!(window, c"setTitlebarAppearsTransparent:", 1 => i8; ());
+        // An empty toolbar makes the title bar as high as our first row, which
+        // puts the window buttons in line with it.
+        let toolbar = send!(class(c"NSToolbar"), c"new"; Id);
+        send!(window, c"setToolbar:", toolbar => Id; ());
+        send!(window, c"setToolbarStyle:", TOOLBAR_UNIFIED => isize; ());
+        send!(window, c"setTitlebarSeparatorStyle:", NO_SEPARATOR => isize; ());
         send!(window, c"setContentView:", view => Id; ());
         let minimum = Point { x: f64::from(MIN_SIZE.0), y: f64::from(MIN_SIZE.1) };
         send!(window, c"setContentMinSize:", minimum => Point; ());
@@ -130,6 +187,18 @@ pub fn run(state: App) -> Result<(), String> {
         send!(window, c"makeFirstResponder:", view => Id; i8);
         send!(window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
         send!(ns_app, c"setDelegate:", view => Id; ());
+        let _ = OBJECTS.set(Objects { view, window, status_button: status_item(view) });
+        if send!(main_bundle(), c"bundleIdentifier"; Id).is_null()
+            && let Some(app) = app().as_mut()
+        {
+            // Started without its bundle, so the Dock does not know the logo.
+            let logo = ns_image(&app.icon(256), 256.0);
+            send!(ns_app, c"setApplicationIconImage:", logo => Id; ());
+        }
+        let center = send!(class(c"NSDistributedNotificationCenter"), c"defaultCenter"; Id);
+        send!(center, c"addObserver:selector:name:object:", view => Id,
+            sel_registerName(c"openWindow:".as_ptr()) => Sel, string(OPEN_NOTIFICATION) => Id,
+            null_mut() => Id; ());
         send!(ns_app, c"activateIgnoringOtherApps:", 1 => i8; ());
 
         // Without this macOS slows the sampling down while the window is hidden.
@@ -151,6 +220,162 @@ pub fn run(state: App) -> Result<(), String> {
     Ok(())
 }
 
+/// Numbers of all open files.
+pub fn open_files() -> impl Iterator<Item = c_int> {
+    const LIMIT: c_int = 1024;
+    const GET_FLAGS: c_int = 1;
+    // SAFETY: only asks whether the number is in use.
+    (0..LIMIT).filter(|file| unsafe { fcntl(*file, GET_FLAGS) } != -1)
+}
+
+pub fn hide_from_children(file: c_int) {
+    const SET_FLAGS: c_int = 2;
+    const CLOSE_ON_EXEC: c_int = 1;
+    // SAFETY: changes a flag that this process itself does not depend on.
+    unsafe { fcntl(file, SET_FLAGS, CLOSE_ON_EXEC) };
+}
+
+/// Icon of the application bundle around a program.
+pub fn app_icon(path: &str) -> Option<Image> {
+    const SIZE: usize = 64;
+    /// Red, green, blue and then opacity that is multiplied in.
+    const PREMULTIPLIED_LAST: u32 = 1;
+    let end = path.find(".app/")? + ".app".len();
+    let mut pixels = vec![[0u8; 4]; SIZE * SIZE];
+    let mut area = rect(SIZE as f64, SIZE as f64);
+    // SAFETY: called on the main thread; the bitmap describes `pixels`, which
+    // outlives the context.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let workspace = send!(class(c"NSWorkspace"), c"sharedWorkspace"; Id);
+        let icon = send!(workspace, c"iconForFile:", string(&path[..end]) => Id; Id);
+        let picture = send!(icon, c"CGImageForProposedRect:context:hints:",
+            &raw mut area => *mut RectF, null_mut() => Id, null_mut() => Id; Id);
+        let space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        let context = CGBitmapContextCreate(
+            pixels.as_mut_ptr().cast(),
+            SIZE,
+            SIZE,
+            8,
+            SIZE * 4,
+            space,
+            PREMULTIPLIED_LAST,
+        );
+        if !context.is_null() && !picture.is_null() {
+            CGContextDrawImage(context, rect(SIZE as f64, SIZE as f64), picture);
+        }
+        if !context.is_null() {
+            CGContextRelease(context);
+        }
+        CGColorSpaceRelease(space);
+        objc_autoreleasePoolPop(pool);
+    }
+    for [red, green, blue, alpha] in &mut pixels {
+        for color in [red, green, blue] {
+            let full = u32::from(*color) * 255;
+            *color = full.checked_div(u32::from(*alpha)).unwrap_or(0).min(255) as u8;
+        }
+    }
+    let visible = pixels.iter().any(|pixel| pixel[3] > 0);
+    visible.then_some(Image { width: SIZE, height: SIZE, pixels })
+}
+
+fn shared_application() -> Id {
+    // SAFETY: returns the application singleton.
+    unsafe { send!(class(c"NSApplication"), c"sharedApplication"; Id) }
+}
+
+fn main_bundle() -> Id {
+    // SAFETY: returns the bundle singleton.
+    unsafe { send!(class(c"NSBundle"), c"mainBundle"; Id) }
+}
+
+/// Whether another Bytewatch is in the menu bar already.
+fn already_running() -> bool {
+    // SAFETY: plain queries; the array holds NSRunningApplication objects.
+    unsafe {
+        let identifier = send!(main_bundle(), c"bundleIdentifier"; Id);
+        if identifier.is_null() {
+            return false;
+        }
+        let running = send!(class(c"NSRunningApplication"),
+            c"runningApplicationsWithBundleIdentifier:", identifier => Id; Id);
+        let count = send!(running, c"count"; usize);
+        (0..count).any(|index| {
+            let other = send!(running, c"objectAtIndex:", index => usize; Id);
+            send!(other, c"processIdentifier"; i32).cast_unsigned() != std::process::id()
+        })
+    }
+}
+
+/// Adds the menu bar item and returns the button inside it.
+fn status_item(view: Id) -> Id {
+    const VARIABLE_LENGTH: f64 = -1.0;
+    // SAFETY: AppKit object construction on the main thread. The item is
+    // retained because the status bar does not do that.
+    unsafe {
+        let bar = send!(class(c"NSStatusBar"), c"systemStatusBar"; Id);
+        let item = send!(bar, c"statusItemWithLength:", VARIABLE_LENGTH => f64; Id);
+        send!(item, c"retain"; Id);
+        let menu = new_menu("");
+        send!(menu, c"setDelegate:", view => Id; ());
+        send!(item, c"setMenu:", menu => Id; ());
+        let button = send!(item, c"button"; Id);
+        send!(button, c"setToolTip:", string("Bytewatch: upload and download speed") => Id; ());
+        button
+    }
+}
+
+/// Copies an image whose pixels map to `width` points.
+fn ns_image(image: &Image, width: f64) -> Id {
+    /// Red, green, blue and then opacity that is not multiplied in.
+    const ALPHA_LAST: u32 = 3;
+    let bytes = image.pixels.as_flattened();
+    let size = Point { x: width, y: width * image.height as f64 / image.width as f64 };
+    // SAFETY: the data is copied, sized `width * height * 4`, and every created
+    // object is released after the image has retained it.
+    unsafe {
+        let data = CFDataCreate(null_mut(), bytes.as_ptr(), bytes.len().cast_signed());
+        let provider = CGDataProviderCreateWithCFData(data);
+        let space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        let (w, h) = (image.width, image.height);
+        let picture = CGImageCreate(w, h, 8, 32, w * 4, space, ALPHA_LAST, provider, null(), true, 0);
+        let result = send!(class(c"NSImage"), c"alloc"; Id);
+        let result = send!(result, c"initWithCGImage:size:", picture => Id, size => Point; Id);
+        CGImageRelease(picture);
+        CGColorSpaceRelease(space);
+        CGDataProviderRelease(provider);
+        CFRelease(data);
+        send!(result, c"autorelease"; Id)
+    }
+}
+
+fn new_menu(title: &str) -> Id {
+    // SAFETY: plain AppKit object construction on the main thread.
+    unsafe {
+        let menu = send!(class(c"NSMenu"), c"alloc"; Id);
+        send!(menu, c"initWithTitle:", string(title) => Id; Id)
+    }
+}
+
+/// Adds an item. Without an action it is a grey label.
+fn add_item(menu: Id, title: &str, action: Option<&CStr>, key: &str) -> Id {
+    // SAFETY: as above; `action` names a method without a return value.
+    unsafe {
+        let action = action.map_or(null(), |a| sel_registerName(a.as_ptr()));
+        send!(menu, c"addItemWithTitle:action:keyEquivalent:",
+            string(title) => Id, action => Sel, string(key) => Id; Id)
+    }
+}
+
+fn add_separator(menu: Id) {
+    // SAFETY: as above.
+    unsafe {
+        let separator = send!(class(c"NSMenuItem"), c"separatorItem"; Id);
+        send!(menu, c"addItem:", separator => Id; ());
+    }
+}
+
 fn class(name: &CStr) -> Id {
     // SAFETY: `name` is NUL-terminated.
     unsafe { objc_getClass(name.as_ptr()) }
@@ -166,35 +391,32 @@ const fn rect(width: f64, height: f64) -> RectF {
     RectF { origin: Point { x: 0.0, y: 0.0 }, size: Point { x: width, y: height } }
 }
 
-/// A menu bar with the standard Hide, Close and Quit shortcuts.
+/// A menu bar with About and the standard Hide, Close and Quit shortcuts.
 unsafe fn main_menu() -> Id {
     // SAFETY: plain AppKit object construction on the main thread.
     unsafe {
-        let new_menu = |title: &str| {
-            let menu = send!(class(c"NSMenu"), c"alloc"; Id);
-            send!(menu, c"initWithTitle:", string(title) => Id; Id)
-        };
-        let add = |menu: Id, title: &str, action: Option<&CStr>, key: &str| {
-            let action = action.map_or(null(), |a| sel_registerName(a.as_ptr()));
-            send!(menu, c"addItemWithTitle:action:keyEquivalent:",
-                string(title) => Id, action => Sel, string(key) => Id; Id)
-        };
         let bar = new_menu("");
         let application = new_menu(TITLE);
-        add(application, &format!("Hide {TITLE}"), Some(c"hide:"), "h");
-        add(application, &format!("Quit {TITLE}"), Some(c"terminate:"), "q");
+        add_item(application, &format!("About {TITLE}"), Some(c"showAbout:"), "");
+        add_item(application, &format!("{TITLE} on GitHub"), Some(c"openWebsite:"), "");
+        add_separator(application);
+        add_item(application, &format!("Hide {TITLE}"), Some(c"hide:"), "h");
+        add_item(application, &format!("Quit {TITLE}"), Some(c"terminate:"), "q");
+        let edit = new_menu("Edit");
+        add_item(edit, "Paste", Some(c"paste:"), "v");
+        add_item(edit, "Find", Some(c"find:"), "f");
         let window = new_menu("Window");
-        add(window, "Minimize", Some(c"performMiniaturize:"), "m");
-        add(window, "Close", Some(c"performClose:"), "w");
-        for (title, menu) in [(TITLE, application), ("Window", window)] {
-            let item = add(bar, title, None, "");
+        add_item(window, "Minimize", Some(c"performMiniaturize:"), "m");
+        add_item(window, "Close", Some(c"performClose:"), "w");
+        for (title, menu) in [(TITLE, application), ("Edit", edit), ("Window", window)] {
+            let item = add_item(bar, title, None, "");
             send!(item, c"setSubmenu:", menu => Id; ());
         }
         bar
     }
 }
 
-/// Registers the content view, which also acts as the application delegate.
+/// Registers the content view, which is also the delegate described above.
 fn view_class() -> Id {
     // SAFETY: method implementations match their type encodings; called once.
     unsafe {
@@ -206,7 +428,12 @@ fn view_class() -> Id {
         add(c"isFlipped", yes, c"c@:");
         add(c"acceptsFirstResponder", yes, c"c@:");
         add(c"acceptsFirstMouse:", yes, c"c@:@");
-        add(c"applicationShouldTerminateAfterLastWindowClosed:", yes, c"c@:@");
+        add(c"applicationShouldHandleReopen:hasVisibleWindows:", reopen as *const c_void, c"c@:@c");
+        add(c"windowWillClose:", window_closes as *const c_void, c"v@:@");
+        add(c"menuNeedsUpdate:", fill_status_menu as *const c_void, c"v@:@");
+        add(c"openWindow:", open_window as *const c_void, c"v@:@");
+        add(c"showAbout:", show_about as *const c_void, c"v@:@");
+        add(c"openWebsite:", open_website as *const c_void, c"v@:@");
         add(c"drawRect:", draw as *const c_void, c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}");
         add(c"viewDidChangeEffectiveAppearance", appearance_changed as *const c_void, c"v@:");
         add(c"mouseDown:", mouse_down as *const c_void, c"v@:@");
@@ -214,6 +441,8 @@ fn view_class() -> Id {
         add(c"mouseDragged:", mouse_moved as *const c_void, c"v@:@");
         add(c"mouseExited:", mouse_exited as *const c_void, c"v@:@");
         add(c"scrollWheel:", scroll as *const c_void, c"v@:@");
+        add(c"paste:", paste as *const c_void, c"v@:@");
+        add(c"find:", find as *const c_void, c"v@:@");
         add(c"keyDown:", key_down as *const c_void, c"v@:@");
         objc_registerClassPair(class);
         class
@@ -224,9 +453,81 @@ extern "C" fn always_yes(_: Id, _: Sel) -> i8 {
     1
 }
 
+/// Runs on the main thread after each measurement.
 extern "C" fn redraw_on_main(_: Id) {
-    if let Some(&view) = VIEW.get() {
-        redraw(view as Id);
+    const SCALE: f32 = 2.0;
+    let Some(objects) = OBJECTS.get() else { return };
+    redraw(objects.view);
+    let Some(speeds) = app().as_mut().map(|app| app.status_image(SCALE)) else { return };
+    // SAFETY: the button lives as long as the process and retains the image.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let image = ns_image(&speeds, speeds.width as f64 / f64::from(SCALE));
+        // A template follows the color of the menu bar.
+        send!(image, c"setTemplate:", 1 => i8; ());
+        send!(objects.status_button, c"setImage:", image => Id; ());
+        objc_autoreleasePoolPop(pool);
+    }
+}
+
+extern "C" fn open_window(_: Id, _: Sel, _: Id) {
+    let Some(objects) = OBJECTS.get() else { return };
+    let ns_app = shared_application();
+    // SAFETY: called on the main thread with live objects.
+    unsafe {
+        send!(ns_app, c"setActivationPolicy:", REGULAR => isize; i8);
+        send!(objects.window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
+        send!(ns_app, c"activateIgnoringOtherApps:", 1 => i8; ());
+    }
+    redraw(objects.view);
+}
+
+extern "C" fn window_closes(_: Id, _: Sel, _: Id) {
+    // SAFETY: called on the main thread.
+    unsafe { send!(shared_application(), c"setActivationPolicy:", ACCESSORY => isize; i8) };
+}
+
+extern "C" fn reopen(view: Id, selector: Sel, sender: Id, _: i8) -> i8 {
+    open_window(view, selector, sender);
+    0
+}
+
+extern "C" fn show_about(view: Id, selector: Sel, sender: Id) {
+    if let Some(app) = app().as_mut() {
+        app.show_about();
+    }
+    open_window(view, selector, sender);
+}
+
+extern "C" fn open_website(_: Id, _: Sel, _: Id) {
+    // SAFETY: called on the main thread; WEBSITE is a valid address.
+    unsafe {
+        let url = send!(class(c"NSURL"), c"URLWithString:", string(WEBSITE) => Id; Id);
+        let workspace = send!(class(c"NSWorkspace"), c"sharedWorkspace"; Id);
+        send!(workspace, c"openURL:", url => Id; i8);
+    }
+}
+
+/// Builds the menu of the menu bar item each time it opens.
+extern "C" fn fill_status_menu(view: Id, _: Sel, menu: Id) {
+    const LISTED: usize = 5;
+    let busiest = app().as_ref().map(|app| app.busiest(LISTED)).unwrap_or_default();
+    // SAFETY: `menu` is the live menu that is about to open.
+    unsafe { send!(menu, c"removeAllItems"; ()) };
+    let heading =
+        if busiest.is_empty() { "Nothing uses the network right now" } else { "Using the network now" };
+    add_item(menu, heading, None, "");
+    let open = Some(c"openWindow:");
+    let mut items: Vec<Id> = busiest.iter().map(|app| add_item(menu, app, open, "")).collect();
+    add_separator(menu);
+    items.push(add_item(menu, &format!("Open {TITLE}"), open, ""));
+    items.push(add_item(menu, &format!("About {TITLE}"), Some(c"showAbout:"), ""));
+    items.push(add_item(menu, &format!("{TITLE} on GitHub"), Some(c"openWebsite:"), ""));
+    add_separator(menu);
+    add_item(menu, &format!("Quit {TITLE}"), Some(c"terminate:"), "q");
+    for item in items {
+        // SAFETY: `item` was just created and `view` implements its action.
+        unsafe { send!(item, c"setTarget:", view => Id; ()) };
     }
 }
 
@@ -241,8 +542,10 @@ fn redraw(view: Id) {
 
 fn dispatch(view: Id, event: Event) {
     let response = app().as_mut().map_or(Response::Nothing, |app| app.handle(event));
-    if response != Response::Nothing {
-        redraw(view);
+    match response {
+        Response::Nothing => {}
+        Response::OpenWebsite => open_website(view, null(), null_mut()),
+        Response::Redraw | Response::RequestAccess => redraw(view),
     }
 }
 
@@ -281,15 +584,53 @@ extern "C" fn scroll(view: Id, _: Sel, event: Id) {
 }
 
 extern "C" fn key_down(view: Id, _: Sel, event: Id) {
+    const CONTROL_OR_COMMAND: usize = 1 << 18 | 1 << 20;
     // SAFETY: AppKit passes a valid NSEvent to event handlers.
-    let key = match unsafe { send!(event, c"keyCode"; u16) } {
+    let (code, modifiers, text) = unsafe {
+        let text = send!(event, c"characters"; Id);
+        (send!(event, c"keyCode"; u16), send!(event, c"modifierFlags"; usize), text)
+    };
+    let key = match code {
+        36 | 76 => Key::Enter,
+        48 => Key::Tab,
         49 => Key::Space,
+        51 => Key::Backspace,
         53 => Key::Escape,
         125 => Key::Down,
         126 => Key::Up,
+        _ if modifiers & CONTROL_OR_COMMAND == 0 => return type_text(view, text),
         _ => return,
     };
     dispatch(view, Event::Key(key));
+}
+
+/// Passes an NSString on as typed text.
+fn type_text(view: Id, text: Id) {
+    // SAFETY: a null object answers with a null pointer; the text is copied.
+    let text = unsafe {
+        let bytes = send!(text, c"UTF8String"; *const c_char);
+        if bytes.is_null() {
+            return;
+        }
+        CStr::from_ptr(bytes).to_string_lossy().into_owned()
+    };
+    // AppKit gives keys without a character, such as F1, a code in this range.
+    for c in text.trim().chars().filter(|c| !('\u{f700}'..='\u{f8ff}').contains(c)) {
+        dispatch(view, Event::Text(c));
+    }
+}
+
+extern "C" fn paste(view: Id, _: Sel, _: Id) {
+    // SAFETY: called on the main thread; the result may be null.
+    let text = unsafe {
+        let pasteboard = send!(class(c"NSPasteboard"), c"generalPasteboard"; Id);
+        send!(pasteboard, c"stringForType:", string("public.utf8-plain-text") => Id; Id)
+    };
+    type_text(view, text);
+}
+
+extern "C" fn find(view: Id, _: Sel, _: Id) {
+    dispatch(view, Event::Key(Key::Find));
 }
 
 fn bounds(view: Id) -> RectF {
