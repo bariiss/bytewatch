@@ -11,20 +11,25 @@
 - Download and upload speed right now, with a two-minute chart
 - Every app sorted by download, upload or session total
 - What started it: not just `curl`, but `curl via install.sh, Terminal`
-- Click an app to see where it is connected: country, network (ASN) and address
+- Click an app to see where it is connected: site, country, network (ASN) and address
 - **Quality** view: latency, how much it varies and how much data was lost
 - Search by app, network, country, address or port
+- **Data limit**: how much of your monthly or daily data is used, and by which app
+- 16 languages, and settings for how often to measure, how it looks and more
 - The current speed in the macOS menu bar or the Windows notification area
-- `bytewatch run` tells you how much of the network one command used
+- `bytewatch run` tells you how much of the network one command used, and can fail
+  if it was too much
 - Runs on macOS, Linux and Windows
 - **No dependencies.** The window, the text, the drawing and the measuring are
   all in this repository and talk directly to the operating system.
 
-![The connections of one app, with flag, network and address (sample data)](docs/connections.png)
+![The connections of one app, with flag, site, network and address (sample data)](docs/connections.png)
 
 Bytewatch only counts bytes. It does not read, store or send what your apps
 transfer. It makes no network connections itself: countries and networks come
-from a database inside the app, so no address leaves your computer.
+from a database inside the app, so no address leaves your computer. The only
+exception is [looking up site names](#site-names), which is off until you turn it
+on.
 
 ## Install
 
@@ -57,10 +62,12 @@ cargo install --git https://github.com/bariiss/bytewatch
 | Start typing | Search; `Enter` opens the first result, `Esc` clears |
 | Point at the chart | Read the values for that second |
 | `Space` | Pause the display (measuring continues) |
+| Click the gear, or `Cmd+,` (`Ctrl+,`) | Open the [settings](#settings) |
 | Click **i** | Show the version and a link to this page |
 
 On macOS and Windows, closing the window keeps the speed in the menu bar or the
-notification area. Choose **Quit** there to stop Bytewatch.
+notification area. Choose **Quit** there to stop Bytewatch, or let the settings
+quit it with the window.
 
 `bytewatch --text` prints the same numbers to the terminal.
 
@@ -70,9 +77,59 @@ Just type, or press `Cmd+F` (`Ctrl+F` on Windows and Linux). Several words
 narrow the result, and accents do not matter. You can search for:
 
 - an app or what started it: `npm`, `terminal`
+- a site: `github.com`
 - a network by name or number: `cloudflare`, `AS13335`
 - a country by name or code: `germany`, `de`
 - an address or port: `192.168`, `443`
+
+### Site names
+
+An address says little, so Bytewatch shows the name of the site above it when it
+knows one:
+
+- On **Windows** and **Linux** it sees the answers of the DNS server that your
+  apps receive anyway. This needs the rights described below. Names that an app
+  looked up earlier, or over an encrypted connection of its own, are missing.
+- **macOS** does not offer this. There, and for the missing names, you can turn on
+  **Look up site names**. Bytewatch then asks your DNS server which name belongs
+  to an address. That tells the server which addresses you are connected to, so it
+  is off by default. A name only counts if it leads back to the same address.
+
+Many sites share the servers of a large provider, so a name can be that of the
+provider.
+
+### Data limit
+
+Turn on **Watch a data limit** in the settings, for example for a mobile
+connection. Enter the limit, the day on which it starts again, and what you have
+used so far. The window then shows how much is used and by which app. At 80% and
+100% the bar changes its color. The macOS menu bar then shows the percentage, and
+Windows shows a message.
+
+The limit counts everything except your local network. What was used while
+Bytewatch was closed is added when it starts again, from the counters of the
+operating system. Those do not tell apps apart, and after a restart of the
+computer they begin at zero, so let Bytewatch open at login for exact numbers.
+
+### Settings
+
+![The settings, with the list of languages open (sample data)](docs/settings.png)
+
+- **Language**: English, Chinese, Hindi, Spanish, Arabic, French, Bengali,
+  Portuguese, Russian, Indonesian, Urdu, German, Japanese, Marathi, Vietnamese and
+  Turkish. Bytewatch starts in the language of your system.
+- **Appearance** and **text size**
+- **Open at login**, and what happens when the window is closed
+- **Update every** 0.5, 1, 2 or 5 seconds. Longer intervals use less power.
+- **Chart shows** 1, 2, 5 or 10 minutes
+- **Speed** in bytes (MB/s) or bits (Mbps) per second
+
+The translations have not been checked by native speakers yet. Corrections are
+welcome: each language is one file in [`src/i18n`](src/i18n).
+
+Settings and the use of the data limit are two text files in
+`~/Library/Application Support/Bytewatch`, `%APPDATA%\Bytewatch` or
+`~/.config/bytewatch`.
 
 ### Connection quality
 
@@ -92,7 +149,8 @@ The worse of the two decides. The loss appears after 1 MB was sent, because
 a few lost packets out of a hundred can be chance. The rating leaves out your local network,
 which would hide a slow internet connection. UDP, and with it HTTP/3 (QUIC), does
 not report its quality. On Linux and Windows, connections that last less
-than a second can be missing.
+than a second can be missing. Windows only measures the latency when an app sends
+something, so it can be missing for a single download.
 
 ### Measure one command
 
@@ -104,6 +162,22 @@ The command runs as usual. When it ends, Bytewatch prints what the command and
 everything it started used, by program and by network, and exits with the same
 exit code. The report goes to standard error, so pipes keep working. On Linux
 and Windows this needs the rights described below.
+
+Set a limit to notice when a build or a test suddenly downloads more, and write
+the numbers to a file for other programs:
+
+```sh
+bytewatch run --max-download 200MB --max-upload 10MB --json usage.json -- npm ci
+```
+
+| Exit code | Meaning |
+| --- | --- |
+| That of the command | The command failed, or everything is fine (0) |
+| 3 | The command worked, but used more than the limit |
+| 4 | The command worked, but the system did not show all traffic, so the limit could not be checked |
+
+The command always runs to its end; Bytewatch does not cut the connection. In a
+container, add `--cap-add NET_RAW --cap-add SYS_PTRACE`.
 
 ## What each system allows
 
@@ -144,7 +218,10 @@ the command after each update.
   Bytewatch falls back to showing the total only.
 - On Linux, Bytewatch has no tray icon, the search field cannot paste, and the
   link in the **i** card opens through `xdg-open`.
-- Linux needs X11 or XWayland and a TrueType font. Set `BYTEWATCH_THEME` to
+- Linux needs X11 or XWayland and a TrueType font. For Arabic, Bengali, Chinese,
+  Hindi, Japanese, Marathi and Urdu it also needs Pango, which every desktop has,
+  and the build for `linux-gnu`, which Homebrew installs. The `linux-musl` build
+  runs everywhere, but only shows the other languages. Set `BYTEWATCH_THEME` to
   `light` or `dark` to choose the theme.
 
 ## Development
@@ -164,6 +241,9 @@ src/
   collect/    counters: one module per operating system
   model.rs    rates, history, sorting
   geo/        country, network and flag of an address
+  quota.rs    the data limit
+  settings.rs what the user chose
+  i18n/       the texts in each language
   run.rs      the "run" command
   gfx/        shapes, TrueType text, PNG
   ui/         layout, input and drawing, independent of the system
@@ -182,3 +262,5 @@ The code is under the [MIT](LICENSE) license. The app also contains:
   converted to a compact format
 - Flags from Wikimedia Commons through
   [country-flags](https://github.com/hampusborgos/country-flags), public domain
+- Country names from the [Unicode CLDR](https://cldr.unicode.org), under the
+  [Unicode License](THIRD-PARTY.txt)

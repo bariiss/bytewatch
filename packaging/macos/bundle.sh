@@ -12,6 +12,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "target/$target/release/bytewatch" "$app/Contents/MacOS/bytewatch"
 sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+cp LICENSE THIRD-PARTY.txt "$app/Contents/Resources/"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

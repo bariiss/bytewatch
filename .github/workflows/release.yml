@@ -52,7 +52,7 @@ jobs:
             cargo build --release --locked --target ${{ matrix.target }}
           fi
           mkdir bytewatch
-          cp target/${{ matrix.target }}/release/bytewatch packaging/linux/bytewatch.desktop LICENSE bytewatch/
+          cp target/${{ matrix.target }}/release/bytewatch packaging/linux/bytewatch.desktop LICENSE THIRD-PARTY.txt bytewatch/
           cargo run --release --locked --example icon -- bytewatch/bytewatch.png 256
           tar -czf dist/bytewatch-${{ matrix.target }}.tar.gz bytewatch
       - name: Package for Windows
@@ -61,10 +61,10 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
           cargo build --release --locked --target ${{ matrix.target }}
-          cp target/${{ matrix.target }}/release/bytewatch.exe LICENSE dist/
+          cp target/${{ matrix.target }}/release/bytewatch.exe LICENSE THIRD-PARTY.txt dist/
           ./packaging/windows/console.sh dist/bytewatch.exe dist/bytewatch.com
-          cd dist && 7z a bytewatch-${{ matrix.target }}.zip bytewatch.exe bytewatch.com LICENSE
-          rm bytewatch.exe bytewatch.com LICENSE
+          cd dist && 7z a bytewatch-${{ matrix.target }}.zip bytewatch.exe bytewatch.com LICENSE THIRD-PARTY.txt
+          rm bytewatch.exe bytewatch.com LICENSE THIRD-PARTY.txt
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}

@@ -70,25 +70,25 @@ impl Language {
         Self::Turkish,
     ];
 
-    /// Code, the country whose flag stands for it, its own name, English name.
-    fn facts(self) -> (&'static str, [u8; 2], &'static str, &'static str) {
+    /// Code, the country whose flag stands for it, its own name.
+    fn facts(self) -> (&'static str, [u8; 2], &'static str) {
         match self {
-            Self::English => ("en", *b"US", "English", "English"),
-            Self::Chinese => ("zh", *b"CN", "简体中文", "Chinese"),
-            Self::Hindi => ("hi", *b"IN", "हिन्दी", "Hindi"),
-            Self::Spanish => ("es", *b"ES", "Español", "Spanish"),
-            Self::Arabic => ("ar", *b"SA", "العربية", "Arabic"),
-            Self::French => ("fr", *b"FR", "Français", "French"),
-            Self::Bengali => ("bn", *b"BD", "বাংলা", "Bengali"),
-            Self::Portuguese => ("pt", *b"BR", "Português", "Portuguese"),
-            Self::Russian => ("ru", *b"RU", "Русский", "Russian"),
-            Self::Indonesian => ("id", *b"ID", "Bahasa Indonesia", "Indonesian"),
-            Self::Urdu => ("ur", *b"PK", "اردو", "Urdu"),
-            Self::German => ("de", *b"DE", "Deutsch", "German"),
-            Self::Japanese => ("ja", *b"JP", "日本語", "Japanese"),
-            Self::Marathi => ("mr", *b"IN", "मराठी", "Marathi"),
-            Self::Vietnamese => ("vi", *b"VN", "Tiếng Việt", "Vietnamese"),
-            Self::Turkish => ("tr", *b"TR", "Türkçe", "Turkish"),
+            Self::English => ("en", *b"US", "English"),
+            Self::Chinese => ("zh", *b"CN", "简体中文"),
+            Self::Hindi => ("hi", *b"IN", "हिन्दी"),
+            Self::Spanish => ("es", *b"ES", "Español"),
+            Self::Arabic => ("ar", *b"SA", "العربية"),
+            Self::French => ("fr", *b"FR", "Français"),
+            Self::Bengali => ("bn", *b"BD", "বাংলা"),
+            Self::Portuguese => ("pt", *b"BR", "Português"),
+            Self::Russian => ("ru", *b"RU", "Русский"),
+            Self::Indonesian => ("id", *b"ID", "Bahasa Indonesia"),
+            Self::Urdu => ("ur", *b"PK", "اردو"),
+            Self::German => ("de", *b"DE", "Deutsch"),
+            Self::Japanese => ("ja", *b"JP", "日本語"),
+            Self::Marathi => ("mr", *b"IN", "मराठी"),
+            Self::Vietnamese => ("vi", *b"VN", "Tiếng Việt"),
+            Self::Turkish => ("tr", *b"TR", "Türkçe"),
         }
     }
 
@@ -103,10 +103,6 @@ impl Language {
     /// What its speakers call it.
     pub fn name(self) -> &'static str {
         self.facts().2
-    }
-
-    pub fn english_name(self) -> &'static str {
-        self.facts().3
     }
 
     /// Written from right to left. The whole window is mirrored then.
