@@ -57,7 +57,8 @@ fn start(program: &OsString, arguments: &[OsString]) -> io::Result<Child> {
     let search = cfg!(windows) && Path::new(program).components().count() == 1;
     let program = if search {
         let folders = std::env::var_os("PATH").unwrap_or_default();
-        find(program, std::env::split_paths(&folders)).ok_or(io::ErrorKind::NotFound)?
+        find(program, std::env::split_paths(&folders))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "command not found"))?
     } else {
         program.into()
     };

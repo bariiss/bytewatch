@@ -40,8 +40,6 @@ const WM_OPEN: u32 = 0x8002;
 const CLASS_NAME: &str = "BytewatchWindow";
 const SHOW_NORMAL: i32 = 1;
 const HIDE: i32 = 0;
-
-const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 
 type WindowProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
@@ -167,6 +165,8 @@ const _: () = {
 
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn MonitorFromWindow(window: Handle, otherwise: u32) -> Handle;
+    fn GetMonitorInfoW(monitor: Handle, info: *mut MonitorInfo) -> i32;
     fn GetShellWindow() -> Handle;
     fn GetWindowThreadProcessId(window: Handle, process: *mut u32) -> u32;
     fn SetProcessDpiAwarenessContext(context: isize) -> i32;
@@ -417,7 +417,7 @@ pub fn run(state: App) -> Result<(), String> {
         for message in [WM_OPEN, taskbar_created()] {
             ChangeWindowMessageFilterEx(window, message, ALLOW, null_mut());
         }
-        SetWindowPos(window, null_mut(), 0, 0, size.x, size.y, SWP_NOMOVE | SWP_NOZORDER);
+        place(window, size);
         ShowWindow(window, SHOW_NORMAL);
     }
 
@@ -812,6 +812,35 @@ fn scale(window: Handle) -> f32 {
     // SAFETY: `window` is valid.
     let dpi = unsafe { GetDpiForWindow(window) };
     if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+}
+
+/// Puts a window of this size in the middle of its screen, or makes it smaller
+/// when it would reach under the taskbar.
+fn place(window: Handle, size: Point) {
+    const NEAREST: u32 = 2;
+    let mut screen = MonitorInfo { size: size_of::<MonitorInfo>() as u32, ..MonitorInfo::default() };
+    // SAFETY: `window` is valid, and the structure says how large it is.
+    unsafe {
+        if GetMonitorInfoW(MonitorFromWindow(window, NEAREST), &mut screen) != 0 {
+            let free = screen.work;
+            let width = size.x.min(free.right - free.left);
+            let height = size.y.min(free.bottom - free.top);
+            let left = free.left + (free.right - free.left - width) / 2;
+            let top = free.top + (free.bottom - free.top - height) / 2;
+            SetWindowPos(window, null_mut(), left, top, width, height, SWP_NOZORDER);
+        }
+    }
+}
+
+/// `MONITORINFO`
+#[repr(C)]
+#[derive(Default)]
+struct MonitorInfo {
+    size: u32,
+    all: Rect,
+    /// Without the taskbar.
+    work: Rect,
+    flags: u32,
 }
 
 /// Window size, including borders, whose content has the given logical size.
