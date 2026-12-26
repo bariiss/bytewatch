@@ -64,10 +64,14 @@ pub fn draw(text: &str, size: f32, weight: Weight, rtl: bool) -> Option<Drawn> {
     const TRANSPARENT: i32 = 1;
     const BASELINE: u32 = 24;
     const RIGHT_TO_LEFT: u32 = 256;
+    /// GDI fits small letters to whole pixels, which looks rough. So they are
+    /// drawn larger, and each pixel is the average of a square.
+    const SCALE: i32 = 4;
     let text_units: Vec<u16> = text.encode_utf16().collect();
     let len = i32::try_from(text_units.len()).ok()?;
     let weight = if weight == Weight::Bold { SEMIBOLD } else { REGULAR };
-    let pixel_size = size.round().max(1.0) as i32;
+    let pixel_size = size.ceil().max(1.0) as i32;
+    let font_size = (size * SCALE as f32).round().max(1.0) as i32;
     // SAFETY: the text has the stated length, the bitmap is as large as its
     // header says and stays alive while it is read, and every object is released
     // after the context that used it.
@@ -78,7 +82,7 @@ pub fn draw(text: &str, size: f32, weight: Weight, rtl: bool) -> Option<Drawn> {
         }
         let face = wide(face(text));
         let font = CreateFontW(
-            -pixel_size,
+            -font_size,
             0,
             0,
             0,
@@ -101,23 +105,22 @@ pub fn draw(text: &str, size: f32, weight: Weight, rtl: bool) -> Option<Drawn> {
 
         // Some letters reach out of their box.
         let space = pixel_size;
-        let (width, height) = (extent[0] + 2 * space, 3 * pixel_size);
+        let (width, height) = (extent[0] / SCALE + 1 + 2 * space, 3 * pixel_size);
         let baseline = 2 * pixel_size;
         let mut pixels = null_mut();
-        let header = bitmap_header(width, height);
+        let header = bitmap_header(width * SCALE, height * SCALE);
         let bitmap = CreateDIBSection(context, &header, 0, &mut pixels, null_mut(), 0);
         let mut drawn = None;
         if !bitmap.is_null() && !pixels.is_null() {
             let old_bitmap = SelectObject(context, bitmap);
             SetBkMode(context, TRANSPARENT);
             SetTextColor(context, 0x00ff_ffff);
-            let done = TextOutW(context, space, baseline, text_units.as_ptr(), len);
+            let done = TextOutW(context, space * SCALE, baseline * SCALE, text_units.as_ptr(), len);
             GdiFlush();
-            let values = std::slice::from_raw_parts(pixels.cast::<u32>(), (width * height) as usize);
-            // White on black, so any color channel is the opacity.
-            let values = values.iter().map(|pixel| (pixel >> 8 & 0xff) as f32 / 255.0).collect();
+            let count = (width * SCALE * height * SCALE) as usize;
+            let values = average(std::slice::from_raw_parts(pixels.cast::<u32>(), count), width, SCALE);
             let coverage = Coverage { left: -space, top: -baseline, width: width as usize, values };
-            drawn = (done != 0).then_some(Drawn { coverage, advance: extent[0] as f32 });
+            drawn = (done != 0).then_some(Drawn { coverage, advance: extent[0] as f32 / SCALE as f32 });
             SelectObject(context, old_bitmap);
         }
         SelectObject(context, old_font);
@@ -126,6 +129,19 @@ pub fn draw(text: &str, size: f32, weight: Weight, rtl: bool) -> Option<Drawn> {
         DeleteDC(context);
         drawn
     }
+}
+
+/// Opacity of white text on black, each value from a square of `scale` pixels.
+fn average(pixels: &[u32], width: i32, scale: i32) -> Vec<f32> {
+    let (width, scale) = (width as usize, scale as usize);
+    let full = (scale * scale * 255) as f32;
+    let rows = pixels.chunks_exact(width * scale * scale);
+    let square = |rows: &[u32], x: usize| {
+        let lines = rows.chunks_exact(width * scale).map(|line| &line[x * scale..][..scale]);
+        // Any color channel will do.
+        lines.flatten().map(|pixel| pixel >> 8 & 0xff).sum::<u32>() as f32 / full
+    };
+    rows.flat_map(|rows| (0..width).map(move |x| square(rows, x))).collect()
 }
 
 #[cfg(test)]
@@ -141,6 +157,13 @@ mod tests {
         let last = ink.iter().rposition(|ink| *ink).unwrap() as i32 + line.coverage.top;
         assert!((20.0..40.0).contains(&line.advance), "{}", line.advance);
         assert!((-34..-20).contains(&first) && (-2..=1).contains(&last), "{first} {last}");
+    }
+
+    #[test]
+    fn pixels_are_averaged() {
+        let white = 0x00ff_ffff;
+        let pixels = [white, white, 0, 0, white, white, 0, white];
+        assert_eq!(average(&pixels, 2, 2), [1.0, 0.25]);
     }
 
     #[test]

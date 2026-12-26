@@ -150,14 +150,24 @@ impl Language {
 }
 
 /// Keeps the order of the letters and signs in `text`, such as "2 MB", when
-/// the text around it runs in the other direction.
+/// the text around it runs from right to left.
+///
+/// Windows shows the newer characters for this, FSI and PDI, as boxes.
 pub fn isolate(text: &str) -> String {
-    format!("\u{2068}{text}\u{2069}")
+    const LEFT_TO_RIGHT: char = '\u{202a}';
+    const END: char = '\u{202c}';
+    /// Invisible letter that keeps a comma next to it in the outer direction.
+    const RTL_MARK: char = '\u{200f}';
+    if has_rtl(text) { text.into() } else { format!("{RTL_MARK}{LEFT_TO_RIGHT}{text}{END}{RTL_MARK}") }
+}
+
+fn has_rtl(text: &str) -> bool {
+    text.chars().any(|c| ('\u{590}'..='\u{8ff}').contains(&c))
 }
 
 /// Puts values into the gaps of a text.
 pub fn fill(text: &str, values: &[&str]) -> String {
-    let rtl = text.chars().any(|c| ('\u{590}'..='\u{8ff}').contains(&c));
+    let rtl = has_rtl(text);
     let mut parts = text.split('{');
     let mut out = parts.next().unwrap_or_default().to_owned();
     for part in parts {

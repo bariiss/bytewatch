@@ -27,7 +27,8 @@ Options of run:
   --json FILE           Also write the result to a file, for scripts
 
   A SIZE looks like 200MB or 1.5GB. The command always runs to its end. If it
-  fails, its own exit code is returned.";
+  fails, its own exit code is returned. Exit code 4 means that a limit could not
+  be checked, because the system did not show all traffic.";
 
 fn main() -> ExitCode {
     if let Err(error) = collect::drop_privileges() {

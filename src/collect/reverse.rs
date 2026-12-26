@@ -3,7 +3,7 @@
 
 use super::clean_name;
 use std::ffi::{c_char, c_int};
-use std::net::IpAddr;
+use std::net::{IpAddr, ToSocketAddrs};
 
 #[cfg_attr(windows, link(name = "ws2_32"))]
 unsafe extern "system" {
@@ -21,6 +21,9 @@ unsafe extern "system" {
 }
 
 /// The site behind an address, such as "github.com". Can take several seconds.
+///
+/// Whoever owns an address can give it any name, even one of somebody else. So
+/// the name only counts if it leads back to the same address.
 pub fn site_name(address: IpAddr) -> Option<String> {
     /// Fail instead of returning the address as text.
     const NAME_REQUIRED: c_int = if cfg!(target_os = "linux") { 8 } else { 4 };
@@ -40,7 +43,12 @@ pub fn site_name(address: IpAddr) -> Option<String> {
         )
     };
     let name = name.split(|byte| *byte == 0).next().filter(|_| status == 0)?;
-    without_address(&clean_name(std::str::from_utf8(name).ok()?)?, address)
+    let name = clean_name(std::str::from_utf8(name).ok()?)?;
+    leads_to(&name, address).then(|| without_address(&name, address))?
+}
+
+fn leads_to(name: &str, address: IpAddr) -> bool {
+    (name, 0).to_socket_addrs().is_ok_and(|mut found| found.any(|found| found.ip() == address))
 }
 
 /// Windows wants this once before anything else about networks.
@@ -126,6 +134,12 @@ mod tests {
             assert_eq!(short(name, address).as_deref(), Some(expected), "{name}");
         }
         assert_eq!(short("192-0-2-1.local", "192.0.2.1"), None);
+    }
+
+    #[test]
+    fn names_must_lead_back() {
+        assert!(leads_to("localhost", [127, 0, 0, 1].into()));
+        assert!(!leads_to("localhost", [192, 0, 2, 1].into()));
     }
 
     #[test]

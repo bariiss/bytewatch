@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 /// Returned when the command worked but used more than it was allowed to.
 const OVER_LIMIT: i32 = 3;
+/// Returned when it is unknown whether the command stayed below its limits.
+const LIMIT_NOT_CHECKED: i32 = 4;
 
 /// What comes between `run` and the command.
 #[derive(Debug, Default, PartialEq)]
@@ -27,6 +29,16 @@ struct Options {
 }
 
 impl Options {
+    /// Exit code for a command that worked.
+    fn verdict(&self, used: &Used) -> i32 {
+        let has_limit = self.max_download.is_some() || self.max_upload.is_some();
+        match (self.exceeded(used.total).is_empty(), used.complete) {
+            (false, _) => OVER_LIMIT,
+            (true, false) if has_limit => LIMIT_NOT_CHECKED,
+            _ => 0,
+        }
+    }
+
     /// Splits the arguments into our options and the command.
     fn parse(mut rest: &[OsString]) -> Result<(Self, &[OsString]), String> {
         let mut options = Self::default();
@@ -130,7 +142,12 @@ pub fn run(arguments: &[OsString]) -> i32 {
                 eprintln!("bytewatch: {message}");
             }
             let code = exit_code(status);
-            let mut failed = if exceeded.is_empty() { 0 } else { OVER_LIMIT };
+            let mut failed = options.verdict(&used);
+            if failed == LIMIT_NOT_CHECKED {
+                eprintln!(
+                    "bytewatch: the limit was not checked, because part of the traffic was not visible"
+                );
+            }
             if let Some(path) = &options.json
                 && let Err(error) = std::fs::write(path, used.json(&name, code, elapsed, &options))
             {
@@ -429,5 +446,15 @@ mod tests {
         ] {
             assert!(json.contains(part), "{part} is missing in {json}");
         }
+    }
+
+    #[test]
+    fn unseen_traffic_does_not_pass_a_limit() {
+        let limited = Options { max_download: Some(1000), ..Options::default() };
+        let used = |rx, complete| Used { total: Traffic { rx, tx: 0 }, complete, ..Used::default() };
+        assert_eq!(limited.verdict(&used(1000, true)), 0);
+        assert_eq!(limited.verdict(&used(1001, false)), OVER_LIMIT);
+        assert_eq!(limited.verdict(&used(0, false)), LIMIT_NOT_CHECKED);
+        assert_eq!(Options::default().verdict(&used(0, false)), 0);
     }
 }
