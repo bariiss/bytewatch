@@ -517,14 +517,14 @@ impl Manager {
 
 pub struct Collector {
     manager: Option<Manager>,
-    interfaces: Counters<String>,
+    interfaces: Counters,
     samples: u32,
 }
 
 impl Collector {
     pub fn new() -> Self {
         let mut this = Self { manager: Manager::start(), interfaces: Counters::new(), samples: 0 };
-        this.interface_total();
+        this.interfaces.total(&physical_interfaces());
         this
     }
 
@@ -539,7 +539,9 @@ impl Collector {
                 state.owners.forget_ended(process);
             }
         }
-        Reading { total: self.interface_total(), apps, complete: self.manager.is_some() }
+        let interfaces = physical_interfaces();
+        let total = self.interfaces.total(&interfaces);
+        Reading { total, apps, complete: self.manager.is_some(), interfaces, ..Reading::default() }
     }
 
     pub fn sees_apps(&self) -> bool {
@@ -547,18 +549,7 @@ impl Collector {
     }
 
     pub fn notice(&self) -> Option<Notice> {
-        self.manager.is_none().then_some(Notice {
-            text: "This version of macOS does not expose per-app traffic. Showing totals only.",
-            action: None,
-        })
-    }
-
-    fn interface_total(&mut self) -> Traffic {
-        let mut total = Traffic::default();
-        for (name, now) in physical_interfaces() {
-            total += self.interfaces.delta(name, now);
-        }
-        total
+        self.manager.is_none().then_some(Notice::MacTotalsOnly)
     }
 }
 

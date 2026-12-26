@@ -28,6 +28,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+      - name: Install fonts and the libraries that draw other scripts
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-dejavu-core fonts-noto-core fonts-noto-cjk libpangocairo-1.0-0
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --all-targets --locked
       - run: cargo +stable test --locked
@@ -35,6 +38,25 @@ jobs:
       - name: Measure a real download
         shell: bash
         run: ./tests/measure.sh target/release/bytewatch
+      - name: Draw the window in several languages
+        shell: bash
+        run: |
+          mkdir windows
+          while read -r theme view language; do
+            cargo +stable run --quiet --release --locked --example preview -- "windows/$view-$language.png" "$theme" 880x720 "$view" "$language"
+          done <<EOF
+          dark apps en
+          light app ar
+          dark languages hi
+          light quality zh
+          dark limit ja
+          light settings ur
+          EOF
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-${{ matrix.os }}
+          path: windows
+          retention-days: 7
 
   minimum-rust:
     name: Minimum Rust version

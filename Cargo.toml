@@ -1,6 +1,6 @@
 [package]
 name = "bytewatch"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "See which apps are using your network, live."
@@ -10,6 +10,10 @@ publish = false
 
 # Intentionally empty: Bytewatch talks to each operating system directly.
 [dependencies]
+
+# The tests draw many frames.
+[profile.dev]
+opt-level = 1
 
 [profile.release]
 lto = true

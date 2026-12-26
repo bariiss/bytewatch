@@ -8,11 +8,11 @@ pub const ROW: f32 = 36.0;
 pub const CONNECTION_ROW: f32 = 46.0;
 pub const MIN_SIZE: (f32, f32) = (560.0, 460.0);
 
-/// macOS draws the window buttons over our own background, left of the tabs.
-const WINDOW_BUTTONS: f32 = if cfg!(target_os = "macos") { 66.0 } else { 0.0 };
+/// macOS draws the window buttons over our own background, at the left.
+const WINDOW_BUTTONS: f32 = if cfg!(target_os = "macos") { 74.0 } else { 0.0 };
 /// Middle of the row with the tabs and the search field.
 const TOOLBAR_Y: f32 = 26.0;
-const TAB: (f32, f32) = (78.0, 30.0);
+const TAB_HEIGHT: f32 = 30.0;
 const HEADER: f32 = 128.0;
 const TIME_AXIS: f32 = 24.0;
 const FOOTER: f32 = 38.0;
@@ -21,9 +21,16 @@ const MIDDLE_COLUMN: f32 = 150.0;
 /// Space between the window edge and the sheet with the list.
 const SHEET_MARGIN: f32 = 10.0;
 
+/// All positions are for languages written from left to right. For others, the
+/// canvas swaps the sides.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
     pub width: f32,
+    /// Free space for the window buttons, before the tabs or after the search.
+    before: f32,
+    after: f32,
+    tab_width: f32,
+    toolbar_y: f32,
     pub search: Rect,
     /// Middle of the line with the two big numbers.
     pub rates_y: f32,
@@ -38,9 +45,16 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub fn new(width: f32, height: f32) -> Self {
-        let search_width = (width - 330.0).clamp(200.0, 270.0);
-        let search = Rect::new(width - 12.0 - search_width, TOOLBAR_Y - 15.0, search_width, 30.0);
+    /// `tab_width` depends on the language.
+    /// The window buttons stay where they are when everything else is `zoom`
+    /// times larger.
+    pub fn new((width, height): (f32, f32), tab_width: f32, rtl: bool, zoom: f32) -> Self {
+        let buttons = WINDOW_BUTTONS / zoom;
+        let (before, after) = if rtl { (0.0, buttons) } else { (buttons, 0.0) };
+        let toolbar_y = if buttons > 0.0 { TOOLBAR_Y / zoom } else { TOOLBAR_Y };
+        let free = width - before - after - 2.0 * tab_width - 36.0;
+        let search_width = free.clamp(120.0, 270.0);
+        let search = Rect::new(width - 12.0 - after - search_width, toolbar_y - 15.0, search_width, 30.0);
         let plot = Rect::new(0.0, HEADER, width, (height * 0.29).clamp(110.0, 280.0));
         let footer = Rect::new(0.0, height - FOOTER, width, FOOTER);
         let sheet_top = plot.bottom() + TIME_AXIS;
@@ -54,12 +68,43 @@ impl Layout {
         let middle = (width >= 720.0)
             .then(|| Rect::new(numbers - MIDDLE_COLUMN, rows.y, MIDDLE_COLUMN - 14.0, rows.h));
         let rates_y = 70.0;
-        Self { width, search, rates_y, plot, sheet, table_header, rows, footer, middle }
+        Self {
+            width,
+            before,
+            after,
+            tab_width,
+            toolbar_y,
+            search,
+            rates_y,
+            plot,
+            sheet,
+            table_header,
+            rows,
+            footer,
+            middle,
+        }
     }
 
     pub fn tab(&self, index: usize) -> Rect {
-        let left = if WINDOW_BUTTONS > 0.0 { 20.0 + WINDOW_BUTTONS } else { 12.0 };
-        Rect::new(left + index as f32 * TAB.0, TOOLBAR_Y - TAB.1 / 2.0, TAB.0, TAB.1)
+        let x = 12.0 + self.before + index as f32 * self.tab_width;
+        Rect::new(x, self.toolbar_y - TAB_HEIGHT / 2.0, self.tab_width, TAB_HEIGHT)
+    }
+
+    /// Ends the settings.
+    pub fn done_button(&self, width: f32) -> Rect {
+        Rect::new(self.width - 12.0 - self.after - width, self.toolbar_y - 14.0, width, 28.0)
+    }
+
+    /// Everything below the toolbar, for the settings.
+    pub fn page(&self) -> Rect {
+        let top = TOOLBAR_Y + 26.0;
+        Rect::new(0.0, top, self.width, (self.footer.bottom() - top).max(0.0))
+    }
+
+    /// Use of the data limit, at the end of the line with the speeds.
+    pub fn limit(&self) -> Rect {
+        let width = (self.width * 0.32).clamp(180.0, 260.0);
+        Rect::new(self.width - MARGIN - width, self.rates_y - 17.0, width, 52.0)
     }
 
     /// Where the "x" of the search field is.
@@ -109,24 +154,30 @@ impl Layout {
         Rect::new(self.width - MARGIN - 22.0, self.footer.y + 8.0, 22.0, 22.0)
     }
 
-    /// Button of a notice, left of the "i".
+    /// Round button with a gear, before the "i".
+    pub fn settings_button(&self) -> Rect {
+        let about = self.about_button();
+        Rect { x: about.x - about.w - 8.0, ..about }
+    }
+
+    /// Button of a notice, before the round ones.
     pub fn footer_button(&self, width: f32) -> Rect {
         Rect::new(self.footer_end() - width, self.footer.y + 7.0, width, 24.0)
     }
 
     pub fn footer_end(&self) -> f32 {
-        self.about_button().x - 12.0
+        self.settings_button().x - 12.0
     }
 
     pub fn about_card(&self) -> Rect {
-        let (w, h) = (340.0, 288.0);
+        let (w, h) = (380.0, 324.0);
         Rect::new((self.width - w) / 2.0, (self.footer.bottom() - h) / 2.0, w, h)
     }
 
     /// Link in the "about" card.
     pub fn website_button(&self, width: f32) -> Rect {
         let card = self.about_card();
-        Rect::new(card.x + (card.w - width) / 2.0, card.y + 194.0, width, 26.0)
+        Rect::new(card.x + (card.w - width) / 2.0, card.y + 212.0, width, 26.0)
     }
 
     /// Leads from one app back to the list. The app's name is left of it.

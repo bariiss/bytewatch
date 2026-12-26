@@ -9,10 +9,14 @@ mod networks;
 pub use flags::{Country, FLAG_SIZE};
 pub use networks::edition;
 
+use crate::i18n::Language;
 use std::net::IpAddr;
 
 /// Credit required by the license of the network data.
 pub const CREDIT: &str = "IP data by DB-IP.com";
+
+/// Credit for the translated country names.
+pub const NAMES_CREDIT: &str = "Country names by Unicode CLDR";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Place {
@@ -36,14 +40,14 @@ pub fn place(address: IpAddr) -> Place {
     Place { country: Country::by_code(country), network }
 }
 
-/// One line such as "Cloudflare, Inc. (AS13335), United States".
+/// One line in English, such as "Cloudflare, Inc. (AS13335), United States".
 pub fn describe(address: IpAddr) -> String {
     if is_local(address) {
         return "Local network".to_owned();
     }
     let place = place(address);
     let network = place.network.map(|network| format!("{} (AS{})", network.name, network.number));
-    let country = place.country.map(|country| country.name().to_owned());
+    let country = place.country.map(|country| country.name(Language::English).to_owned());
     match (network, country) {
         (Some(network), Some(country)) => format!("{network}, {country}"),
         (Some(only), None) | (None, Some(only)) => only,
@@ -92,7 +96,7 @@ mod tests {
     #[test]
     fn knows_countries() {
         let turkey = at("193.140.0.1").country.unwrap(); // The Turkish academic network.
-        assert_eq!((turkey.code(), turkey.name()), ("TR", "Türkiye"));
+        assert_eq!((turkey.code(), turkey.name(Language::English)), ("TR", "Türkiye"));
         assert_eq!(at("8.8.8.8").country.unwrap().code(), "US");
     }
 

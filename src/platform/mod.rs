@@ -5,18 +5,81 @@
 #[path = "x11/mod.rs"]
 mod os;
 #[cfg(target_os = "macos")]
-#[path = "macos.rs"]
+#[path = "macos/mod.rs"]
 mod os;
 #[cfg(windows)]
-#[path = "windows.rs"]
+#[path = "windows/mod.rs"]
 mod os;
 
-use crate::ui::App;
+#[cfg(unix)]
+mod autostart;
+
+use crate::collect::site_name;
+use crate::settings::Folder;
+use crate::ui::{App, Host};
+
+/// Starts without a window where a menu bar or notification area icon leads to
+/// it. This is how Bytewatch starts at login.
+pub const HIDDEN: &str = "--hidden";
 
 /// Shows the window and blocks until the user quits.
-pub fn run(app: App) -> Result<(), String> {
-    os::run(app)
+pub fn run(app: App, hidden: bool) -> Result<(), String> {
+    os::run(app, hidden)
 }
+
+/// What this system offers to the window.
+pub fn host() -> Host {
+    Host {
+        icon: app_icon,
+        draw_text: os::draw_text(),
+        site_name,
+        now,
+        boot: os::boot_id().unwrap_or_default(),
+        folder: Folder(os::settings_folder()),
+        languages: os::languages(),
+        open_at_login: os::open_at_login,
+        has_status_item: cfg!(any(target_os = "macos", windows)),
+    }
+}
+
+/// Date and time where the user is.
+#[cfg(unix)]
+fn now() -> crate::quota::Moment {
+    use crate::quota::{Date, Moment};
+    use std::ffi::{c_int, c_long, c_void};
+    /// `struct tm`
+    #[repr(C)]
+    struct Time {
+        second: c_int,
+        minute: c_int,
+        hour: c_int,
+        day: c_int,
+        month: c_int,
+        year: c_int,
+        others: [c_int; 3],
+        offset: c_long,
+        zone: *const c_void,
+    }
+    unsafe extern "C" {
+        fn time(now: *mut i64) -> i64;
+        fn localtime_r(time: *const i64, out: *mut Time) -> *mut Time;
+    }
+    // SAFETY: all-zero is a valid value, and both functions only write to it.
+    let time = unsafe {
+        let mut local: Time = std::mem::zeroed();
+        let mut now = 0;
+        time(&mut now);
+        localtime_r(&now, &mut local);
+        local
+    };
+    Moment {
+        date: Date { year: time.year + 1900, month: time.month as u8 + 1, day: time.day as u8 },
+        seconds: (time.hour * 3600 + time.minute * 60 + time.second) as u32,
+    }
+}
+
+#[cfg(windows)]
+use os::now;
 
 /// Reports a fatal error where the user can see it.
 pub fn fail(message: &str) {
@@ -92,4 +155,19 @@ pub fn leave_interrupts_to_child() {
 pub fn attach_console() {
     #[cfg(windows)]
     os::attach_console();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_host_knows_the_time_and_where_to_store() {
+        let host = host();
+        let now = (host.now)();
+        assert!((2026..3000).contains(&now.date.year) && now.seconds < 24 * 60 * 60 + 1);
+        assert!((1..=12).contains(&now.date.month) && (1..=31).contains(&now.date.day));
+        assert!(!host.boot.is_empty() && host.folder.0.is_some());
+        assert!((host.open_at_login)(None).is_some());
+    }
 }

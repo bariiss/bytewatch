@@ -7,6 +7,18 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::sync::Arc;
 
+/// Whether this thread may see which sockets belong to processes of others.
+/// Containers often run as root without this right.
+pub fn may_inspect_others() -> bool {
+    fs::read_to_string("/proc/thread-self/status").is_ok_and(|status| has_ptrace(&status))
+}
+
+fn has_ptrace(status: &str) -> bool {
+    const SYS_PTRACE: u64 = 1 << 19;
+    let rights = status.lines().find_map(|line| line.strip_prefix("CapEff:"));
+    rights.and_then(|rights| u64::from_str_radix(rights.trim(), 16).ok()).unwrap_or(0) & SYS_PTRACE != 0
+}
+
 /// Open sockets by protocol and local port.
 pub fn open_ports() -> HashMap<Port, Vec<Inode>> {
     let mut found: HashMap<_, Vec<_>> = HashMap::new();
@@ -122,6 +134,12 @@ pub fn interface_indexes() -> HashSet<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn containers_lack_a_right() {
+        assert!(has_ptrace("Name:\tx\nCapEff:\t000001ffffffffff\n"));
+        assert!(!has_ptrace("CapEff:\t00000000a80405fb\n") && !has_ptrace(""));
+    }
 
     #[test]
     fn reads_proc_net_lines() {

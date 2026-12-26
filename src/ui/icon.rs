@@ -2,7 +2,7 @@
 
 use crate::gfx::{Align, Canvas, Color, Image, Rect, rounded};
 use crate::model::Rate;
-use crate::units;
+use crate::units::Format;
 
 const TILE: Color = 0x10131a;
 const LIGHT: Color = 0x566178;
@@ -61,38 +61,74 @@ pub fn image(canvas: &mut Canvas, size: usize) -> Image {
     canvas.cutout((size, size), 1.0, |canvas| draw(canvas, (0.0, 0.0), size as f32, 1.0))
 }
 
-/// Upload above download, black on transparent. The size never changes, so the
-/// other items in the menu bar stay where they are.
-pub fn status(canvas: &mut Canvas, rate: Rate, scale: f32) -> Image {
-    const WIDTH: f32 = 58.0;
+/// What the menu bar shows.
+#[derive(Clone, Copy, Debug)]
+pub struct Status<'a> {
+    /// `None` shows the logo instead.
+    pub rate: Option<Rate>,
+    /// Used part of the data limit, when it is worth a warning.
+    pub warning: Option<&'a str>,
+}
+
+/// Upload above download, black on transparent. The width only depends on the
+/// format, so the other items in the menu bar stay where they are.
+pub fn status(canvas: &mut Canvas, status: Status<'_>, format: &Format, scale: f32) -> Image {
     const HEIGHT: f32 = 22.0;
     const BLACK: Color = 0x000000;
-    let size = ((WIDTH * scale) as usize, (HEIGHT * scale) as usize);
+    canvas.begin(0, 0, scale, BLACK); // Sets the scale for measuring text.
+    let longest = [1e3, 1e4, 1e5].map(|power| format.rate(8.88 * power));
+    let speeds = longest.iter().map(|text| canvas.text_width(text, 9.0)).fold(0.0, f32::max) + 12.0;
+    let main = if status.rate.is_some() { speeds.max(58.0) } else { 24.0 };
+    let extra = status.warning.map_or(0.0, |text| canvas.text_width(text, 11.0) + 8.0);
+    let width = (main + extra).ceil();
+    let size = ((width * scale) as usize, (HEIGHT * scale) as usize);
     canvas.cutout(size, scale, |canvas| {
+        if let Some(text) = status.warning {
+            canvas.text(text, (width - 1.0, HEIGHT / 2.0), 11.0, BLACK, Align::Right);
+        }
+        let Some(rate) = status.rate else { return eye(canvas, (12.0, HEIGHT / 2.0), BLACK) };
         for (y, tip, value) in [(6.0, -2.5, rate.tx), (16.0, 2.5, rate.rx)] {
             canvas.polygon(vec![(1.0, y - tip), (7.0, y - tip), (4.0, y + tip)], BLACK, 1.0);
-            canvas.text(&units::rate(value), (WIDTH - 1.0, y), 9.0, BLACK, Align::Right);
+            canvas.text(&format.rate(value), (main - 1.0, y), 9.0, BLACK, Align::Right);
         }
     })
+}
+
+/// The logo in one color.
+fn eye(canvas: &mut Canvas, (x, y): (f32, f32), color: Color) {
+    let lids = (0..=48u8).map(|step| {
+        let turn = f32::from(step) / 48.0 * std::f32::consts::TAU;
+        (x + turn.cos() * 9.0, y + turn.sin() * 5.5 * turn.sin().abs().powf(0.35))
+    });
+    canvas.polyline(&lids.collect::<Vec<_>>(), 1.7, color);
+    canvas.circle((x, y), 2.9, color);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gfx::Font;
+    use crate::units::PLAIN;
 
     #[test]
     fn images_have_transparent_corners() {
-        let mut canvas = Canvas::new(Font::system().expect("a system font"));
+        let mut canvas = Canvas::new(Font::system().expect("a system font"), None);
         for size in [16, 32, 64, 256] {
             let logo = image(&mut canvas, size);
             assert_eq!(logo.pixels[0], [0; 4]);
             let middle = logo.pixels[size * size / 2 + size / 2];
             assert!(middle[3] == 255 && middle[0] < 0x60, "{size}: {middle:?}");
         }
-        let status = status(&mut canvas, Rate { rx: 1.2e6, tx: 999e3 }, 2.0);
-        assert_eq!((status.width, status.height), (116, 44));
-        assert!(status.pixels.iter().all(|p| p[..3] == [0; 3]));
-        assert!(status.pixels.iter().any(|p| p[3] == 255) && status.pixels[0][3] == 0);
+        let mut width = |rate, warning| {
+            let status = status(&mut canvas, Status { rate, warning }, &PLAIN, 2.0);
+            assert_eq!(status.height, 44);
+            assert!(status.pixels.iter().all(|p| p[..3] == [0; 3]));
+            assert!(status.pixels.iter().any(|p| p[3] == 255) && status.pixels[0][3] == 0);
+            status.width
+        };
+        let speeds = width(Some(Rate { rx: 1.2e6, tx: 999e3 }), None);
+        assert_eq!(speeds, width(Some(Rate::default()), None));
+        assert!(width(Some(Rate::default()), Some("92%")) > speeds);
+        assert_eq!(width(None, None), 48);
     }
 }

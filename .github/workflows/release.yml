@@ -17,6 +17,8 @@ jobs:
           - { os: macos-latest, target: x86_64-apple-darwin }
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -40,7 +42,15 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get install -y -qq fonts-dejavu-core
-          cargo build --release --locked --target ${{ matrix.target }}
+          if [[ ${{ matrix.target }} == *-gnu ]]; then
+            # An old distribution, because the program needs at least the C
+            # library that it was linked with.
+            docker run --rm -v "$PWD:$PWD" -v "$HOME/.rustup:/root/.rustup:ro" -v "$HOME/.cargo:/root/.cargo" -w "$PWD" almalinux:8 \
+              sh -c 'dnf install -y -q gcc && ~/.cargo/bin/cargo build --release --locked --target ${{ matrix.target }}'
+            sudo chown -R "$USER" target ~/.cargo
+          else
+            cargo build --release --locked --target ${{ matrix.target }}
+          fi
           mkdir bytewatch
           cp target/${{ matrix.target }}/release/bytewatch packaging/linux/bytewatch.desktop LICENSE bytewatch/
           cargo run --release --locked --example icon -- bytewatch/bytewatch.png 256

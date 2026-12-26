@@ -4,6 +4,7 @@
 //! socket statistics are used, which miss UDP and very short connections.
 //! Either way, whatever cannot be tied to an app is reported as unattributed.
 
+mod lookups;
 mod packets;
 pub mod privileges;
 mod proc;
@@ -11,7 +12,8 @@ mod sockets;
 
 use super::owners::Owners;
 use super::{Counters, Notice};
-use crate::model::{Owner, Reading, Traffic, Usage};
+use crate::model::{Owner, Reading, Usage};
+use lookups::Lookups;
 use packets::Capture;
 use sockets::SocketCounters;
 use std::collections::HashMap;
@@ -33,19 +35,25 @@ type Inode = u64;
 /// Protocol and local port.
 type Port = (u8, u16);
 
-const LIMITED: Notice = Notice {
-    text: "Limited view: UDP, short connections and other users' apps are Unattributed. See the README.",
-    action: None,
-};
-
 enum Source {
-    Packets { capture: Capture, counters: SocketCounters },
-    Sockets { counters: SocketCounters, sockets: HashMap<Inode, Arc<Owner>>, owners: Owners },
+    /// Without `lookups` only the names of sites are missing.
+    Packets {
+        capture: Capture,
+        counters: SocketCounters,
+        lookups: Option<Lookups>,
+    },
+    Sockets {
+        counters: SocketCounters,
+        sockets: HashMap<Inode, Arc<Owner>>,
+        owners: Owners,
+    },
 }
 
 pub struct Collector {
     source: Source,
-    interfaces: Counters<String>,
+    /// Whether apps of other users can be told apart.
+    sees_others: bool,
+    interfaces: Counters,
 }
 
 impl Collector {
@@ -58,16 +66,25 @@ impl Collector {
                 sockets: HashMap::new(),
                 owners: Owners::default(),
             },
-            |capture| Source::Packets { capture, counters: SocketCounters::default() },
+            |capture| Source::Packets {
+                capture,
+                counters: SocketCounters::default(),
+                lookups: Lookups::start().ok(),
+            },
         );
-        let mut this = Self { source, interfaces: Counters::new() };
+        let sees_others = proc::may_inspect_others();
+        let mut this = Self { source, sees_others, interfaces: Counters::new() };
         this.sample(); // Sets the baseline.
         this
     }
 
     pub fn sample(&mut self) -> Reading {
+        let mut sites = Vec::new();
         let apps = match &mut self.source {
-            Source::Packets { capture, counters } => capture.sample(&counters.sample()),
+            Source::Packets { capture, counters, lookups } => {
+                sites.extend(lookups.iter().flat_map(Lookups::take));
+                capture.sample(&counters.sample())
+            }
             Source::Sockets { counters, sockets, owners } => {
                 let active = counters.sample();
                 if active.iter().any(|socket| !sockets.contains_key(&socket.inode)) {
@@ -83,11 +100,9 @@ impl Collector {
                     .collect()
             }
         };
-        let mut total = Traffic::default();
-        for (name, now) in proc::interfaces() {
-            total += self.interfaces.delta(name, now);
-        }
-        Reading { total, apps, complete: false }
+        let interfaces = proc::interfaces();
+        let total = self.interfaces.total(&interfaces);
+        Reading { total, apps, complete: false, interfaces, sites }
     }
 
     /// Always true, although the limited view misses some traffic.
@@ -97,7 +112,8 @@ impl Collector {
     }
 
     pub fn notice(&self) -> Option<Notice> {
-        matches!(self.source, Source::Sockets { .. }).then_some(LIMITED)
+        let limited = matches!(self.source, Source::Sockets { .. }) || !self.sees_others;
+        limited.then_some(Notice::LinuxLimited)
     }
 }
 

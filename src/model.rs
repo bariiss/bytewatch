@@ -7,11 +7,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::ops::AddAssign;
 use std::sync::Arc;
 
-/// Samples kept for the chart, one per second.
-pub const HISTORY: usize = 120;
+/// The chart shows at most this many seconds, so older samples are dropped.
+pub const LONGEST_SPAN: f64 = 600.0;
 
 /// Connections remembered per app. The longest idle ones are dropped first.
 const MAX_CONNECTIONS: usize = 500;
+
+/// Site names remembered. The oldest are dropped first.
+const MAX_SITES: usize = 10_000;
 
 /// Row that carries traffic the platform could not tie to an app.
 pub const UNATTRIBUTED: &str = "Unattributed";
@@ -143,7 +146,7 @@ pub struct AppId {
 
 impl AppId {
     pub fn starters(&self) -> Option<String> {
-        (!self.via.is_empty()).then(|| format!("via {}", self.via.join(", ")))
+        (!self.via.is_empty()).then(|| self.via.join(", "))
     }
 }
 
@@ -156,7 +159,7 @@ impl From<&str> for AppId {
 impl fmt::Display for AppId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.starters() {
-            Some(starters) => f.pad(&format!("{} {starters}", self.name)),
+            Some(starters) => f.pad(&format!("{} via {starters}", self.name)),
             None => f.pad(&self.name),
         }
     }
@@ -241,17 +244,32 @@ pub struct Reading {
     /// False when the platform cannot see every app. The gap between `total`
     /// and `apps` is then reported as unattributed instead of being hidden.
     pub complete: bool,
+    /// Counters of the physical interfaces since they were started.
+    pub interfaces: Vec<(String, Traffic)>,
+    /// Names that programs looked up, with one of the addresses they got.
+    pub sites: Vec<(IpAddr, String)>,
+}
+
+/// One point of a chart.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sample {
+    pub rate: Rate,
+    /// Latency in seconds. `None` when no TCP connection was active.
+    pub latency: Option<f64>,
+    /// How long this was measured.
+    pub seconds: f64,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Series {
     pub rate: Rate,
     pub total: Traffic,
-    pub history: VecDeque<Rate>,
     pub quality: Quality,
-    /// Latency in seconds, for the same moments as `history`. `None` when no TCP
-    /// connection was active.
-    pub latencies: VecDeque<Option<f64>>,
+    history: VecDeque<Sample>,
+    /// Seconds in `history`.
+    recorded: f64,
+    /// Samples ever taken.
+    taken: usize,
 }
 
 impl Series {
@@ -259,21 +277,92 @@ impl Series {
         self.rate = delta.traffic.per(seconds);
         self.total += delta.traffic;
         self.quality.advance(delta.quality);
-        if self.history.len() == HISTORY {
-            self.history.pop_front();
-            self.latencies.pop_front();
+        while self.recorded > LONGEST_SPAN
+            && let Some(oldest) = self.history.pop_front()
+        {
+            self.recorded -= oldest.seconds;
         }
-        self.history.push_back(self.rate);
-        self.latencies.push_back(delta.quality.latency());
+        self.history.push_back(Sample { rate: self.rate, latency: delta.quality.latency(), seconds });
+        self.recorded += seconds;
+        self.taken += 1;
+    }
+
+    /// The last `span` seconds as at most about `most` points, newest first,
+    /// each with its age in seconds. Neighbors are averaged when there are more.
+    /// They are grouped by their number, so a group stays the same over time.
+    pub fn recent(&self, span: f64, most: usize) -> Vec<(f64, Sample)> {
+        let mut age = 0.0;
+        let recent = self.history.iter().rev().take_while(|sample| {
+            let shown = age <= span;
+            age += sample.seconds;
+            shown
+        });
+        let recent: Vec<Sample> = recent.copied().collect();
+        let size = recent.len().div_ceil(most.max(1)).max(1);
+        // The newest group may still be growing.
+        let first = (self.taken % size).min(recent.len());
+        let (newest, rest) = recent.split_at(first);
+        let mut age = 0.0;
+        [newest]
+            .into_iter()
+            .chain(rest.chunks(size))
+            .filter(|group| !group.is_empty())
+            .map(|group| {
+                let point = (age, average(group));
+                age += point.1.seconds;
+                point
+            })
+            .collect()
+    }
+}
+
+fn average(group: &[Sample]) -> Sample {
+    let mean = |value: fn(&Sample) -> Option<f64>| {
+        let (sum, seconds) = group
+            .iter()
+            .filter_map(|sample| Some((value(sample)? * sample.seconds, sample.seconds)))
+            .fold((0.0, 0.0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+        (seconds > 0.0).then_some(sum / seconds)
+    };
+    Sample {
+        rate: Rate {
+            rx: mean(|sample| Some(sample.rate.rx)).unwrap_or(0.0),
+            tx: mean(|sample| Some(sample.rate.tx)).unwrap_or(0.0),
+        },
+        latency: mean(|sample| sample.latency),
+        seconds: group.iter().map(|sample| sample.seconds).sum(),
+    }
+}
+
+/// Names of the sites behind addresses.
+#[derive(Clone, Debug, Default)]
+struct Sites {
+    names: HashMap<IpAddr, Arc<str>>,
+    order: VecDeque<IpAddr>,
+}
+
+impl Sites {
+    fn add(&mut self, address: IpAddr, name: &str) {
+        if self.names.insert(address, name.into()).is_none() {
+            self.order.push_back(address);
+        }
+        if self.order.len() > MAX_SITES
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.names.remove(&oldest);
+        }
     }
 }
 
 /// Traffic with one remote address.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Connection {
     pub rate: Rate,
     pub total: Traffic,
     pub quality: Quality,
+    /// Name of the site, if known. One address can serve many sites, so the
+    /// first name stays.
+    pub site: Option<Arc<str>>,
     /// Readings since the last traffic.
     idle: u32,
 }
@@ -286,7 +375,7 @@ pub struct AppTraffic {
 }
 
 impl AppTraffic {
-    fn push(&mut self, deltas: HashMap<Option<Remote>, Delta>, seconds: f64) {
+    fn push(&mut self, deltas: HashMap<Option<Remote>, Delta>, sites: &Sites, seconds: f64) {
         let mut sum = Delta::default();
         for connection in self.connections.values_mut() {
             connection.rate = Rate::default();
@@ -300,6 +389,9 @@ impl AppTraffic {
                 connection.total += delta.traffic;
                 connection.quality.advance(delta.quality);
                 connection.idle = 0;
+                if connection.site.is_none() {
+                    connection.site = remote.and_then(|remote| sites.names.get(&remote.address).cloned());
+                }
             }
         }
         self.series.push(sum, seconds);
@@ -334,6 +426,7 @@ pub enum SortBy {
 pub struct Model {
     pub overall: Series,
     pub apps: HashMap<AppId, AppTraffic>,
+    sites: Sites,
 }
 
 impl Model {
@@ -343,6 +436,7 @@ impl Model {
         let mut paths = HashMap::new();
         let mut attributed = Traffic::default();
         let mut quality = Quality::default();
+        self.name_sites(&reading.sites);
         for usage in reading.apps {
             attributed += usage.traffic;
             let app = match deltas.get_mut(&usage.owner.app) {
@@ -368,16 +462,35 @@ impl Model {
 
         self.overall.push(Delta { traffic: reading.total, quality }, seconds);
         for (id, app) in &mut self.apps {
-            app.push(deltas.remove(id).unwrap_or_default(), seconds);
+            app.push(deltas.remove(id).unwrap_or_default(), &self.sites, seconds);
         }
         for (id, delta) in deltas {
             if delta.values().any(|delta| !delta.traffic.is_zero()) {
                 let path = paths.remove(&id).unwrap_or_default();
                 let mut app = AppTraffic { path, ..AppTraffic::default() };
-                app.push(delta, seconds);
+                app.push(delta, &self.sites, seconds);
                 self.apps.insert(id, app);
             }
         }
+    }
+
+    /// Names addresses, also those of connections that are already listed.
+    pub fn name_sites(&mut self, sites: &[(IpAddr, String)]) {
+        if sites.is_empty() {
+            return;
+        }
+        for (address, name) in sites {
+            self.sites.add(*address, name);
+        }
+        let connections = self.apps.values_mut().flat_map(|app| &mut app.connections);
+        for (remote, connection) in connections.filter(|(_, connection)| connection.site.is_none()) {
+            connection.site = remote.and_then(|remote| self.sites.names.get(&remote.address).cloned());
+        }
+    }
+
+    /// Forgets totals and connections. Measuring continues.
+    pub fn reset(&mut self) {
+        *self = Self { sites: std::mem::take(&mut self.sites), ..Self::default() };
     }
 
     /// Apps in display order.
@@ -439,7 +552,7 @@ mod tests {
             ..Usage::default()
         };
         let apps = apps.iter().map(usage).collect();
-        Reading { total, apps, complete }
+        Reading { total, apps, complete, ..Reading::default() }
     }
 
     #[test]
@@ -448,7 +561,7 @@ mod tests {
         m.apply(reading(t(4000, 200), &[("curl", t(4000, 200))], true), 2.0);
         m.apply(reading(t(1000, 0), &[("curl", t(1000, 0))], true), 1.0);
         let curl = &m.apps[&AppId::from("curl")].series;
-        assert_eq!(curl.history[0], Rate { rx: 2000.0, tx: 100.0 });
+        assert_eq!(curl.history[0].rate, Rate { rx: 2000.0, tx: 100.0 });
         assert_eq!(curl.rate, Rate { rx: 1000.0, tx: 0.0 });
         assert_eq!(curl.total, t(5000, 200));
         assert_eq!(m.overall.total, t(5000, 200));
@@ -470,7 +583,7 @@ mod tests {
         };
         let mut m = Model::default();
         let apps = vec![by("npm"), by("brew"), by("npm")];
-        m.apply(Reading { total: t(3, 0), apps, complete: true }, 1.0);
+        m.apply(Reading { total: t(3, 0), apps, complete: true, ..Reading::default() }, 1.0);
         let rows: Vec<_> = m.sorted(SortBy::Total, true).iter().map(|r| r.0.to_string()).collect();
         assert_eq!(rows, ["curl via npm, Terminal", "curl via brew, Terminal"]);
     }
@@ -502,8 +615,9 @@ mod tests {
     fn connections_are_counted_by_remote_address() {
         let mut m = Model::default();
         let apps = vec![visit(1, 443, t(10, 1)), visit(1, 443, t(5, 0)), visit(2, 80, t(1, 0))];
-        m.apply(Reading { total: t(16, 1), apps, complete: true }, 1.0);
-        m.apply(Reading { total: t(4, 0), apps: vec![visit(2, 80, t(4, 0))], complete: true }, 2.0);
+        m.apply(Reading { total: t(16, 1), apps, complete: true, ..Reading::default() }, 1.0);
+        let apps = vec![visit(2, 80, t(4, 0))];
+        m.apply(Reading { total: t(4, 0), apps, complete: true, ..Reading::default() }, 2.0);
         let rows = m.apps[&"curl".into()].sorted_connections(SortBy::Total, true);
         assert_eq!(rows[0].0.unwrap().to_string(), "0.0.0.1:443 TCP");
         assert_eq!((rows[0].1.total, rows[0].1.rate), (t(15, 1), Rate::default()));
@@ -514,24 +628,62 @@ mod tests {
     fn old_connections_make_room_for_new_ones() {
         let mut m = Model::default();
         for i in 0..2000 {
-            m.apply(Reading { total: t(1, 0), apps: vec![visit(i, 443, t(1, 0))], complete: true }, 1.0);
+            let apps = vec![visit(i, 443, t(1, 0))];
+            m.apply(Reading { total: t(1, 0), apps, complete: true, ..Reading::default() }, 1.0);
         }
         let app = &m.apps[&"curl".into()];
         assert!(app.connections.len() <= MAX_CONNECTIONS && app.connections.len() > MAX_CONNECTIONS / 2);
         assert_eq!(app.series.total, t(2000, 0));
         let burst = (0..900).map(|i| visit(i, 80, t(1, 0))).collect();
-        m.apply(Reading { total: t(900, 0), apps: burst, complete: true }, 1.0);
+        m.apply(Reading { total: t(900, 0), apps: burst, complete: true, ..Reading::default() }, 1.0);
         assert!(m.apps[&"curl".into()].connections.len() >= 900);
     }
 
     #[test]
     fn history_is_bounded() {
         let mut m = Model::default();
-        for _ in 0..HISTORY + 5 {
+        for _ in 0..1000 {
             m.apply(reading(t(1, 1), &[("a", t(1, 1))], true), 1.0);
         }
-        assert_eq!(m.overall.history.len(), HISTORY);
-        assert_eq!(m.apps[&AppId::from("a")].series.history.len(), HISTORY);
+        assert!((600..=602).contains(&m.overall.history.len()));
+        assert_eq!(m.apps[&AppId::from("a")].series.history.len(), m.overall.history.len());
+    }
+
+    #[test]
+    fn long_histories_are_averaged_in_steady_groups() {
+        let mut m = Model::default();
+        let mut push = |rx: u64| {
+            m.apply(reading(t(rx, 0), &[], true), 0.5);
+            m.overall.recent(3.0, 4)
+        };
+        let points = (1..=9).map(&mut push).last().unwrap();
+        // 7 samples fit into 3 seconds, in pairs: 9, then 8 and 7, and so on.
+        let rates: Vec<_> = points.iter().map(|(age, sample)| (*age, sample.rate.rx)).collect();
+        assert_eq!(rates, [(0.0, 18.0), (0.5, 15.0), (1.5, 11.0), (2.5, 7.0)]);
+        let next = push(10);
+        assert_eq!((next[0].1.rate.rx, next[1].1.rate.rx), (19.0, 15.0));
+    }
+
+    #[test]
+    fn sites_are_named_early_or_late() {
+        let mut m = Model::default();
+        let visits = |sites: &[(u32, &str)]| Reading {
+            apps: vec![visit(1, 443, t(1, 0)), visit(2, 443, t(1, 0))],
+            complete: true,
+            sites: sites.iter().map(|(ip, name)| (IpAddr::V4((*ip).into()), (*name).into())).collect(),
+            ..Reading::default()
+        };
+        m.apply(visits(&[(1, "one.example")]), 1.0);
+        let name = |m: &Model, ip: u32| {
+            let remote = visit(ip, 443, t(0, 0)).remote;
+            m.apps[&"curl".into()].connections[&remote].site.as_deref().map(str::to_owned)
+        };
+        assert_eq!((name(&m, 1).as_deref(), name(&m, 2)), (Some("one.example"), None));
+        m.apply(visits(&[(1, "other.example"), (2, "two.example")]), 1.0);
+        assert_eq!(name(&m, 1).as_deref(), Some("one.example"));
+        assert_eq!(name(&m, 2).as_deref(), Some("two.example"));
+        m.reset();
+        assert!(m.apps.is_empty() && m.sites.names.len() == 2);
     }
 
     #[test]
@@ -549,7 +701,7 @@ mod tests {
         assert!((m.apps[&"curl".into()].series.quality.latency().unwrap() - 0.088).abs() < 1e-9);
         m.apply(Reading { complete: true, ..Reading::default() }, 1.0);
         assert!(m.overall.quality.latency().is_some()); // The last known value stays,
-        assert_eq!(m.overall.latencies.back(), Some(&None)); // but the chart has a gap.
+        assert_eq!(m.overall.recent(0.0, 1)[0].1.latency, None); // but the chart has a gap.
     }
 
     #[test]

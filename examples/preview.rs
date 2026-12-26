@@ -1,12 +1,16 @@
 //! Renders the window with made-up traffic to a PNG file.
 //!
-//! Usage: cargo run --example preview -- out.png [light|dark] [WIDTHxHEIGHT] [apps|app|quality|app-quality|search|about]
+//! Usage: cargo run --example preview -- OUT.png [light|dark] [WIDTHxHEIGHT] [VIEW] [LANGUAGE]
+//!
+//! VIEW is one of: apps app quality app-quality search about settings languages limit
 
 use bytewatch::collect::{Notice, Update};
 use bytewatch::gfx::{Font, png};
 use bytewatch::model::{AppId, Owner, Protocol, Quality, Reading, Remote, Traffic, Usage};
-use bytewatch::platform::app_icon;
-use bytewatch::ui::{App, Event, Key};
+use bytewatch::platform;
+use bytewatch::quota::{Date, Moment};
+use bytewatch::settings::Folder;
+use bytewatch::ui::{App, Event, Host, Key};
 use std::sync::Arc;
 
 fn main() {
@@ -21,7 +25,25 @@ fn main() {
 
     let view = args.next().unwrap_or_else(|| "apps".into());
 
-    let mut app = App::new(Font::system().expect("no usable TrueType font found"), app_icon);
+    let language = args.next().unwrap_or_else(|| "en".into());
+
+    // Nothing here reads or changes the settings of the user.
+    let folder = std::env::temp_dir().join(format!("bytewatch-preview-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("a temporary folder");
+    let settings = "limit_bytes = 50000000000\nlimit_renews = monthly 1\nkeep_running = yes\n";
+    std::fs::write(folder.join(Folder::SETTINGS), settings).expect("could not write");
+    let usage = if view == "limit" { 41_800_000_000u64 } else { 18_400_000_000 };
+    let usage = format!("start = 2026-12-01\nused = {usage}\napp = {usage} Safari\n");
+    std::fs::write(folder.join(Folder::USAGE), usage).expect("could not write");
+    let host = Host {
+        folder: Folder(Some(folder.clone())),
+        languages: vec![language],
+        now: || Moment { date: Date { year: 2026, month: 12, day: 26 }, seconds: 0 },
+        open_at_login: |_| Some(true),
+        has_status_item: true,
+        ..platform::host()
+    };
+    let mut app = App::new(Font::system().expect("no usable TrueType font found"), host);
     // Name, what started it, download, upload, period of the wave.
     let profile: [(&str, &[&str], f64, f64, f64); 12] = [
         ("Safari", &[], 4.2e6, 1.6e5, 9.0),
@@ -46,7 +68,7 @@ fn main() {
                 protocol: Protocol::Tcp,
             },
         );
-    for second in 0..120 {
+    for second in 0..125 {
         let mut total = Traffic::default();
         let mut apps = Vec::new();
         for (i, (name, via, rx, tx, period)) in profile.iter().enumerate() {
@@ -66,11 +88,13 @@ fn main() {
                 apps.push(Usage { owner: Arc::clone(&owner), remote: Some(remote), traffic, quality });
             }
         }
-        let notice = (width < 700).then_some(Notice {
-            text: "Example of a notice that explains limited per-app data.",
-            action: Some("Allow access"),
-        });
-        app.update(Update { reading: Reading { total, apps, complete: true }, seconds: 1.0, notice });
+        let notice = (width < 700).then_some(Notice::WindowsNeedsAdmin);
+        let sites =
+            [("1.1.1.1", "one.one.one.one"), ("8.8.8.8", "dns.google"), ("192.168.1.20", "nas.local")]
+                .map(|(address, name)| (address.parse().expect("a valid address"), name.to_owned()));
+        let sites = sites.to_vec();
+        let reading = Reading { total, apps, complete: true, sites, ..Reading::default() };
+        app.update(Update { reading, seconds: 1.0, notice });
     }
     if view.contains("quality") {
         app.handle(Event::Key(Key::Tab));
@@ -88,12 +112,27 @@ fn main() {
     if view == "about" {
         app.show_about();
     }
-    app.handle(Event::PointerMoved(width as f32 * 0.62, 180.0));
+    if view == "settings" || view == "languages" || view == "limit" {
+        app.handle(Event::Key(Key::Settings));
+        app.render(width, height, 1.0, dark);
+    }
+    if view == "limit" {
+        app.handle(Event::Scroll(1e9));
+    }
+    if view == "languages" {
+        let from_edge = width as f32 / 2.0 - 320.0_f32.min(width as f32 / 2.0 - 20.0) + 60.0;
+        let x = if app.is_rtl() { from_edge } else { width as f32 - from_edge };
+        app.handle(Event::Click(x, 110.0));
+    }
+    if !matches!(view.as_str(), "settings" | "languages" | "limit") {
+        app.handle(Event::PointerMoved(width as f32 * 0.62, 180.0));
+    }
 
     let pixels = app.render(width * 2, height * 2, 2.0, dark);
     let rgba: Vec<u8> =
         pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
     std::fs::write(&path, png::encode(width as u32 * 2, height as u32 * 2, &rgba)).expect("could not write");
+    let _ = std::fs::remove_dir_all(folder);
     println!("wrote {path}");
 }
 

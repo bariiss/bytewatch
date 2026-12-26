@@ -2,23 +2,103 @@
 
 use crate::collect::{self, Session};
 use crate::geo;
+use crate::i18n::ENGLISH;
 use crate::model::{Quality, Reading, Traffic};
-use crate::{platform, units};
+use crate::platform;
+use crate::units::PLAIN;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
+/// Returned when the command worked but used more than it was allowed to.
+const OVER_LIMIT: i32 = 3;
+
+/// What comes between `run` and the command.
+#[derive(Debug, Default, PartialEq)]
+struct Options {
+    max_download: Option<u64>,
+    max_upload: Option<u64>,
+    json: Option<PathBuf>,
+}
+
+impl Options {
+    /// Splits the arguments into our options and the command.
+    fn parse(mut rest: &[OsString]) -> Result<(Self, &[OsString]), String> {
+        let mut options = Self::default();
+        while let Some((first, tail)) = rest.split_first() {
+            let text = first.to_string_lossy();
+            if !text.starts_with('-') {
+                break;
+            }
+            rest = tail;
+            if text == "--" {
+                break;
+            }
+            let (name, value) = match text.split_once('=') {
+                Some((name, value)) => (name, Some(OsString::from(value))),
+                None => (&*text, None),
+            };
+            if !["--max-download", "--max-upload", "--json"].contains(&name) {
+                return Err(format!("unknown option '{name}' for 'run'"));
+            }
+            let value = match value {
+                Some(value) => value,
+                None => {
+                    let (value, tail) = rest.split_first().ok_or(format!("'{name}' needs a value"))?;
+                    rest = tail;
+                    value.clone()
+                }
+            };
+            match name {
+                "--max-download" => options.max_download = Some(size(name, &value)?),
+                "--max-upload" => options.max_upload = Some(size(name, &value)?),
+                _ => options.json = Some(value.into()),
+            }
+        }
+        if rest.is_empty() {
+            return Err("'run' needs a command, for example: bytewatch run -- npm install".into());
+        }
+        Ok((options, rest))
+    }
+
+    /// One sentence for each limit that was exceeded.
+    fn exceeded(&self, used: Traffic) -> Vec<(&'static str, String)> {
+        let limits = [("download", self.max_download, used.rx), ("upload", self.max_upload, used.tx)];
+        let over = limits.into_iter().filter_map(|(what, limit, used)| {
+            let limit = limit.filter(|limit| used > *limit)?;
+            let (used, limit) = (PLAIN.bytes(used as f64), PLAIN.bytes(limit as f64));
+            Some((what, format!("the {what} of {used} is over the limit of {limit}")))
+        });
+        over.collect()
+    }
+}
+
+fn size(name: &str, value: &OsStr) -> Result<u64, String> {
+    let text = value.to_string_lossy();
+    // Without a unit it is not clear what the user means.
+    let has_unit = text.ends_with(|c: char| c.is_ascii_alphabetic());
+    PLAIN
+        .parse_bytes(&text)
+        .filter(|_| has_unit)
+        .ok_or_else(|| format!("'{name}' needs a size such as 200MB or 1.5GB, not '{text}'"))
+}
+
 /// Runs a command, prints what it transferred, and returns its exit code.
-pub fn run(command: &[OsString]) -> i32 {
+pub fn run(arguments: &[OsString]) -> i32 {
     const NOT_FOUND: i32 = 127;
-    let Some((program, arguments)) = command.split_first() else {
-        eprintln!("bytewatch: 'run' needs a command, for example: bytewatch run -- npm install");
-        return 2;
+    let (options, command) = match Options::parse(arguments) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("bytewatch: {message}");
+            return 2;
+        }
     };
+    let (program, arguments) = (&command[0], &command[1..]);
     let (ready, is_ready) = channel();
     let (steps, wait_for) = channel();
     let inherited = platform::OpenFiles::now();
@@ -43,8 +123,21 @@ pub fn run(command: &[OsString]) -> i32 {
     collect::shutdown();
     match status {
         Ok(status) => {
-            eprint!("\n{}", used.report(&program.to_string_lossy(), elapsed));
-            exit_code(status)
+            let name = program.to_string_lossy();
+            eprint!("\n{}", used.report(&name, elapsed));
+            let exceeded = options.exceeded(used.total);
+            for (_, message) in &exceeded {
+                eprintln!("bytewatch: {message}");
+            }
+            let code = exit_code(status);
+            let mut failed = if exceeded.is_empty() { 0 } else { OVER_LIMIT };
+            if let Some(path) = &options.json
+                && let Err(error) = std::fs::write(path, used.json(&name, code, elapsed, &options))
+            {
+                eprintln!("bytewatch: cannot write {}: {error}", path.display());
+                failed = 1;
+            }
+            if code == 0 { failed } else { code }
         }
         Err(error) => {
             eprintln!("bytewatch: cannot run {}: {error}", program.to_string_lossy());
@@ -100,15 +193,16 @@ fn measure(ready: &Sender<Result<(), &'static str>>, root: &Receiver<u32>) -> Us
 
     let mut session = Session::start();
     if !session.sees_apps() {
-        let reason = session.notice().map_or("per-app numbers are not available", |notice| notice.text);
+        let reason =
+            session.notice().map_or("per-app numbers are not available", |notice| notice.text(&ENGLISH));
         let _ = ready.send(Err(reason));
         return Used::default();
     }
     if let Some(notice) = session.notice() {
-        eprintln!("Note: {}", notice.text);
+        eprintln!("Note: {}", notice.text(&ENGLISH));
     }
     let _ = ready.send(Ok(()));
-    let mut used = Used::default();
+    let mut used = Used { complete: session.notice().is_none(), ..Used::default() };
     let Ok(id) = root.recv() else { return used };
     while root.recv_timeout(INTERVAL) == Err(RecvTimeoutError::Timeout) {
         used.add(&session.sample().reading, id);
@@ -127,51 +221,127 @@ struct Used {
     quality: Quality,
     programs: HashMap<String, Traffic>,
     networks: HashMap<String, Traffic>,
+    addresses: HashMap<IpAddr, Traffic>,
+    names: HashMap<IpAddr, String>,
+    /// Whether all traffic of the command could be seen.
+    complete: bool,
 }
 
 impl Used {
     fn add(&mut self, reading: &Reading, root: u32) {
+        for (address, name) in &reading.sites {
+            self.names.entry(*address).or_insert_with(|| name.clone());
+        }
         for usage in reading.apps.iter().filter(|usage| usage.owner.processes.contains(&root)) {
             self.total += usage.traffic;
             self.quality += usage.quality;
             *self.programs.entry(usage.owner.app.name.clone()).or_default() += usage.traffic;
             if let Some(remote) = usage.remote {
                 *self.networks.entry(geo::describe(remote.address)).or_default() += usage.traffic;
+                *self.addresses.entry(remote.address).or_default() += usage.traffic;
             }
         }
     }
 
+    /// Titles and their rows, the busiest first.
+    fn groups(&self) -> [(&'static str, Vec<(&str, Traffic)>); 3] {
+        let mut sites: HashMap<&str, Traffic> = HashMap::new();
+        for (address, traffic) in &self.addresses {
+            if let Some(name) = self.names.get(address) {
+                *sites.entry(name).or_default() += *traffic;
+            }
+        }
+        let sorted = |mut rows: Vec<(_, Traffic)>| {
+            rows.sort_by_key(|(name, traffic)| (std::cmp::Reverse(traffic.sum()), *name));
+            rows
+        };
+        [
+            ("programs", sorted(rows(&self.programs))),
+            ("networks", sorted(rows(&self.networks))),
+            ("sites", sorted(sites.into_iter().collect())),
+        ]
+    }
+
+    /// For scripts. The arguments of the command are left out, because they can
+    /// contain passwords.
+    fn json(&self, program: &str, code: i32, elapsed: Duration, options: &Options) -> String {
+        let number = |value: Option<f64>| value.map_or("null".into(), |value| format!("{value:.6}"));
+        let bytes = |value: Option<u64>| value.map_or("null".into(), |value| value.to_string());
+        let exceeded: Vec<_> =
+            options.exceeded(self.total).iter().map(|(what, _)| format!("\"{what}\"")).collect();
+        let mut fields = vec![
+            ("program", quoted(program)),
+            ("exit_code", code.to_string()),
+            ("seconds", format!("{:.3}", elapsed.as_secs_f64())),
+            ("download_bytes", self.total.rx.to_string()),
+            ("upload_bytes", self.total.tx.to_string()),
+            ("latency_seconds", number(self.quality.latency())),
+            ("resent_share", number(self.quality.resent())),
+            ("complete", self.complete.to_string()),
+            ("max_download_bytes", bytes(options.max_download)),
+            ("max_upload_bytes", bytes(options.max_upload)),
+            ("exceeded", format!("[{}]", exceeded.join(", "))),
+        ];
+        for (title, rows) in self.groups() {
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|(name, traffic)| {
+                    let (name, Traffic { rx, tx }) = (quoted(name), traffic);
+                    format!("\n    {{\"name\": {name}, \"download_bytes\": {rx}, \"upload_bytes\": {tx}}}")
+                })
+                .collect();
+            let end = if rows.is_empty() { "" } else { "\n  " };
+            fields.push((title, format!("[{}{end}]", rows.join(","))));
+        }
+        let lines: Vec<_> = fields.iter().map(|(name, value)| format!("  \"{name}\": {value}")).collect();
+        format!("{{\n{}\n}}\n", lines.join(",\n"))
+    }
+
     fn report(&self, command: &str, elapsed: Duration) -> String {
         let line = |name: &str, traffic: Traffic| {
-            let (down, up) = (units::bytes(traffic.rx as f64), units::bytes(traffic.tx as f64));
+            let (down, up) = (PLAIN.bytes(traffic.rx as f64), PLAIN.bytes(traffic.tx as f64));
             format!("  {name:<44.44} {down:>9} down {up:>9} up\n")
         };
         let seconds = elapsed.as_secs_f64();
         let mut report = format!(
             "Bytewatch: {command} used {} down and {} up in {seconds:.1} s\n",
-            units::bytes(self.total.rx as f64),
-            units::bytes(self.total.tx as f64),
+            PLAIN.bytes(self.total.rx as f64),
+            PLAIN.bytes(self.total.tx as f64),
         );
         if let Some(latency) = self.quality.latency() {
-            report.push_str(&format!("Latency {}", units::time(latency)));
+            report.push_str(&format!("Latency {}", PLAIN.time(latency)));
             if let Some(resent) = self.quality.resent() {
-                report.push_str(&format!(
-                    ", {} of the sent data was lost and sent again",
-                    units::share(resent)
-                ));
+                report
+                    .push_str(&format!(", {} of the sent data was lost and sent again", PLAIN.share(resent)));
             }
             report.push('\n');
         }
-        for (title, group) in [("Programs", &self.programs), ("Networks", &self.networks)] {
-            let mut rows: Vec<_> = group.iter().collect();
-            rows.sort_by_key(|(name, traffic)| (std::cmp::Reverse(traffic.sum()), *name));
+        for (title, rows) in self.groups() {
             if !rows.is_empty() {
-                report.push_str(&format!("\n{title}\n"));
+                report.push_str(&format!("\n{}{}\n", title[..1].to_uppercase(), &title[1..]));
             }
-            report.extend(rows.into_iter().take(8).map(|(name, traffic)| line(name, *traffic)));
+            report.extend(rows.into_iter().take(8).map(|(name, traffic)| line(name, traffic)));
         }
         report
     }
+}
+
+fn rows(group: &HashMap<String, Traffic>) -> Vec<(&str, Traffic)> {
+    group.iter().map(|(name, traffic)| (name.as_str(), *traffic)).collect()
+}
+
+/// Text as JSON writes it.
+fn quoted(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]
@@ -196,6 +366,32 @@ mod tests {
         assert_eq!(find("Cargo.toml"), None);
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    fn parse(line: &str) -> Result<(Options, usize), String> {
+        let arguments: Vec<OsString> = line.split(' ').map(Into::into).collect();
+        Options::parse(&arguments).map(|(options, command)| (options, command.len()))
+    }
+
+    #[test]
+    fn options_end_where_the_command_starts() {
+        let (options, words) = parse("--max-download 200MB --json=out.json npm install --json x").unwrap();
+        assert_eq!((options.max_download, options.max_upload, words), (Some(200_000_000), None, 4));
+        assert_eq!(options.json, Some("out.json".into()));
+        assert_eq!(parse("--max-upload=1.5kb -- --odd").unwrap().1, 1);
+        for bad in ["--max-download 5 x", "--max-download x", "--json", "--fast x", "--", "--max-upload=1GB"]
+        {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn limits_apply_to_each_direction() {
+        let options = parse("--max-download=1kb --max-upload=1kb x").unwrap().0;
+        assert!(options.exceeded(Traffic { rx: 1000, tx: 1000 }).is_empty());
+        let over = options.exceeded(Traffic { rx: 2000, tx: 5 });
+        assert_eq!(over, [("download", "the download of 2.00 KB is over the limit of 1.00 KB".into())]);
+    }
+
     use crate::model::{Owner, Protocol, Quality, Remote, Usage};
     use std::sync::Arc;
 
@@ -212,12 +408,26 @@ mod tests {
         let apps =
             vec![usage("npm", &[50, 9], 4_000), usage("git", &[51, 50, 9], 1_000), usage("x", &[9], 7)];
         let mut used = Used::default();
-        used.add(&Reading { apps, ..Reading::default() }, 50);
+        let sites = vec![([1, 1, 1, 1].into(), "one.example".into())];
+        used.add(&Reading { apps, sites, ..Reading::default() }, 50);
         assert_eq!(used.total.rx, 5_000);
         let report = used.report("npm", Duration::from_millis(2_340));
         assert!(report.starts_with("Bytewatch: npm used 5.00 KB down and 0 B up in 2.3 s\n"), "{report}");
         assert!(report.contains("\nLatency 20 ms\n"), "{report}");
         assert!(report.find("npm  ") < report.find("git  "));
         assert!(report.contains("Cloudflare") && !report.contains("  x "));
+        assert!(report.contains("\nSites\n  one.example "), "{report}");
+
+        let options = Options { max_download: Some(10), ..Options::default() };
+        let json = used.json("a \"b\"\n", 0, Duration::from_millis(2_340), &options);
+        for part in [
+            r#""program": "a \"b\"\u000a","#,
+            r#""seconds": 2.340,"#,
+            r#""exceeded": ["download"],"#,
+            r#"{"name": "npm", "download_bytes": 4000, "upload_bytes": 0},"#,
+            r#""resent_share": null,"#,
+        ] {
+            assert!(json.contains(part), "{part} is missing in {json}");
+        }
     }
 }

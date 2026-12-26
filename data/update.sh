@@ -5,8 +5,10 @@
 #               DB-IP Lite databases: https://db-ip.com (CC BY 4.0)
 # flags.bin     Country names and flags, from Wikimedia Commons through
 #               https://github.com/hampusborgos/country-flags (public domain)
+# countries.bin Country names in the languages of the window, from the Unicode
+#               CLDR: https://github.com/unicode-org/cldr-json (Unicode license)
 #
-# Usage: data/update.sh [networks|flags]   Flags also need rsvg-convert and magick.
+# Usage: data/update.sh [networks|flags|countries]   Flags also need rsvg-convert and magick.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -35,8 +37,16 @@ flags)
 	done
 	cargo run --quiet --release --example pack -- flags "$work" data/flags.bin
 	;;
+countries)
+	for language in zh hi es ar fr bn pt ru id ur de ja mr vi tr; do
+		curl --silent --show-error --fail --location --proto '=https' --output "$work/$language.json" \
+			"https://raw.githubusercontent.com/unicode-org/cldr-json/main/cldr-json/cldr-localenames-full/main/$language/territories.json"
+	done
+	touch data/countries.bin
+	cargo run --quiet --release --example pack -- countries "$work" data/countries.bin
+	;;
 *)
-	echo "usage: data/update.sh [networks|flags]" >&2
+	echo "usage: data/update.sh [networks|flags|countries]" >&2
 	exit 2
 	;;
 esac

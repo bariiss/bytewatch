@@ -1,8 +1,10 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use bytewatch::gfx::Font;
+use bytewatch::i18n::ENGLISH;
 use bytewatch::model::{Model, SortBy};
-use bytewatch::{collect, platform, run, ui, units};
+use bytewatch::units::PLAIN;
+use bytewatch::{collect, platform, run, ui};
 use std::cell::RefCell;
 use std::process::ExitCode;
 
@@ -10,13 +12,22 @@ const HELP: &str = "\
 Bytewatch: see which apps are using your network, live.
 
 Usage: bytewatch [OPTION]
-       bytewatch run [--] COMMAND [ARGUMENT...]
+       bytewatch run [LIMIT...] [--json FILE] [--] COMMAND [ARGUMENT...]
 
   (no option)    Open the window
   run            Run a command, then print how much of the network it used
+  --hidden       Start in the menu bar or notification area
   --text         Print live usage to the terminal
   --version      Print the version
-  --help         Print this help";
+  --help         Print this help
+
+Options of run:
+  --max-download SIZE   Exit with code 3 if the command downloads more
+  --max-upload SIZE     Exit with code 3 if the command uploads more
+  --json FILE           Also write the result to a file, for scripts
+
+  A SIZE looks like 200MB or 1.5GB. The command always runs to its end. If it
+  fails, its own exit code is returned.";
 
 fn main() -> ExitCode {
     if let Err(error) = collect::drop_privileges() {
@@ -29,11 +40,12 @@ fn main() -> ExitCode {
         .nth(1)
         .map(|a| a.to_string_lossy().into_owned())
         .filter(|a| !a.starts_with("-psn"));
-    if argument.is_some() {
+    let hidden = argument.as_deref() == Some(platform::HIDDEN);
+    if argument.is_some() && !hidden {
         platform::attach_console();
     }
     match argument.as_deref() {
-        None => match open_window() {
+        None | Some(platform::HIDDEN) => match open_window(hidden) {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
                 platform::fail(&message);
@@ -45,11 +57,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("run") => {
-            let mut command: Vec<_> = std::env::args_os().skip(2).collect();
-            if command.first().is_some_and(|first| first == "--") {
-                command.remove(0);
-            }
-            std::process::exit(run::run(&command))
+            let arguments: Vec<_> = std::env::args_os().skip(2).collect();
+            std::process::exit(run::run(&arguments))
         }
         Some("--version" | "-V") => {
             println!("bytewatch {}", env!("CARGO_PKG_VERSION"));
@@ -66,19 +75,19 @@ fn main() -> ExitCode {
     }
 }
 
-fn open_window() -> Result<(), String> {
+fn open_window(hidden: bool) -> Result<(), String> {
     let font = Font::system().ok_or("no usable TrueType font found; install one such as DejaVu Sans")?;
-    platform::run(ui::App::new(font, platform::app_icon))
+    platform::run(ui::App::new(font, platform::host()), hidden)
 }
 
 fn print_usage() {
     let model = RefCell::new(Model::default());
     let shown_notice = RefCell::new(None);
-    collect::run(|update| {
+    collect::run(&collect::Pace::default(), |update| {
         if update.notice != shown_notice.replace(update.notice)
             && let Some(notice) = update.notice
         {
-            eprintln!("Note: {}", notice.text);
+            eprintln!("Note: {}", notice.text(&ENGLISH));
         }
         let mut model = model.borrow_mut();
         model.apply(update.reading, update.seconds);
@@ -87,10 +96,10 @@ fn print_usage() {
             println!("{name:<40.40} {down:>12} {up:>12} {total:>14}");
         };
         row("App", "Download".into(), "Upload".into(), "Session total".into());
-        row("All apps", units::rate(rate.rx), units::rate(rate.tx), units::bytes(total.sum() as f64));
+        row("All apps", PLAIN.rate(rate.rx), PLAIN.rate(rate.tx), PLAIN.bytes(total.sum() as f64));
         for (id, app) in model.sorted(SortBy::Total, true).into_iter().take(10) {
-            let (rate, total) = (app.series.rate, units::bytes(app.series.total.sum() as f64));
-            row(&id.to_string(), units::rate(rate.rx), units::rate(rate.tx), total);
+            let (rate, total) = (app.series.rate, PLAIN.bytes(app.series.total.sum() as f64));
+            row(&id.to_string(), PLAIN.rate(rate.rx), PLAIN.rate(rate.tx), total);
         }
         println!();
     });

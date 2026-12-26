@@ -3,23 +3,32 @@
 use super::layout::{CONNECTION_ROW, Layout, MARGIN, ROW};
 use super::search::Match;
 use super::theme::Theme;
-use super::{BACK_LABEL, Icons, TITLE, View, WEBSITE, icon};
+use super::{AUTHOR, Icons, TITLE, View, WEBSITE, icon};
 use crate::collect::Notice;
 use crate::geo::{self, Country};
 use crate::gfx::{Align, Canvas, Color, Rect, Style, Weight, smooth};
+use crate::i18n::{Language, Texts, fill, isolate};
 use crate::model::{
-    AppId, AppTraffic, Connection, HISTORY, Quality, Rate, Rating, Remote, Series, SortBy, Traffic,
+    AppId, AppTraffic, Connection, Quality, Rate, Rating, Remote, Sample, Series, SortBy, Traffic,
+    UNATTRIBUTED,
 };
-use crate::units;
-use std::collections::VecDeque;
+use crate::quota::Level;
+use crate::units::Format;
 
 const RX: fn(&Rate) -> f64 = |rate| rate.rx;
 const TX: fn(&Rate) -> f64 = |rate| rate.tx;
 
+/// Points in the big chart and in the small ones.
+const POINTS: usize = 240;
+const FEW_POINTS: usize = 40;
+
+/// Size of the line that says what the program is for.
+const TAGLINE: f32 = 12.5;
+
 /// Part of the chart above the zero line, which is where downloads are drawn.
 const ABOVE: f32 = 2.0 / 3.0;
 
-fn bold(size: f32) -> Style {
+pub fn bold(size: f32) -> Style {
     Style(size, Weight::Bold)
 }
 
@@ -38,18 +47,47 @@ pub struct Frame<'a> {
     pub view: View,
     pub pointer: Option<(f32, f32)>,
     pub icons: &'a mut Icons,
+    pub language: Language,
+    pub texts: &'static Texts,
+    pub units: Format,
+    /// Seconds that the charts cover.
+    pub span: f64,
+    /// Where the big numbers end. What follows them has to fit into the rest.
+    pub figures_end: f32,
+    /// Areas that open the settings.
+    pub links: Vec<Rect>,
+}
+
+/// How much of the data limit is used.
+pub struct Usage<'a> {
+    pub used: u64,
+    pub limit: u64,
+    pub level: Level,
+    pub top_app: Option<&'a str>,
 }
 
 impl Frame<'_> {
-    fn label(&mut self, text: &str, at: (f32, f32), style: impl Into<Style>, color: Color, align: Align) {
+    pub fn label(&mut self, text: &str, at: (f32, f32), style: impl Into<Style>, color: Color, align: Align) {
         self.canvas.text(text, at, style, color, align);
     }
 
-    fn hovers(&self, area: Rect) -> bool {
+    pub fn hovers(&self, area: Rect) -> bool {
         self.pointer.is_some_and(|p| area.contains(p))
     }
 
-    fn button(&mut self, area: Rect, label: &str) {
+    /// Time runs from left to right in every language, so charts are never mirrored.
+    fn left_to_right(&mut self, area: Rect, draw: impl FnOnce(&mut Self, Rect)) {
+        let (mirror, pointer) = (self.canvas.mirror, self.pointer);
+        let area = if mirror { self.canvas.flip(area) } else { area };
+        if mirror {
+            self.pointer = pointer.map(|(x, y)| (self.layout.width - x, y));
+        }
+        self.canvas.mirror = false;
+        draw(self, area);
+        (self.canvas.mirror, self.pointer) = (mirror, pointer);
+    }
+
+    pub fn button(&mut self, area: Rect, label: &str) {
         let fill = if self.hovers(area) { self.theme.grid } else { self.theme.raised };
         self.canvas.rounded_rect(area, area.h / 2.0, fill, 1.0);
         let center = (area.x + area.w / 2.0, area.y + area.h / 2.0);
@@ -74,68 +112,118 @@ impl Frame<'_> {
                 t.muted
             };
             let center = (tab.x + tab.w / 2.0, tab.y + tab.h / 2.0);
-            self.label(view.name(), center, 12.5, color, Align::Center);
+            self.label(view.name(self.texts), center, 12.5, color, Align::Center);
         }
     }
 
-    /// A big number with a small unit and a line of explanation.
-    fn figure(&mut self, x: f32, text: &str, caption: &str) {
+    /// A big number with a small unit and a line of explanation. Returns where
+    /// the next one can start.
+    fn figure(&mut self, x: f32, text: &str, caption: &str) -> f32 {
         let (t, y) = (self.theme, self.layout.rates_y);
         let (value, unit) = text.split_once(' ').unwrap_or((text, ""));
         self.label(value, (x, y), bold(28.0), t.text, Align::Left);
         let end = x + self.canvas.text_width(value, bold(28.0));
         self.label(unit, (end + 5.0, y + 4.5), 14.0, t.muted, Align::Left);
         self.label(caption, (x, y + 27.0), 12.0, t.muted, Align::Left);
+        let end = end + 5.0 + self.canvas.text_width(unit, 14.0);
+        self.figures_end = end.max(x + self.canvas.text_width(caption, 12.0));
+        self.figures_end + 24.0
     }
 
     /// A judgement in one word, and the two numbers behind it.
     pub fn quality(&mut self, quality: &Quality) {
-        let t = self.theme;
+        let (t, texts, units) = (self.theme, self.texts, self.units);
         let (word, color) = match quality.rating() {
-            Some(Rating::Good) => ("Good", t.good),
-            Some(Rating::Fair) => ("Fair", t.fair),
-            Some(Rating::Poor) => ("Poor", t.poor),
+            Some(Rating::Good) => (texts.good, t.good),
+            Some(Rating::Fair) => (texts.fair, t.fair),
+            Some(Rating::Poor) => (texts.poor, t.poor),
             None => ("–", t.neutral),
         };
         self.canvas.circle((MARGIN + 6.0, self.layout.rates_y), 6.0, color);
-        self.figure(MARGIN + 20.0, word, "connection quality");
-        let latency = quality.latency().map_or_else(|| "–".into(), units::time);
-        let caption = quality
-            .variation()
-            .map_or_else(|| "latency".into(), |v| format!("latency, varies by {}", units::time(v)));
-        self.figure(MARGIN + 160.0, &latency, &caption);
-        let resent = quality.resent().map_or_else(|| "–".into(), units::share);
-        self.figure(MARGIN + 340.0, &resent, "lost and sent again");
+        let next = self.figure(MARGIN + 20.0, word, texts.connection_quality);
+        let latency = quality.latency().map_or_else(|| "–".into(), |value| units.time(value));
+        let caption = quality.variation().map_or_else(
+            || texts.latency.to_owned(),
+            |value| fill(texts.latency_varies, &[&units.time(value)]),
+        );
+        let next = self.figure(next.max(MARGIN + 160.0), &latency, &caption);
+        let resent = quality.resent().map_or_else(|| "–".into(), |value| units.share(value));
+        self.figure(next.max(MARGIN + 340.0), &resent, texts.lost_and_resent);
     }
 
     /// Current speeds, with the session totals below them.
     pub fn rates(&mut self, series: &Series) {
         let t = self.theme;
         let y = self.layout.rates_y;
+        let mut next = MARGIN;
         for (x, tip, color, rate, total, what) in [
-            (MARGIN, 7.0, t.download, series.rate.rx, series.total.rx, "downloaded"),
-            (MARGIN + 160.0, -7.0, t.upload, series.rate.tx, series.total.tx, "uploaded"),
+            (MARGIN, 7.0, t.download, series.rate.rx, series.total.rx, self.texts.downloaded),
+            (MARGIN + 160.0, -7.0, t.upload, series.rate.tx, series.total.tx, self.texts.uploaded),
         ] {
+            let x = x.max(next);
             let stem = [(x + 6.0, y - tip), (x + 6.0, y + tip)];
             let wing = y + tip * 0.2;
             let head = [(x + 0.5, wing), (x + 6.0, y + tip), (x + 11.5, wing)];
             self.canvas.polyline(&stem, 3.0, color);
             self.canvas.polyline(&head, 3.0, color);
 
-            let total = format!("{} {what}", units::bytes(total as f64));
-            self.figure(x + 20.0, &units::rate(rate), &total);
+            let total = fill(what, &[&self.units.bytes(total as f64)]);
+            next = self.figure(x + 20.0, &self.units.rate(rate), &total);
         }
+    }
+
+    /// Use of the data limit, if there is room for it.
+    pub fn limit(&mut self, usage: &Usage<'_>) {
+        let (t, texts, area) = (self.theme, self.texts, self.layout.limit());
+        if self.figures_end + 20.0 > area.x {
+            return;
+        }
+        let color = match usage.level {
+            Level::Fine => t.accent,
+            Level::Near => t.fair,
+            Level::Reached => t.poor,
+        };
+        let part = usage.used as f64 / usage.limit.max(1) as f64;
+        let share = self.units.share(part);
+        let share_width = self.canvas.text_width(&share, 12.0);
+        let [used, limit] = [usage.used, usage.limit].map(|bytes| self.units.bytes(bytes as f64));
+        let amounts = fill(texts.used_of, &[&used, &limit]);
+        let amounts = self.canvas.elide(&amounts, 12.5, area.w - share_width - 10.0);
+        self.label(&amounts, (area.x, area.y + 9.0), 12.5, t.text, Align::Left);
+        self.label(&share, (area.right(), area.y + 9.0), 12.0, t.muted, Align::Right);
+        let bar = Rect::new(area.x, area.y + 21.0, area.w, 6.0);
+        self.canvas.rounded_rect(bar, 3.0, t.grid, 1.0);
+        let filled = Rect { w: (bar.w * part.min(1.0) as f32).max(6.0), ..bar };
+        self.canvas.rounded_rect(filled, 3.0, color, 1.0);
+        let caption = match (usage.level, usage.top_app) {
+            (Level::Reached, _) => texts.limit_reached.to_owned(),
+            (_, Some(app)) => fill(texts.mostly, &[self.app_name(app)]),
+            (_, None) => texts.data_limit.to_owned(),
+        };
+        let caption = self.canvas.elide(&caption, 12.0, area.w);
+        self.label(&caption, (area.x, area.y + 44.0), 12.0, t.muted, Align::Left);
+        self.links.push(area);
+    }
+
+    fn app_name<'n>(&self, name: &'n str) -> &'n str {
+        if name == UNATTRIBUTED { self.texts.unattributed } else { name }
     }
 
     /// Name of the app whose connections are shown, and the way back.
     pub fn app_title(&mut self, id: &AppId, path: &str) {
         const ICON: f32 = 24.0;
-        let button = self.layout.back_button(self.button_width(BACK_LABEL));
-        self.button(button, BACK_LABEL);
+        let button = self.layout.back_button(self.button_width(self.texts.back_to_apps));
+        self.button(button, self.texts.back_to_apps);
         let (y, right) = (button.y + button.h / 2.0, button.x - 12.0);
-        let numbers = if self.view == View::Quality { 460.0 } else { 310.0 };
-        let room = right - (MARGIN + numbers) - ICON - 8.0;
-        let name = self.canvas.elide(&id.to_string(), bold(14.0), room);
+        let room = right - self.figures_end - 16.0 - ICON - 8.0;
+        if room < 0.0 {
+            return;
+        }
+        let mut name = self.app_name(&id.name).to_owned();
+        if let Some(starters) = id.starters() {
+            name = format!("{name} {}", fill(self.texts.via, &[&starters]));
+        }
+        let name = self.canvas.elide(&name, bold(14.0), room);
         self.label(&name, (right, y), bold(14.0), self.theme.text, Align::Right);
         let x = right - self.canvas.text_width(&name, bold(14.0)) - 8.0 - ICON;
         self.app_icon(Rect::new(x, y - ICON / 2.0, ICON, ICON), &id.name, path);
@@ -191,33 +279,47 @@ impl Frame<'_> {
         self.canvas.clip_none();
     }
 
-    /// Place of a measurement. Downloads rise from the zero line and uploads
-    /// hang below it, at the same scale.
-    fn point(&self, series: &Series, index: usize, value: f64, step: f64) -> (f32, f32) {
+    /// Place of a moment on the time axis.
+    fn time(&self, age: f64) -> f32 {
         let plot = self.layout.plot;
-        let age = (series.history.len() - 1 - index) as f32;
-        let x = plot.right() - age / (HISTORY - 1) as f32 * plot.w;
-        (x, zero_line(plot) - (value / step) as f32 * plot.h * (ABOVE / 2.0))
+        plot.right() - (age / self.span) as f32 * plot.w
+    }
+
+    /// Place of a speed. Downloads rise from the zero line and uploads hang
+    /// below it, at the same scale.
+    fn point(&self, age: f64, value: f64, step: f64) -> (f32, f32) {
+        let plot = self.layout.plot;
+        (self.time(age), zero_line(plot) - (value / step) as f32 * plot.h * (ABOVE / 2.0))
     }
 
     pub fn chart(&mut self, series: &Series, paused: bool) {
+        let plot = self.layout.plot;
+        self.left_to_right(plot, |frame, _| match frame.view {
+            View::Traffic => frame.rate_chart(series, paused),
+            View::Quality => frame.latency_chart(series, paused),
+        });
+    }
+
+    fn rate_chart(&mut self, series: &Series, paused: bool) {
         let (t, plot) = (self.theme, self.layout.plot);
         let zero = zero_line(plot);
-        let step = axis_step(series);
+        let history = series.recent(self.span, POINTS);
+        let step = axis_step(&history);
         let middle = plot.x + plot.w / 2.0;
         let lines: [f32; 4] = [2.0, 1.0, 0.0, -1.0];
         let line_y = |steps: f32| zero - steps * plot.h * (ABOVE / 2.0);
         for steps in lines {
             self.canvas.rect(Rect::new(plot.x, line_y(steps), plot.w, 1.0), t.grid, 0.7);
         }
-        if series.history.is_empty() {
-            self.label("Measuring…", (middle, plot.y + plot.h / 6.0), 13.0, t.muted, Align::Center);
+        if history.is_empty() {
+            self.label(self.texts.measuring, (middle, plot.y + plot.h / 6.0), 13.0, t.muted, Align::Center);
         } else {
             for (color, value, sign, end) in
                 [(t.upload, TX, -1.0, plot.bottom()), (t.download, RX, 1.0, plot.y)]
             {
-                let points: Vec<_> = (0..series.history.len())
-                    .map(|i| self.point(series, i, sign * value(&series.history[i]), step))
+                let oldest_first = history.iter().rev();
+                let points: Vec<_> = oldest_first
+                    .map(|(age, sample)| self.point(*age, sign * value(&sample.rate), step))
                     .collect();
                 let curve = smooth(&points);
                 let (first, last) = (points[0].0, points[points.len() - 1].0);
@@ -230,7 +332,7 @@ impl Frame<'_> {
         for steps in lines.into_iter().filter(|steps| *steps != 0.0) {
             // Labels sit inside the chart, on the side of the zero line.
             let line = if steps < 0.0 { line_y(steps) - 25.0 } else { line_y(steps) };
-            self.axis_label(&units::axis_rate(step * f64::from(steps.abs())), line);
+            self.axis_label(&self.units.axis_rate(step * f64::from(steps.abs())), line);
         }
         self.time_axis(paused);
     }
@@ -244,14 +346,21 @@ impl Frame<'_> {
     }
 
     fn time_axis(&mut self, paused: bool) {
-        let (t, plot) = (self.theme, self.layout.plot);
+        let (t, texts, plot) = (self.theme, self.texts, self.layout.plot);
         let middle = plot.x + plot.w / 2.0;
         let axis_y = plot.bottom() + 13.0;
-        self.label("2 min ago", (MARGIN, axis_y), 11.0, t.muted, Align::Left);
-        self.label("1 min ago", (middle, axis_y), 11.0, t.muted, Align::Center);
-        self.label("now", (plot.right() - MARGIN, axis_y), 11.0, t.muted, Align::Right);
+        let minutes = self.span / 60.0;
+        let start = fill(texts.minutes_ago, &[&minutes.to_string()]);
+        let half = if minutes < 2.0 {
+            fill(texts.seconds_ago, &[&(self.span / 2.0).to_string()])
+        } else {
+            fill(texts.minutes_ago, &[&self.units.number(&(minutes / 2.0).to_string())])
+        };
+        self.label(&start, (MARGIN, axis_y), 11.0, t.muted, Align::Left);
+        self.label(&half, (middle, axis_y), 11.0, t.muted, Align::Center);
+        self.label(texts.now, (plot.right() - MARGIN, axis_y), 11.0, t.muted, Align::Right);
         if paused {
-            let text = "Paused. Press Space to resume.";
+            let text = texts.paused;
             let width = self.button_width(text) + 12.0;
             let area = Rect::new(middle - width / 2.0, plot.y + 10.0, width, 28.0);
             self.canvas.rounded_rect(area, 14.0, t.raised, 1.0);
@@ -260,19 +369,18 @@ impl Frame<'_> {
     }
 
     /// Latency over time. Moments without TCP traffic leave a gap.
-    pub fn latency_chart(&mut self, series: &Series, paused: bool) {
+    fn latency_chart(&mut self, series: &Series, paused: bool) {
         let (t, plot) = (self.theme, self.layout.plot);
-        let step = latency_step(series);
+        let history = series.recent(self.span, POINTS);
+        let step = latency_step(&history);
         for steps in 0..=2u8 {
             let y = plot.bottom() - f32::from(steps) / 2.0 * plot.h;
             self.canvas.rect(Rect::new(plot.x, y, plot.w, 1.0), t.grid, 0.7);
         }
         let mut drawn = false;
-        for run in runs(&series.latencies) {
-            let points: Vec<_> = run
-                .into_iter()
-                .map(|(index, value)| self.latency_point(series, index, value, step))
-                .collect();
+        for run in runs(&history) {
+            let points: Vec<_> =
+                run.into_iter().map(|(age, value)| self.latency_point(age, value, step)).collect();
             let curve = smooth(&points);
             let (first, last) = (points[0].0, points[points.len() - 1].0);
             let mut area = curve.clone();
@@ -283,19 +391,18 @@ impl Frame<'_> {
         }
         if !drawn {
             let at = (plot.x + plot.w / 2.0, plot.y + plot.h / 2.0);
-            self.label("Waiting for TCP connections…", at, 13.0, t.muted, Align::Center);
+            self.label(self.texts.waiting_for_tcp, at, 13.0, t.muted, Align::Center);
         }
         for steps in 1..=2u8 {
             let line = plot.bottom() - f32::from(steps) / 2.0 * plot.h;
-            self.axis_label(&units::axis_time(step * f64::from(steps)), line);
+            self.axis_label(&self.units.axis_time(step * f64::from(steps)), line);
         }
         self.time_axis(paused);
     }
 
-    fn latency_point(&self, series: &Series, index: usize, value: f64, step: f64) -> (f32, f32) {
+    fn latency_point(&self, age: f64, value: f64, step: f64) -> (f32, f32) {
         let plot = self.layout.plot;
-        let (x, _) = self.point(series, index, 0.0, 1.0);
-        (x, plot.bottom() - (value / step) as f32 * plot.h / 2.0)
+        (self.time(age), plot.bottom() - (value / step) as f32 * plot.h / 2.0)
     }
 
     fn marker(&mut self, at: (f32, f32), color: Color) {
@@ -303,38 +410,50 @@ impl Frame<'_> {
         self.canvas.circle(at, 4.0, color);
     }
 
-    /// Crosshair and values for the second under the pointer.
+    /// Crosshair and values for the moment under the pointer.
     pub fn chart_tooltip(&mut self, series: &Series) {
-        let (t, plot) = (self.theme, self.layout.plot);
+        self.left_to_right(self.layout.plot, |frame, _| frame.tooltip(series));
+    }
+
+    fn tooltip(&mut self, series: &Series) {
+        let (t, texts, units, plot) = (self.theme, self.texts, self.units, self.layout.plot);
         let Some((px, _)) = self.pointer.filter(|p| plot.contains(*p)) else { return };
-        let age = ((plot.right() - px) / plot.w * (HISTORY - 1) as f32).round() as usize;
-        let Some(index) = series.history.len().checked_sub(age + 1) else { return };
-        let x = self.point(series, index, 0.0, 1.0).0;
+        let wanted = f64::from((plot.right() - px) / plot.w) * self.span;
+        let history = series.recent(self.span, POINTS);
+        let away = |age: f64| (age - wanted).abs();
+        let nearest = history.iter().min_by(|a, b| away(a.0).total_cmp(&away(b.0)));
+        // Left of the curve there is nothing to explain.
+        let Some(&(age, sample)) = nearest.filter(|(age, _)| away(*age) <= self.span / 30.0) else { return };
+        let x = self.time(age);
         self.canvas.rect(Rect::new(x, plot.y, 1.0, plot.h), t.muted, 0.6);
         let mut lines = Vec::new();
         if self.view == View::Quality {
-            let latency = series.latencies[index];
-            if let Some(value) = latency {
-                let at = self.latency_point(series, index, value, latency_step(series));
-                self.marker(at, t.latency);
+            if let Some(value) = sample.latency {
+                self.marker(self.latency_point(age, value, latency_step(&history)), t.latency);
             }
-            let text = latency.map_or_else(|| "no traffic".into(), units::time);
-            lines.push((38.0, "Latency", t.latency, text));
+            let text = sample.latency.map_or_else(|| texts.no_traffic.into(), |value| units.time(value));
+            lines.push((38.0, texts.latency, t.latency, text));
         } else {
-            let (rate, step) = (series.history[index], axis_step(series));
-            let (down, up) =
-                (self.point(series, index, rate.rx, step), self.point(series, index, -rate.tx, step));
+            let (rate, step) = (sample.rate, axis_step(&history));
+            let (down, up) = (self.point(age, rate.rx, step), self.point(age, -rate.tx, step));
             self.marker(up, t.upload);
             self.marker(down, t.download);
-            lines.push((38.0, "Download", t.download, units::rate(rate.rx)));
-            lines.push((58.0, "Upload", t.upload, units::rate(rate.tx)));
+            lines.push((38.0, texts.download, t.download, units.rate(rate.rx)));
+            lines.push((58.0, texts.upload, t.upload, units.rate(rate.tx)));
         }
 
-        let size = (168.0, 36.0 + 20.0 * lines.len() as f32);
+        let width = |line: &(f32, &str, Color, String)| {
+            self.canvas.text_width(line.1, 12.0) + self.canvas.text_width(&line.3, 12.0) + 59.0
+        };
+        let widest = lines.iter().map(width).fold(168.0, f32::max);
+        let size = (widest, 36.0 + 20.0 * lines.len() as f32);
         let x = if x + 14.0 + size.0 > plot.right() - 10.0 { x - 14.0 - size.0 } else { x + 14.0 };
         let card = Rect::new(x, plot.y + 6.0, size.0, size.1);
         self.card(card, 12.0);
-        let when = if age == 0 { "Now".to_owned() } else { format!("{age} s ago") };
+        let when = match age.round() {
+            0.0 => texts.now.to_owned(),
+            age => fill(texts.seconds_ago, &[&age.to_string()]),
+        };
         self.label(&when, (card.x + 14.0, card.y + 16.0), 11.0, t.muted, Align::Left);
         for (y, name, color, value) in lines {
             let y = card.y + y;
@@ -353,8 +472,9 @@ impl Frame<'_> {
 
     /// The list of apps. Those found through a connection say which one.
     pub fn apps(&mut self, rows: &[(&AppId, &AppTraffic, Match)], sort: (SortBy, bool), scroll: f32) {
-        self.table_header("App", self.layout.middle.map(|column| (column, "Last 2 minutes")), sort);
-        let (t, layout) = (self.theme, self.layout);
+        let (t, texts, layout) = (self.theme, self.texts, self.layout);
+        let minutes = fill(texts.last_minutes, &[&(self.span / 60.0).to_string()]);
+        self.table_header(texts.app, layout.middle.map(|column| (column, minutes.as_str())), sort);
         self.canvas.clip(layout.rows);
         for (index, (id, app, found)) in visible(rows, ROW, scroll, layout.rows) {
             let row = layout.row(index, ROW, scroll);
@@ -364,14 +484,14 @@ impl Frame<'_> {
             }
             self.app_icon(Rect::new(row.x + 9.0, y - 11.0, 22.0, 22.0), &id.name, &app.path);
             let x = row.x + 41.0;
-            let name = self.canvas.elide(&id.name, 13.0, layout.name_width());
+            let name = self.canvas.elide(self.app_name(&id.name), 13.0, layout.name_width());
             self.label(&name, (x, y), 13.0, t.text, Align::Left);
             let detail = match found {
-                Match::Name => id.starters(),
-                Match::Connection(remote, _) => Some(match remote {
-                    Some(remote) => format!("to {}", geo::describe(remote.address)),
-                    None => "to an unknown address".into(),
-                }),
+                Match::Name => id.starters().map(|starters| fill(texts.via, &[&starters])),
+                Match::Connection(remote, _) => {
+                    let connection = app.connections.get(remote).cloned().unwrap_or_default();
+                    Some(fill(texts.to, &[&self.describe(*remote, &connection).title]))
+                }
             };
             if let Some(detail) = detail {
                 let used = self.canvas.text_width(&name, 13.0) + 8.0;
@@ -382,36 +502,34 @@ impl Frame<'_> {
                 }
             }
             if let Some(column) = layout.middle {
-                self.small_chart(Rect::new(column.x, y - 12.0, column.w, 24.0), &app.series);
+                let area = Rect::new(column.x, y - 12.0, column.w, 24.0);
+                self.left_to_right(area, |frame, area| frame.small_chart(area, &app.series));
             }
             self.numbers(y, app.series.rate, app.series.total, &app.series.quality);
         }
         self.canvas.clip_none();
-        self.scrollbar(layout.max_scroll(rows.len(), ROW), scroll);
+        self.scrollbar(layout.rows, layout.max_scroll(rows.len(), ROW), scroll);
     }
 
     /// Shows when an app was active. Each has its own scale; the numbers next to
     /// it tell how much it was.
     fn small_chart(&mut self, area: Rect, series: &Series) {
+        let history = series.recent(self.span, FEW_POINTS);
         if self.view == View::Quality {
-            return self.small_latency_chart(area, series);
+            return self.small_latency_chart(area, &history);
         }
-        const SECONDS: usize = 3;
         let zero = area.y + area.h * ABOVE;
         self.canvas.rect(Rect::new(area.x, zero, area.w, 1.0), self.theme.grid, 1.0);
-        let step = axis_peak(series);
+        let step = axis_peak(&history);
         if step <= 0.0 {
             return;
         }
-        // Newest first, so that the groups stay the same from one second to the next.
-        let history: Vec<Rate> = series.history.iter().rev().copied().collect();
         for (color, value, sign) in [(self.theme.upload, TX, -1.0), (self.theme.download, RX, 1.0)] {
-            let x = |index: usize| area.right() - (index * SECONDS) as f32 / HISTORY as f32 * area.w;
+            let x = |age: f64| (area.right() - (age / self.span) as f32 * area.w).max(area.x);
             let mut outline = vec![(area.right(), zero)];
-            for (index, group) in history.chunks(SECONDS).enumerate() {
-                let mean = group.iter().map(value).sum::<f64>() / group.len() as f64;
-                let y = zero - sign * (mean / step) as f32 * area.h * (ABOVE / 2.0);
-                outline.extend([(x(index), y), (x(index + 1).max(area.x) + 0.6, y)]);
+            for (age, sample) in &history {
+                let y = zero - sign * (value(&sample.rate) / step) as f32 * area.h * (ABOVE / 2.0);
+                outline.extend([(x(*age), y), (x(age + sample.seconds) + 0.6, y)]);
             }
             let end = outline[outline.len() - 1].0;
             outline.push((end, zero));
@@ -419,16 +537,15 @@ impl Frame<'_> {
         }
     }
 
-    fn small_latency_chart(&mut self, area: Rect, series: &Series) {
+    fn small_latency_chart(&mut self, area: Rect, history: &[(f64, Sample)]) {
         let area = Rect::new(area.x, area.y + 2.0, area.w, area.h - 6.0);
         self.canvas.rect(Rect::new(area.x, area.bottom(), area.w, 1.0), self.theme.grid, 1.0);
-        let highest = series.latencies.iter().flatten().copied().fold(0.0, f64::max);
-        for run in runs(&series.latencies) {
+        let highest = highest_latency(history);
+        for run in runs(history) {
             let points: Vec<_> = run
                 .into_iter()
-                .map(|(index, value)| {
-                    let age = (series.latencies.len() - 1 - index) as f32;
-                    let x = area.right() - age / (HISTORY - 1) as f32 * area.w;
+                .map(|(age, value)| {
+                    let x = (area.right() - (age / self.span) as f32 * area.w).max(area.x);
                     (x, area.bottom() - (value / highest) as f32 * (area.h - 2.0))
                 })
                 .collect();
@@ -438,16 +555,16 @@ impl Frame<'_> {
 
     /// Where one app is connected to.
     pub fn connections(&mut self, rows: &[(Option<Remote>, &Connection)], sort: (SortBy, bool), scroll: f32) {
-        let (t, layout) = (self.theme, self.layout);
+        let (t, texts, layout) = (self.theme, self.texts, self.layout);
         let addresses = layout.address_column();
-        self.table_header("Connected to", addresses.map(|column| (column, "Address")), sort);
+        self.table_header(texts.connected_to, addresses.map(|column| (column, texts.address)), sort);
         let end = addresses.map_or(layout.column(SortBy::Download).x, |column| column.x);
         let x = layout.rows.x + 44.0;
         let width = end - x - 12.0;
         self.canvas.clip(layout.rows);
         for (index, (remote, connection)) in visible(rows, CONNECTION_ROW, scroll, layout.rows) {
             let row = layout.row(index, CONNECTION_ROW, scroll);
-            let Description { title, detail, country } = describe(*remote);
+            let Description { title, detail, country } = self.describe(*remote, connection);
             let flag = Rect::new(row.x + 10.0, row.y + row.h / 2.0 - 7.0, 22.0, 14.0);
             match country {
                 Some(country) => self.canvas.image(flag, &country.flag()),
@@ -458,11 +575,13 @@ impl Frame<'_> {
             if let Some(remote) = remote {
                 match addresses {
                     Some(column) => {
-                        let port = format!("{} port {}", remote.protocol, remote.port);
+                        let (protocol, port) = (remote.protocol.to_string(), remote.port.to_string());
+                        let port = fill(texts.port, &[&protocol, &port]);
                         lines.push((column.x, column.w, remote.address.to_string(), port));
                     }
                     None if lines[0].3.is_empty() => lines[0].3 = remote.to_string(),
-                    None => lines[0].3 = format!("{}, {remote}", lines[0].3),
+                    // The end may not fit, and the address matters more.
+                    None => lines[0].3 = format!("{remote}, {}", lines[0].3),
                 }
             }
             for (x, width, title, detail) in lines {
@@ -475,19 +594,50 @@ impl Frame<'_> {
             self.numbers(row.y + row.h / 2.0, connection.rate, connection.total, &connection.quality);
         }
         self.canvas.clip_none();
-        self.scrollbar(layout.max_scroll(rows.len(), CONNECTION_ROW), scroll);
+        self.scrollbar(layout.rows, layout.max_scroll(rows.len(), CONNECTION_ROW), scroll);
+    }
+
+    /// What to call the other end. The site says more than the network it is in,
+    /// but one address can serve many sites, so the network stays visible.
+    fn describe(&self, remote: Option<Remote>, connection: &Connection) -> Description {
+        let site = connection.site.as_deref();
+        let named = |title: &str| Description { title: title.into(), detail: String::new(), country: None };
+        let Some(remote) = remote else { return named(self.texts.unknown_address) };
+        if geo::is_local(remote.address) {
+            let local = self.texts.local_network;
+            let detail = if site.is_some() { local.to_owned() } else { String::new() };
+            return Description { detail, ..named(site.unwrap_or(local)) };
+        }
+        let geo::Place { country, network } = geo::place(remote.address);
+        let name = network.map(|network| network.name.to_owned());
+        let (title, network_name) = match (site, name) {
+            (Some(site), name) => (site.to_owned(), name),
+            (None, Some(name)) => (name, None),
+            (None, None) => (remote.address.to_string(), None),
+        };
+        let details = [
+            network_name,
+            country.map(|country| country.name(self.language).to_owned()),
+            network.map(|network| format!("AS{}", network.number)),
+        ];
+        let mut details: Vec<String> = details.into_iter().flatten().collect();
+        if self.language.is_rtl() {
+            details = details.iter().map(|text| isolate(text)).collect();
+        }
+        Description { title, detail: details.join(", "), country }
     }
 
     fn table_header(&mut self, first: &str, middle: Option<(Rect, &str)>, sort: (SortBy, bool)) {
         self.canvas.rounded_rect(self.layout.sheet, 16.0, self.theme.sheet, 1.0);
-        for (column, name) in self.view.columns() {
+        for (column, name) in self.view.columns(self.texts) {
             let name = if column == SortBy::Name { first } else { name };
             self.column_header(column, name, (sort.0 == column).then_some(sort.1));
         }
         if let Some((column, name)) = middle {
             let header = self.layout.table_header;
             let at = (column.x, header.y + header.h / 2.0);
-            self.label(name, at, 12.0, self.theme.muted, Align::Left);
+            let name = self.canvas.elide(name, 12.0, column.w);
+            self.label(&name, at, 12.0, self.theme.muted, Align::Left);
         }
     }
 
@@ -497,23 +647,27 @@ impl Frame<'_> {
         let (x, y) = (self.layout.width / 2.0, rows.y + (rows.h / 2.0 - 12.0).min(70.0));
         let title = self.canvas.elide(title, bold(14.0), rows.w - 40.0);
         self.label(&title, (x, y), bold(14.0), self.theme.text, Align::Center);
-        self.label(help, (x, y + 22.0), 12.0, self.theme.muted, Align::Center);
+        for (index, line) in self.canvas.wrap(help, 12.0, rows.w - 40.0).iter().enumerate() {
+            let y = y + 22.0 + index as f32 * 17.0;
+            self.label(line, (x, y), 12.0, self.theme.muted, Align::Center);
+        }
     }
 
     fn numbers(&mut self, y: f32, rate: Rate, total: Traffic, quality: &Quality) {
-        let optional = |column, value: Option<f64>, format: fn(f64) -> String| {
-            (column, value.map_or_else(|| "–".into(), format), value.is_none())
+        let units = self.units;
+        let optional = |column, value: Option<f64>, format: fn(&Format, f64) -> String| {
+            (column, value.map_or_else(|| "–".into(), |value| format(&units, value)), value.is_none())
         };
         let cells = match self.view {
             View::Traffic => [
-                (SortBy::Download, units::rate(rate.rx), rate.rx < 1.0),
-                (SortBy::Upload, units::rate(rate.tx), rate.tx < 1.0),
-                (SortBy::Total, units::bytes(total.sum() as f64), false),
+                (SortBy::Download, units.rate(rate.rx), rate.rx < 1.0),
+                (SortBy::Upload, units.rate(rate.tx), rate.tx < 1.0),
+                (SortBy::Total, units.bytes(total.sum() as f64), false),
             ],
             View::Quality => [
-                optional(SortBy::Latency, quality.latency(), units::time),
-                optional(SortBy::Variation, quality.variation(), units::time),
-                optional(SortBy::Resent, quality.resent(), units::share),
+                optional(SortBy::Latency, quality.latency(), Format::time),
+                optional(SortBy::Variation, quality.variation(), Format::time),
+                optional(SortBy::Resent, quality.resent(), Format::share),
             ],
         };
         for (column, text, quiet) in cells {
@@ -533,6 +687,7 @@ impl Frame<'_> {
         } else {
             (cell.right() - 8.0, Align::Right)
         };
+        let name = &self.canvas.elide(name, 12.0, cell.w - 24.0);
         self.label(name, (x, y), 12.0, color, align);
         if let Some(descending) = sorted {
             let width = self.canvas.text_width(name, 12.0);
@@ -542,8 +697,7 @@ impl Frame<'_> {
         }
     }
 
-    fn scrollbar(&mut self, max: f32, scroll: f32) {
-        let rows = self.layout.rows;
+    pub fn scrollbar(&mut self, rows: Rect, max: f32, scroll: f32) {
         if max > 0.0 {
             let height = (rows.h * rows.h / (rows.h + max)).max(24.0);
             let y = rows.y + (rows.h - height) * (scroll / max);
@@ -556,8 +710,28 @@ impl Frame<'_> {
         }
     }
 
-    pub fn footer(&mut self, notice: Option<Notice>, left: &str, right: &str) {
+    /// Round button with a gear.
+    fn settings_button(&mut self) {
+        let (t, button) = (self.theme, self.layout.settings_button());
+        let (x, y) = (button.x + button.w / 2.0, button.y + button.h / 2.0);
+        let fill = if self.hovers(button) { t.grid } else { t.raised };
+        self.canvas.circle((x, y), button.w / 2.0, fill);
+        for tooth in 0..8u8 {
+            let (sin, cos) = (f32::from(tooth) * std::f32::consts::FRAC_PI_4).sin_cos();
+            self.canvas.polyline(
+                &[(x + cos * 4.0, y + sin * 4.0), (x + cos * 6.6, y + sin * 6.6)],
+                2.4,
+                t.text,
+            );
+        }
+        self.canvas.circle((x, y), 5.0, t.text);
+        self.canvas.circle((x, y), 2.2, fill);
+    }
+
+    /// `offer` is the label of a button that opens the settings.
+    pub fn footer(&mut self, notice: Option<Notice>, left: &str, right: &str, offer: Option<&str>) {
         let (t, footer) = (self.theme, self.layout.footer);
+        self.settings_button();
         let button = self.layout.about_button();
         let center = (button.x + button.w / 2.0, button.y + button.h / 2.0);
         self.canvas.circle(center, button.w / 2.0, if self.hovers(button) { t.grid } else { t.raised });
@@ -567,38 +741,53 @@ impl Frame<'_> {
         let end = self.layout.footer_end();
         let Some(notice) = notice else {
             self.label(left, (MARGIN, y), 12.0, t.muted, Align::Left);
-            self.label(right, (end, y), 12.0, t.muted, Align::Right);
+            let start = MARGIN + self.canvas.text_width(left, 12.0) + 16.0;
+            if let Some(offer) = offer {
+                let button = self.layout.footer_button(self.button_width(offer));
+                if button.x > start {
+                    self.button(button, offer);
+                    self.links.push(button);
+                }
+                return;
+            }
+            let right = self.canvas.elide(right, 12.0, end - start);
+            self.label(&right, (end, y), 12.0, t.muted, Align::Right);
             return;
         };
         let mut room = end - MARGIN;
-        if let Some(action) = notice.action {
+        if let Some(action) = notice.action(self.texts) {
             let width = self.button_width(action);
             self.button(self.layout.footer_button(width), action);
             room -= width + 12.0;
         }
-        let text = self.canvas.elide(notice.text, 12.0, room);
+        let text = self.canvas.elide(notice.text(self.texts), 12.0, room);
         self.label(&text, (MARGIN, y), 12.0, t.text, Align::Left);
     }
 
     pub fn about(&mut self) {
-        let (t, card) = (self.theme, self.layout.about_card());
+        let (t, texts, card) = (self.theme, self.texts, self.layout.about_card());
         self.canvas.rect(Rect::new(0.0, 0.0, self.layout.width, self.layout.footer.bottom()), t.surface, 0.8);
         self.card(card, 20.0);
 
         let center = card.x + card.w / 2.0;
         icon::draw(self.canvas, (center - 40.0, card.y + 18.0), 80.0, 1.0);
         self.label(TITLE, (center, card.y + 118.0), bold(20.0), t.text, Align::Center);
-        let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
-        self.label(&version, (center, card.y + 143.0), 12.0, t.muted, Align::Center);
-        self.label(env!("CARGO_PKG_DESCRIPTION"), (center, card.y + 170.0), 13.0, t.text, Align::Center);
+        let version = fill(texts.version, &[env!("CARGO_PKG_VERSION")]);
+        self.label(&version, (center, card.y + 142.0), 12.0, t.muted, Align::Center);
+        let tagline = self.canvas.elide(texts.tagline, TAGLINE, card.w - 24.0);
+        self.label(&tagline, (center, card.y + 168.0), TAGLINE, t.text, Align::Center);
+        let made_by = fill(texts.made_by, &[AUTHOR]);
+        self.label(&made_by, (center, card.y + 190.0), 12.0, t.muted, Align::Center);
         let link = website_label();
         self.button(self.layout.website_button(self.button_width(link)), link);
         let credit = format!("{}, {}", geo::CREDIT, geo::edition());
-        self.label(&credit, (center, card.y + 244.0), 11.0, t.muted, Align::Center);
-        self.label("MIT License", (center, card.y + 262.0), 11.0, t.muted, Align::Center);
+        for (line, text) in [credit.as_str(), geo::NAMES_CREDIT, texts.license].into_iter().enumerate() {
+            let y = card.y + 262.0 + line as f32 * 17.0;
+            self.label(text, (center, y), 11.0, t.muted, Align::Center);
+        }
     }
 
-    fn button_width(&self, label: &str) -> f32 {
+    pub fn button_width(&self, label: &str) -> f32 {
         button_width(self.canvas, label)
     }
 }
@@ -624,53 +813,41 @@ struct Description {
     country: Option<Country>,
 }
 
-fn describe(remote: Option<Remote>) -> Description {
-    let named = |title: &str| Description { title: title.into(), detail: String::new(), country: None };
-    let Some(remote) = remote else { return named("Unknown address") };
-    if geo::is_local(remote.address) {
-        return named("Local network");
-    }
-    let geo::Place { country, network } = geo::place(remote.address);
-    let details = [
-        country.map(|country| country.name().to_owned()),
-        network.map(|network| format!("AS{}", network.number)),
-    ];
-    Description {
-        title: network.map_or_else(|| remote.address.to_string(), |network| network.name.to_owned()),
-        detail: details.into_iter().flatten().collect::<Vec<_>>().join(", "),
-        country,
-    }
-}
-
 fn zero_line(plot: Rect) -> f32 {
     plot.y + plot.h * ABOVE
 }
 
 /// Smallest gridline distance that fits everything: two steps above the zero
 /// line and one below it.
-fn axis_peak(series: &Series) -> f64 {
-    series.history.iter().map(|rate| (rate.rx / 2.0).max(rate.tx)).fold(0.0, f64::max)
+fn axis_peak(history: &[(f64, Sample)]) -> f64 {
+    history.iter().map(|(_, sample)| (sample.rate.rx / 2.0).max(sample.rate.tx)).fold(0.0, f64::max)
 }
 
-fn axis_step(series: &Series) -> f64 {
-    round_step(axis_peak(series).max(5_000.0))
+fn axis_step(history: &[(f64, Sample)]) -> f64 {
+    round_step(axis_peak(history).max(5_000.0))
+}
+
+fn highest_latency(history: &[(f64, Sample)]) -> f64 {
+    history.iter().filter_map(|(_, sample)| sample.latency).fold(0.0, f64::max)
 }
 
 /// The latency chart has two steps, all above zero.
-fn latency_step(series: &Series) -> f64 {
-    let highest = series.latencies.iter().flatten().copied().fold(0.0, f64::max);
-    round_step((highest / 2.0).max(0.005))
+fn latency_step(history: &[(f64, Sample)]) -> f64 {
+    round_step((highest_latency(history) / 2.0).max(0.005))
 }
 
 /// Splits a line with gaps into its connected parts. Short pauses are bridged,
-/// because most apps do not use the network every single second.
-fn runs(values: &VecDeque<Option<f64>>) -> Vec<Vec<(usize, f64)>> {
-    const LONGEST_PAUSE: usize = 6;
-    let mut runs: Vec<Vec<(usize, f64)>> = Vec::new();
-    for (index, value) in values.iter().enumerate().filter_map(|(i, value)| Some((i, (*value)?))) {
+/// because most apps do not use the network every single second. Points are an
+/// age and a latency, the oldest first.
+fn runs(history: &[(f64, Sample)]) -> Vec<Vec<(f64, f64)>> {
+    const LONGEST_PAUSE: f64 = 6.0;
+    let spacing = history.iter().map(|(_, sample)| sample.seconds).fold(0.0, f64::max);
+    let longest = (2.5 * spacing).max(LONGEST_PAUSE + 0.5);
+    let mut runs: Vec<Vec<(f64, f64)>> = Vec::new();
+    for (age, value) in history.iter().rev().filter_map(|(age, sample)| Some((*age, sample.latency?))) {
         match runs.last_mut() {
-            Some(run) if index - run[run.len() - 1].0 <= LONGEST_PAUSE => run.push((index, value)),
-            _ => runs.push(vec![(index, value)]),
+            Some(run) if run[run.len() - 1].0 - age <= longest => run.push((age, value)),
+            _ => runs.push(vec![(age, value)]),
         }
     }
     runs
@@ -685,33 +862,27 @@ fn round_step(least: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Protocol;
 
-    #[test]
-    fn describes_where_a_connection_goes() {
-        let at = |address: &str| {
-            describe(Some(Remote { address: address.parse().unwrap(), port: 443, protocol: Protocol::Tcp }))
+    fn history(samples: &[(f64, f64, Option<f64>)]) -> Vec<(f64, Sample)> {
+        let sample = |(age, (rx, tx, latency)): (usize, &(f64, f64, Option<f64>))| {
+            (age as f64, Sample { rate: Rate { rx: *rx, tx: *tx }, latency: *latency, seconds: 1.0 })
         };
-        let google = at("8.8.8.8");
-        assert_eq!((google.title.as_str(), google.detail.as_str()), ("Google LLC", "United States, AS15169"));
-        assert_eq!(google.country.unwrap().code(), "US");
-        assert_eq!(at("192.168.1.9").title, "Local network");
-        assert_eq!(describe(None).country, None);
+        samples.iter().enumerate().map(sample).collect()
     }
 
     #[test]
     fn long_pauses_split_the_latency_line() {
-        let mut values = VecDeque::from([Some(0.1), None, Some(0.2)]);
-        values.extend([None; 9]);
-        values.push_back(Some(0.3));
-        assert_eq!(runs(&values), [vec![(0, 0.1), (2, 0.2)], vec![(12, 0.3)]]);
-        assert!(runs(&[None; 3].into()).is_empty());
+        let mut latencies = vec![Some(0.1), None, Some(0.2)];
+        latencies.extend([None; 9]);
+        latencies.push(Some(0.3));
+        let samples: Vec<_> = latencies.into_iter().map(|latency| (0.0, 0.0, latency)).collect();
+        assert_eq!(runs(&history(&samples)), [vec![(12.0, 0.3)], vec![(2.0, 0.2), (0.0, 0.1)]]);
+        assert!(runs(&history(&[(1.0, 1.0, None); 3])).is_empty());
     }
 
     #[test]
     fn axis_steps_are_round_and_cover_both_directions() {
-        let step =
-            |rx: f64, tx: f64| axis_step(&Series { history: [Rate { rx, tx }].into(), ..Series::default() });
+        let step = |rx: f64, tx: f64| axis_step(&history(&[(rx, tx, None)]));
         assert_eq!(step(0.0, 0.0), 5_000.0);
         assert_eq!(step(10_000.0, 0.0), 5_000.0);
         assert_eq!(step(11_000.0, 0.0), 10_000.0);

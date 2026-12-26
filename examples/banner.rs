@@ -11,7 +11,7 @@ const UPLOAD: u32 = 0xf0702c;
 
 fn main() {
     let path = std::env::args().nth(1).unwrap_or_else(|| "banner.png".into());
-    let mut canvas = Canvas::new(Font::system().expect("no usable TrueType font found"));
+    let mut canvas = Canvas::new(Font::system().expect("no usable TrueType font found"), None);
     canvas.begin(SIZE.0, SIZE.1, 1.0, 0x15181e);
 
     // The same mirrored chart as in the app.

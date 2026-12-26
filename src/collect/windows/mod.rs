@@ -24,6 +24,9 @@ const KERNEL_NETWORK: Guid =
 const KERNEL_PROCESS: Guid =
     Guid(0x22fb_2cd6, 0x0e7b, 0x422b, [0xa0, 0xc7, 0x2f, 0xad, 0x1f, 0xd0, 0xe7, 0x16]);
 
+/// Microsoft-Windows-DNS-Client, {1C95126E-7EEA-49A9-A3FE-A378B03DDB4D}
+const DNS_CLIENT: Guid = Guid(0x1c95_126e, 0x7eea, 0x49a9, [0xa3, 0xfe, 0xa3, 0x78, 0xb0, 0x3d, 0xdb, 0x4d]);
+
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Guid(u32, u16, u16, [u8; 8]);
@@ -85,6 +88,8 @@ struct Events {
     /// program may be gone before anyone could ask Windows about it.
     started: HashMap<u32, Process>,
     ended: Vec<u32>,
+    /// Names that programs looked up.
+    sites: Vec<(IpAddr, String)>,
 }
 
 static EVENTS: LazyLock<Mutex<Events>> = LazyLock::new(Mutex::default);
@@ -98,7 +103,7 @@ mod tcp;
 pub struct Collector {
     /// Windows error code when the event session could not be started.
     session: Result<(), u32>,
-    interfaces: Counters<AdapterKey>,
+    interfaces: Counters,
     started: HashMap<u32, Process>,
     owners: Owners,
     /// Processes that ended before the previous sample.
@@ -121,10 +126,15 @@ impl Collector {
     }
 
     pub fn sample(&mut self) -> Reading {
-        let (traffic, ended) = {
+        let (traffic, ended, sites) = {
             let mut events = events();
             self.started.extend(events.started.drain());
-            (std::mem::take(&mut events.traffic), std::mem::take(&mut events.ended))
+            let events = &mut *events;
+            (
+                std::mem::take(&mut events.traffic),
+                std::mem::take(&mut events.ended),
+                std::mem::take(&mut events.sites),
+            )
         };
         let paths = if self.session.is_ok() { self.paths.sample() } else { HashMap::new() };
         let apps = traffic
@@ -146,13 +156,13 @@ impl Collector {
             self.started.remove(&pid);
             self.owners.forget(pid);
         }
-        let mut total = Traffic::default();
-        for (adapter, now) in physical_interfaces() {
-            total += self.interfaces.delta(adapter, now);
-        }
+        let hex = |key: AdapterKey| format!("{:016x}", u64::from_be_bytes(key));
+        let interfaces: Vec<_> =
+            physical_interfaces().into_iter().map(|(key, now)| (hex(key), now)).collect();
+        let total = self.interfaces.total(&interfaces);
         // Events arrive up to a second after the interface counters, so a gap
         // between the two is only meaningful when there are no events at all.
-        Reading { total, apps, complete: self.session.is_ok() }
+        Reading { total, apps, complete: self.session.is_ok(), interfaces, sites }
     }
 
     pub fn sees_apps(&self) -> bool {
@@ -162,14 +172,8 @@ impl Collector {
     pub fn notice(&self) -> Option<Notice> {
         match self.session {
             Ok(()) => None,
-            Err(ERROR_ACCESS_DENIED) => Some(Notice {
-                text: "Windows shows per-app traffic to administrators only.",
-                action: Some("Restart as administrator"),
-            }),
-            Err(_) => Some(Notice {
-                text: "Windows did not start the network event session. Showing totals only.",
-                action: None,
-            }),
+            Err(ERROR_ACCESS_DENIED) => Some(Notice::WindowsNeedsAdmin),
+            Err(_) => Some(Notice::WindowsTotalsOnly),
         }
     }
 }
@@ -245,6 +249,8 @@ fn start_session() -> Result<(), u32> {
     };
     // Without process events only the names of very short programs are lost.
     enable(&KERNEL_PROCESS, PROCESSES);
+    // Without these only the names of sites are missing.
+    enable(&DNS_CLIENT, 0);
     let status = enable(&KERNEL_NETWORK, IPV4_AND_IPV6);
     if status != 0 {
         shutdown();
@@ -296,6 +302,13 @@ unsafe extern "system" fn on_event(record: *const u8) {
         if let Some((pid, remote, traffic)) = transfer(id, data) {
             *events().traffic.entry((pid, remote)).or_default() += traffic;
         }
+    } else if provider == DNS_CLIENT {
+        const FINISHED: u16 = 3008;
+        if id == FINISHED
+            && let Some((name, addresses)) = finished_lookup(data)
+        {
+            events().sites.extend(addresses.into_iter().map(|address| (address, name.clone())));
+        }
     } else if provider == KERNEL_PROCESS {
         const STARTED: u16 = 1;
         const ENDED: u16 = 2;
@@ -319,6 +332,25 @@ fn image_path(data: &[u8]) -> Option<String> {
     let start = data.windows(prefix.len()).position(|window| window == prefix)?;
     let units = data[start..].as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes(*unit));
     Some(char::decode_utf16(units.take_while(|unit| *unit != 0)).map(|c| c.unwrap_or('\u{fffd}')).collect())
+}
+
+/// Reads the event of a finished DNS lookup: the name, its type (u32), options
+/// (u64), an error code (u32), and the answers as text, such as
+/// "type:  5 www.example.com;93.184.216.34;".
+fn finished_lookup(data: &[u8]) -> Option<(String, Vec<IpAddr>)> {
+    const NAME_SERVICES: [u32; 2] = [1, 28]; // IPv4 and IPv6 addresses
+    let text = |data: &[u8]| {
+        let units = data.as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes(*unit));
+        let units: Vec<u16> = units.take_while(|unit| *unit != 0).collect();
+        (String::from_utf16_lossy(&units), units.len() * 2 + 2)
+    };
+    let (name, end) = text(data);
+    if !NAME_SERVICES.contains(&u32_at(data, end)?) || u32_at(data, end + 12)? != 0 {
+        return None;
+    }
+    let (answers, _) = text(data.get(end + 16..)?);
+    let addresses = answers.split(';').filter_map(|answer| answer.trim().parse::<IpAddr>().ok());
+    Some((super::clean_name(&name)?, addresses.map(|address| address.to_canonical()).collect()))
 }
 
 fn u32_at(data: &[u8], at: usize) -> Option<u32> {
@@ -532,6 +564,25 @@ mod tests {
             assert_eq!(image_path(&data).as_deref(), Some(path));
         }
         assert_eq!(image_path(&[0; 64]), None);
+    }
+
+    #[test]
+    fn reads_finished_lookups() {
+        let event = |kind: u32, status: u32| {
+            let text = |text: &str| -> Vec<u8> {
+                text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+            };
+            let mut data = text("www.Example.com");
+            data.extend(kind.to_ne_bytes().into_iter().chain([0; 8]).chain(status.to_ne_bytes()));
+            data.extend(text("type:  5 cdn.example.net;::ffff:192.0.2.7;2001:db8::1;"));
+            data
+        };
+        let (name, addresses) = finished_lookup(&event(28, 0)).unwrap();
+        assert_eq!(name, "www.example.com");
+        assert_eq!(addresses, [IpAddr::from([192, 0, 2, 7]), "2001:db8::1".parse().unwrap()]);
+        assert_eq!(finished_lookup(&event(12, 0)), None);
+        assert_eq!(finished_lookup(&event(1, 9003)), None);
+        assert_eq!(finished_lookup(&event(1, 0)[..36]), None);
     }
 
     #[test]

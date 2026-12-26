@@ -1,0 +1,363 @@
+//! The languages of the window.
+//!
+//! Every language fills in the same structure, so a missing text does not
+//! compile. Texts with a part that changes contain `{0}` and `{1}`. They are
+//! written so that no language needs plural forms.
+//!
+//! The command line stays in English, because scripts read it.
+
+mod ar;
+mod bn;
+mod de;
+mod en;
+mod es;
+mod fr;
+mod hi;
+mod id;
+mod ja;
+mod mr;
+mod pt;
+mod ru;
+mod tr;
+mod ur;
+mod vi;
+mod zh;
+
+pub use en::TEXTS as ENGLISH;
+
+use crate::units::Format;
+
+/// The fifteen most spoken languages that have a written standard of their own,
+/// and Turkish, the language of the author.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Language {
+    English,
+    Chinese,
+    Hindi,
+    Spanish,
+    Arabic,
+    French,
+    Bengali,
+    Portuguese,
+    Russian,
+    Indonesian,
+    Urdu,
+    German,
+    Japanese,
+    Marathi,
+    Vietnamese,
+    Turkish,
+}
+
+impl Language {
+    /// By number of speakers.
+    pub const ALL: [Self; 16] = [
+        Self::English,
+        Self::Chinese,
+        Self::Hindi,
+        Self::Spanish,
+        Self::Arabic,
+        Self::French,
+        Self::Bengali,
+        Self::Portuguese,
+        Self::Russian,
+        Self::Indonesian,
+        Self::Urdu,
+        Self::German,
+        Self::Japanese,
+        Self::Marathi,
+        Self::Vietnamese,
+        Self::Turkish,
+    ];
+
+    /// Code, the country whose flag stands for it, its own name, English name.
+    fn facts(self) -> (&'static str, [u8; 2], &'static str, &'static str) {
+        match self {
+            Self::English => ("en", *b"US", "English", "English"),
+            Self::Chinese => ("zh", *b"CN", "简体中文", "Chinese"),
+            Self::Hindi => ("hi", *b"IN", "हिन्दी", "Hindi"),
+            Self::Spanish => ("es", *b"ES", "Español", "Spanish"),
+            Self::Arabic => ("ar", *b"SA", "العربية", "Arabic"),
+            Self::French => ("fr", *b"FR", "Français", "French"),
+            Self::Bengali => ("bn", *b"BD", "বাংলা", "Bengali"),
+            Self::Portuguese => ("pt", *b"BR", "Português", "Portuguese"),
+            Self::Russian => ("ru", *b"RU", "Русский", "Russian"),
+            Self::Indonesian => ("id", *b"ID", "Bahasa Indonesia", "Indonesian"),
+            Self::Urdu => ("ur", *b"PK", "اردو", "Urdu"),
+            Self::German => ("de", *b"DE", "Deutsch", "German"),
+            Self::Japanese => ("ja", *b"JP", "日本語", "Japanese"),
+            Self::Marathi => ("mr", *b"IN", "मराठी", "Marathi"),
+            Self::Vietnamese => ("vi", *b"VN", "Tiếng Việt", "Vietnamese"),
+            Self::Turkish => ("tr", *b"TR", "Türkçe", "Turkish"),
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        self.facts().0
+    }
+
+    pub fn flag(self) -> [u8; 2] {
+        self.facts().1
+    }
+
+    /// What its speakers call it.
+    pub fn name(self) -> &'static str {
+        self.facts().2
+    }
+
+    pub fn english_name(self) -> &'static str {
+        self.facts().3
+    }
+
+    /// Written from right to left. The whole window is mirrored then.
+    pub fn is_rtl(self) -> bool {
+        matches!(self, Self::Arabic | Self::Urdu)
+    }
+
+    pub fn texts(self) -> &'static Texts {
+        match self {
+            Self::English => &en::TEXTS,
+            Self::Chinese => &zh::TEXTS,
+            Self::Hindi => &hi::TEXTS,
+            Self::Spanish => &es::TEXTS,
+            Self::Arabic => &ar::TEXTS,
+            Self::French => &fr::TEXTS,
+            Self::Bengali => &bn::TEXTS,
+            Self::Portuguese => &pt::TEXTS,
+            Self::Russian => &ru::TEXTS,
+            Self::Indonesian => &id::TEXTS,
+            Self::Urdu => &ur::TEXTS,
+            Self::German => &de::TEXTS,
+            Self::Japanese => &ja::TEXTS,
+            Self::Marathi => &mr::TEXTS,
+            Self::Vietnamese => &vi::TEXTS,
+            Self::Turkish => &tr::TEXTS,
+        }
+    }
+
+    /// Understands names such as "tr", "pt-BR", "zh_CN.UTF-8" and "in" (an old
+    /// code for Indonesian).
+    pub fn by_code(name: &str) -> Option<Self> {
+        let code = name.split(['-', '_', '.', '@']).next()?.to_ascii_lowercase();
+        let code = if code == "in" { "id" } else { code.as_str() };
+        Self::ALL.into_iter().find(|language| language.code() == code)
+    }
+
+    /// The first language of the user that we speak, or else English.
+    pub fn best(wanted: &[String]) -> Self {
+        wanted.iter().find_map(|name| Self::by_code(name)).unwrap_or(Self::English)
+    }
+}
+
+/// Keeps the order of the letters and signs in `text`, such as "2 MB", when
+/// the text around it runs in the other direction.
+pub fn isolate(text: &str) -> String {
+    format!("\u{2068}{text}\u{2069}")
+}
+
+/// Puts values into the gaps of a text.
+pub fn fill(text: &str, values: &[&str]) -> String {
+    let rtl = text.chars().any(|c| ('\u{590}'..='\u{8ff}').contains(&c));
+    let mut parts = text.split('{');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let (index, rest) = part.split_once('}').unwrap_or(("", part));
+        let value = index.parse::<usize>().ok().and_then(|index| values.get(index)).unwrap_or(&"");
+        if rtl {
+            out.push_str(&isolate(value));
+        } else {
+            out.push_str(value);
+        }
+        out.push_str(rest);
+    }
+    out
+}
+
+/// Declares `Texts` with a way to look at every text, which the tests need.
+macro_rules! texts {
+    ($($(#[$note:meta])* $name:ident,)*) => {
+        /// Everything the window says.
+        #[derive(Debug)]
+        pub struct Texts {
+            pub units: Format,
+            $($(#[$note])* pub $name: &'static str,)*
+        }
+
+        impl Texts {
+            /// Name and value of each text.
+            pub fn all(&self) -> Vec<(&'static str, &'static str)> {
+                vec![$((stringify!($name), self.$name)),*]
+            }
+        }
+    };
+}
+
+texts! {
+    traffic,
+    quality,
+
+    // Column titles, which have to be short.
+    app,
+    download,
+    upload,
+    session_total,
+    latency,
+    varies_by,
+    sent_again,
+    connected_to,
+    address,
+    last_minutes,
+
+    downloaded,
+    uploaded,
+    good,
+    fair,
+    poor,
+    connection_quality,
+    latency_varies,
+    lost_and_resent,
+    back_to_apps,
+    search_apps,
+    search_connections,
+
+    measuring,
+    waiting_for_tcp,
+    paused,
+    minutes_ago,
+    seconds_ago,
+    now,
+    no_traffic,
+
+    /// Protocol and number.
+    port,
+    unknown_address,
+    local_network,
+    unattributed,
+    /// Follows the name of an app that was found through a connection.
+    to,
+    via,
+
+    no_traffic_yet,
+    no_traffic_help,
+    nothing_matches,
+    nothing_matches_help,
+    help_traffic,
+    help_quality,
+    app_count,
+    connection_count,
+    some_of,
+    show_site_names,
+
+    tagline,
+    version,
+    made_by,
+    license,
+
+    mac_totals_only,
+    windows_needs_admin,
+    windows_totals_only,
+    linux_limited,
+    restart_as_admin,
+
+    using_network_now,
+    nothing_uses_network,
+    open,
+    about,
+    on_github,
+    hide,
+    quit,
+    edit,
+    paste,
+    find,
+    window,
+    minimize,
+    close,
+
+    settings,
+    done,
+    general,
+    measurement,
+    data_limit,
+    language,
+    same_as_system,
+    appearance,
+    system,
+    light,
+    dark,
+    text_size,
+    normal,
+    large,
+    larger,
+    open_at_login,
+    when_window_closes,
+    keep_running,
+    quit_app,
+    menu_bar_speeds,
+    update_every,
+    update_every_help,
+    seconds,
+    chart_shows,
+    minutes,
+    speed_unit,
+    site_names,
+    site_names_help,
+    use_data_limit,
+    data_limit_help,
+    limit,
+    renews,
+    never,
+    daily,
+    monthly,
+    on_day,
+    used_so_far,
+    /// Amount used and the limit.
+    used_of,
+    renews_on,
+    /// The app that used the most.
+    mostly,
+    limit_near,
+    limit_reached,
+    reset_totals,
+    restore_defaults,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_translation_has_the_same_gaps() {
+        let gaps = |text: &str| {
+            let mut gaps: Vec<_> =
+                text.match_indices('{').map(|(at, _)| text[at..at + 3].to_owned()).collect();
+            gaps.sort();
+            gaps
+        };
+        for language in Language::ALL {
+            for ((name, text), (_, english)) in language.texts().all().into_iter().zip(ENGLISH.all()) {
+                assert!(!text.trim().is_empty() && text.trim() == text, "{language:?} {name}");
+                assert_eq!(gaps(text), gaps(english), "{language:?} {name}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn languages_are_found_by_code() {
+        for language in Language::ALL {
+            assert_eq!(Language::by_code(language.code()), Some(language));
+        }
+        assert_eq!(Language::by_code("zh_CN.UTF-8"), Some(Language::Chinese));
+        assert_eq!(Language::by_code("pt-BR"), Some(Language::Portuguese));
+        assert_eq!(Language::by_code("C.UTF-8"), None);
+        let wanted = ["sv-SE", "tr-TR", "en-US"].map(str::to_owned);
+        assert_eq!(Language::best(&wanted), Language::Turkish);
+        assert_eq!(Language::best(&[]), Language::English);
+    }
+
+    #[test]
+    fn fills_gaps_in_any_order() {
+        assert_eq!(fill("{1} of {0}!", &["a", "b"]), "b of a!");
+        assert_eq!(fill("no gap", &["a"]), "no gap");
+        assert_eq!(fill("{7}{", &[]), "");
+    }
+}

@@ -1,7 +1,9 @@
 use super::font::{BOLD, Font};
 use super::raster::{self, Coverage, Point};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f32::consts::TAU;
+use std::sync::Arc;
 
 /// 0xRRGGBB
 pub type Color = u32;
@@ -63,6 +65,22 @@ impl From<f32> for Style {
     }
 }
 
+/// A line of text that the system drew.
+#[derive(Debug)]
+pub struct Drawn {
+    /// Position relative to the start of the line, on its baseline.
+    pub coverage: Coverage,
+    /// Length of the line in pixels.
+    pub advance: f32,
+}
+
+/// Lets the system draw a line of text in a size in pixels. The last argument
+/// says whether the line as a whole runs from right to left.
+pub type DrawText = fn(&str, f32, Weight, bool) -> Option<Drawn>;
+
+/// Text, pixel size (bits), weight and direction.
+type LineKey = (String, u32, Weight, bool);
+
 /// Glyph id, weight, pixel size (bits) and horizontal sub-pixel step.
 type GlyphKey = (u16, Weight, u32, u8);
 
@@ -77,10 +95,19 @@ pub struct Canvas {
     clip: Rect,
     font: Font,
     glyphs: HashMap<GlyphKey, Coverage>,
+    /// Draws text that our own renderer cannot: joined letters, text from right
+    /// to left, and characters that the interface font does not have.
+    draw_text: Option<DrawText>,
+    lines: RefCell<HashMap<LineKey, Option<Arc<Drawn>>>>,
+    /// Swaps left and right, for languages written from right to left. Text and
+    /// images change their place but are not reversed themselves.
+    pub mirror: bool,
+    /// Whether sentences run from right to left.
+    pub rtl: bool,
 }
 
 impl Canvas {
-    pub fn new(font: Font) -> Self {
+    pub fn new(font: Font, draw_text: Option<DrawText>) -> Self {
         Self {
             width: 0,
             height: 0,
@@ -89,6 +116,10 @@ impl Canvas {
             clip: Rect::default(),
             font,
             glyphs: HashMap::new(),
+            draw_text,
+            lines: RefCell::default(),
+            mirror: false,
+            rtl: false,
         }
     }
 
@@ -96,16 +127,27 @@ impl Canvas {
     pub fn begin(&mut self, width: usize, height: usize, scale: f32, background: Color) {
         if self.scale != scale {
             self.glyphs.clear();
+            self.lines.get_mut().clear();
         }
         (self.width, self.height, self.scale) = (width, height, scale);
         self.pixels.clear();
         self.pixels.resize(width * height, background);
         self.clip_none();
+        self.mirror = false;
+    }
+
+    /// Where an area is on the other side of the canvas.
+    pub fn flip(&self, area: Rect) -> Rect {
+        Rect { x: self.width as f32 / self.scale - area.right(), ..area }
+    }
+
+    fn place(&self, area: Rect) -> Rect {
+        self.snap(if self.mirror { self.flip(area) } else { area })
     }
 
     /// Limits drawing to `area` until `clip_none` is called.
     pub fn clip(&mut self, area: Rect) {
-        self.clip = self.snap(area);
+        self.clip = self.place(area);
     }
 
     pub fn clip_none(&mut self) {
@@ -114,7 +156,7 @@ impl Canvas {
 
     /// Fills a rectangle whose edges are aligned to whole pixels.
     pub fn rect(&mut self, area: Rect, color: Color, alpha: f32) {
-        let r = self.snap(area);
+        let r = self.place(area);
         let (x0, x1) = (r.x.max(self.clip.x), r.right().min(self.clip.right()));
         let (y0, y1) = (r.y.max(self.clip.y), r.bottom().min(self.clip.bottom()));
         if x0 >= x1 {
@@ -134,7 +176,7 @@ impl Canvas {
 
     /// Draws `image` scaled to `area`, averaging pixels where it gets smaller.
     pub fn image(&mut self, area: Rect, image: &Image) {
-        let target = self.snap(area);
+        let target = self.place(area);
         if target.w < 1.0 || target.h < 1.0 {
             return;
         }
@@ -174,12 +216,14 @@ impl Canvas {
     /// Draws on a transparent background. The canvas itself has none, but drawing
     /// on black and on white shows how much of the background is visible.
     pub fn cutout(&mut self, size: (usize, usize), scale: f32, draw: impl Fn(&mut Self)) -> Image {
+        let mirror = self.mirror;
         let mut on = |background| {
             self.begin(size.0, size.1, scale, background);
             draw(self);
             std::mem::take(&mut self.pixels)
         };
         let (on_black, on_white) = (on(0x000000), on(0xffffff));
+        self.mirror = mirror;
         let pixels = on_black.iter().zip(&on_white).map(|(black, white)| {
             let alpha = 255 - (white & 0xff).saturating_sub(black & 0xff);
             let color = |shift: u32| ((black >> shift & 0xff) * 255 / alpha.max(1)).min(255) as u8;
@@ -240,8 +284,10 @@ impl Canvas {
 
     /// `alpha` gives the opacity of a pixel row.
     fn shape(&mut self, mut outlines: Vec<Vec<Point>>, color: Color, alpha: impl Fn(i32) -> f32) {
+        let width = self.width as f32 / self.scale;
         for point in outlines.iter_mut().flatten() {
-            *point = (point.0 * self.scale, point.1 * self.scale);
+            let x = if self.mirror { width - point.0 } else { point.0 };
+            *point = (x * self.scale, point.1 * self.scale);
         }
         let coverage = raster::fill(&outlines);
         composite(&mut self.pixels, self.width, self.clip, &coverage, (0, 0), color, alpha);
@@ -249,13 +295,48 @@ impl Canvas {
 
     pub fn text_width(&self, text: &str, style: impl Into<Style>) -> f32 {
         let Style(size, weight) = style.into();
+        if let Some(line) = self.system_line(text, size, weight) {
+            return line.advance / self.scale;
+        }
         text.chars().map(|c| self.font.advance(c).0 + extra_advance(weight)).sum::<f32>() * size
+    }
+
+    /// The line as drawn by the system, if it needs to be.
+    fn system_line(&self, text: &str, size: f32, weight: Weight) -> Option<Arc<Drawn>> {
+        const MOST_LINES: usize = 2000;
+        let draw = self.draw_text?;
+        if self.can_draw_alone(text) {
+            return None;
+        }
+        let pixel_size = size * self.scale;
+        let key = (text.to_owned(), pixel_size.to_bits(), weight, self.rtl);
+        let mut lines = self.lines.borrow_mut();
+        if lines.len() >= MOST_LINES {
+            lines.clear();
+        }
+        lines.entry(key).or_insert_with(|| draw(text, pixel_size, weight, self.rtl).map(Arc::new)).clone()
+    }
+
+    /// Whether our own renderer is enough, which puts one letter after another.
+    fn can_draw_alone(&self, text: &str) -> bool {
+        text.chars().all(|c| c.is_ascii() || !needs_shaping(c) && self.font.glyph(c) != 0)
+    }
+
+    /// Whether text would appear as it should, by our own means or the system's.
+    pub fn can_draw(&self, text: &str) -> bool {
+        self.can_draw_alone(text) || self.system_line(text, 12.0, Weight::Regular).is_some()
     }
 
     /// Draws one line of text, vertically centred on `y` by its capital letters.
     pub fn text(&mut self, text: &str, (x, y): Point, style: impl Into<Style>, color: Color, align: Align) {
         let style = style.into();
         let Style(size, weight) = style;
+        let (x, align) = match align {
+            Align::Center if self.mirror => (self.width as f32 / self.scale - x, Align::Center),
+            Align::Left if self.mirror => (self.width as f32 / self.scale - x, Align::Right),
+            Align::Right if self.mirror => (self.width as f32 / self.scale - x, Align::Left),
+            align => (x, align),
+        };
         let offset = match align {
             Align::Left => 0.0,
             Align::Center => self.text_width(text, style) / 2.0,
@@ -264,6 +345,11 @@ impl Canvas {
         let pixel_size = size * self.scale;
         let baseline = (y * self.scale + self.font.cap_height * pixel_size / 2.0).round() as i32;
         let mut pen = (x - offset) * self.scale;
+        if let Some(line) = self.system_line(text, size, weight) {
+            let origin = (pen.round() as i32, baseline);
+            composite(&mut self.pixels, self.width, self.clip, &line.coverage, origin, color, |_| 1.0);
+            return;
+        }
         for c in text.chars() {
             let (advance, inset) = self.font.advance(c);
             let extra = extra_advance(weight);
@@ -293,14 +379,30 @@ impl Canvas {
         if self.text_width(text, size) <= max_width {
             return text.to_owned();
         }
-        let mut kept: Vec<char> = text.chars().collect();
-        while kept.pop().is_some() {
-            let candidate = kept.iter().collect::<String>().trim_end().to_owned() + "…";
-            if self.text_width(&candidate, size) <= max_width {
-                return candidate;
+        let ends: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+        let shortened = |end: usize| text[..end].trim_end().to_owned() + "…";
+        let fitting = ends.partition_point(|end| self.text_width(&shortened(*end), size) <= max_width);
+        fitting.checked_sub(1).map_or_else(String::new, |last| shortened(ends[last]))
+    }
+
+    /// Breaks text into lines. Chinese and Japanese have no spaces, so a line
+    /// may end anywhere there.
+    pub fn wrap(&self, text: &str, style: impl Into<Style>, max_width: f32) -> Vec<String> {
+        let style = style.into();
+        let breaks = |c: char| c == ' ' || ('\u{2e80}'..='\u{ffef}').contains(&c);
+        let mut lines = vec![String::new()];
+        for part in text.split_inclusive(breaks) {
+            let line = lines.last_mut().expect("never empty");
+            let longer = format!("{line}{part}");
+            // Punctuation does not start a line.
+            let closing = part.starts_with(['。', '、', '，', '；', '」', '）']);
+            if line.is_empty() || closing || self.text_width(longer.trim_end(), style) <= max_width {
+                *line = longer;
+            } else {
+                lines.push(part.to_owned());
             }
         }
-        String::new()
+        lines.iter().map(|line| line.trim_end().to_owned()).collect()
     }
 
     fn snap(&self, r: Rect) -> Rect {
@@ -312,6 +414,17 @@ impl Canvas {
         let y1 = if r.h > 0.0 && y1 == y0 { (y0 + 1.0).min(self.height as f32) } else { y1 };
         Rect::new(x0, y0, x1 - x0, y1 - y0)
     }
+}
+
+/// Letters that change with their neighbors, or that run from right to left.
+fn needs_shaping(c: char) -> bool {
+    matches!(c,
+        '\u{300}'..='\u{36f}' // Accents that combine with the letter before them
+        | '\u{590}'..='\u{109f}' // Hebrew, Arabic, the scripts of India, Thai, Lao, Tibetan, Burmese
+        | '\u{1780}'..='\u{18af}' // Khmer and Mongolian
+        | '\u{200c}'..='\u{200f}' // Joiners and direction marks
+        | '\u{fb1d}'..='\u{fdff}'
+        | '\u{fe70}'..='\u{fefe}')
 }
 
 /// Bold letters are wider, so they also need more room.
@@ -442,7 +555,7 @@ mod tests {
 
     #[test]
     fn bold_text_has_more_ink() {
-        let mut canvas = Canvas::new(Font::system().expect("a system font"));
+        let mut canvas = Canvas::new(Font::system().expect("a system font"), None);
         let mut ink = |weight| {
             canvas.begin(200, 40, 1.0, 0x000000);
             canvas.text("Bytewatch 0o8", (10.0, 20.0), Style(24.0, weight), 0xffffff, Align::Left);
@@ -454,7 +567,7 @@ mod tests {
 
     #[test]
     fn images_are_averaged_and_clipped() {
-        let mut canvas = Canvas::new(Font::system().expect("a system font"));
+        let mut canvas = Canvas::new(Font::system().expect("a system font"), None);
         canvas.begin(4, 2, 1.0, 0x000000);
         canvas.clip(Rect::new(0.0, 0.0, 4.0, 1.0));
         let (white, clear) = ([255; 4], [0; 4]);
@@ -466,7 +579,7 @@ mod tests {
     }
 
     fn canvas(scale: f32) -> Canvas {
-        let mut c = Canvas::new(Font::system().expect("a system font"));
+        let mut c = Canvas::new(Font::system().expect("a system font"), None);
         c.begin(40, 40, scale, 0);
         c
     }
@@ -508,5 +621,47 @@ mod tests {
         let text = c.elide("A very long application name", 13.0, 80.0);
         assert!(text.ends_with('…') && c.text_width(&text, 13.0) <= 80.0);
         assert_eq!(c.elide("curl", 13.0, 80.0), "curl");
+        assert_eq!(c.elide("curl", 13.0, 1.0), "");
+    }
+
+    #[test]
+    fn long_text_is_broken_into_lines() {
+        let c = canvas(1.0);
+        let lines = c.wrap("one two three four", 13.0, 60.0);
+        assert!(lines.len() > 1 && lines.iter().all(|line| c.text_width(line, 13.0) <= 60.0));
+        assert_eq!(lines.join(" "), "one two three four");
+        assert_eq!(c.wrap("", 13.0, 60.0), [""]);
+    }
+
+    #[test]
+    fn a_mirrored_canvas_swaps_the_sides() {
+        let mut c = canvas(2.0);
+        let ink = |c: &Canvas| {
+            let columns = c.pixels.iter().enumerate().filter(|(_, p)| **p != 0).map(|(i, _)| i % c.width);
+            (columns.clone().min(), columns.max())
+        };
+        c.mirror = true;
+        c.rect(Rect::new(1.0, 1.0, 4.0, 4.0), 0xffffff, 1.0);
+        assert_eq!(ink(&c), (Some(30), Some(37)));
+        c.begin(40, 40, 2.0, 0);
+        c.mirror = true;
+        c.text("H", (0.0, 10.0), 10.0, 0xffffff, Align::Left);
+        assert!(ink(&c).0 > Some(20));
+    }
+
+    #[test]
+    fn the_system_draws_what_we_cannot() {
+        fn draw(_: &str, size: f32, _: Weight, rtl: bool) -> Option<Drawn> {
+            let coverage = Coverage { left: 0, top: -2, width: 3, values: vec![1.0; 6] };
+            Some(Drawn { coverage, advance: size * if rtl { 2.0 } else { 1.0 } })
+        }
+        let mut c = Canvas::new(Font::system().expect("a system font"), None);
+        c.begin(40, 40, 2.0, 0);
+        assert!(!c.can_draw("مرحبا") && c.can_draw("Türkçe"));
+        c.draw_text = Some(draw);
+        assert!(c.can_draw("مرحبا"));
+        assert_eq!(c.text_width("مرحبا", 10.0), 10.0);
+        c.text("مرحبا", (10.0, 10.0), 10.0, 0xffffff, Align::Left);
+        assert_eq!(c.pixels.iter().filter(|p| **p != 0).count(), 6);
     }
 }

@@ -3,31 +3,50 @@
 //! This module knows nothing about the operating system. A platform window
 //! feeds it `Event`s and shows the pixels it renders.
 
+mod host;
 pub mod icon;
 mod layout;
+mod lookup;
+mod page;
 mod search;
 mod theme;
 mod view;
 
+pub use host::Host;
 pub use layout::MIN_SIZE;
 
-use crate::collect::{Notice, Update};
+use crate::collect::{Notice, Pace, Update};
 use crate::geo;
-use crate::gfx::{Canvas, Color, Font, Image};
+use crate::gfx::{Canvas, Color, Font, Image, Rect};
+use crate::i18n::{Language, Texts, fill};
 use crate::model::{AppId, AppTraffic, Connection, Model, Rate, Remote, SortBy};
-use crate::units;
+use crate::quota::{Level, Limit, Meter, Renewal};
+use crate::settings::{Appearance, Folder, Settings};
+use crate::units::Format;
+use icon::Status;
 use layout::{CONNECTION_ROW, Layout, ROW};
+use lookup::Lookup;
+use page::{Action, Amount, Page, State};
 use search::{Match, Search};
 use std::collections::HashMap;
-use view::{Field, Frame, button_width, website_label};
+use std::time::Duration;
+use theme::Theme;
+use view::{Field, Frame, Usage, button_width, website_label};
 
 pub const TITLE: &str = "Bytewatch";
 pub const WEBSITE: &str = env!("CARGO_PKG_REPOSITORY");
+pub const AUTHOR: &str = "Baris Dogu";
 pub const DEFAULT_SIZE: (f32, f32) = (880.0, 720.0);
 
-const BACK_LABEL: &str = "Back to apps";
 /// Longer than any name or address.
 const LONGEST_QUERY: usize = 100;
+/// Longer than any amount of data.
+const LONGEST_AMOUNT: usize = 12;
+/// Seconds between two times that the used data is stored.
+const SAVE_EVERY: f64 = 30.0;
+/// A common size of small data plans, as a start.
+const FIRST_LIMIT: Limit = Limit { bytes: 5_000_000_000, renewal: Renewal::Monthly(1) };
+
 /// What the window shows about the network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -38,28 +57,36 @@ pub enum View {
 impl View {
     const ALL: [Self; 2] = [Self::Traffic, Self::Quality];
 
-    fn name(self) -> &'static str {
+    fn name(self, texts: &Texts) -> &'static str {
         match self {
-            Self::Traffic => "Traffic",
-            Self::Quality => "Quality",
+            Self::Traffic => texts.traffic,
+            Self::Quality => texts.quality,
         }
     }
 
-    fn columns(self) -> [(SortBy, &'static str); 4] {
-        let name = (SortBy::Name, "App");
+    fn columns(self, texts: &Texts) -> [(SortBy, &'static str); 4] {
+        let name = (SortBy::Name, texts.app);
         match self {
             Self::Traffic => [
                 name,
-                (SortBy::Download, "Download"),
-                (SortBy::Upload, "Upload"),
-                (SortBy::Total, "Session total"),
+                (SortBy::Download, texts.download),
+                (SortBy::Upload, texts.upload),
+                (SortBy::Total, texts.session_total),
             ],
             Self::Quality => [
                 name,
-                (SortBy::Latency, "Latency"),
-                (SortBy::Variation, "Varies by"),
-                (SortBy::Resent, "Sent again"),
+                (SortBy::Latency, texts.latency),
+                (SortBy::Variation, texts.varies_by),
+                (SortBy::Resent, texts.sent_again),
             ],
+        }
+    }
+
+    /// Starts with the most interesting rows.
+    fn first_sort(self) -> SortBy {
+        match self {
+            Self::Traffic => SortBy::Download,
+            Self::Quality => SortBy::Latency,
         }
     }
 }
@@ -88,9 +115,12 @@ pub enum Key {
     Tab,
     /// The system's shortcut for searching.
     Find,
+    /// The system's shortcut for the settings.
+    Settings,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Later ones include what the earlier ones ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Response {
     Nothing,
     Redraw,
@@ -98,6 +128,8 @@ pub enum Response {
     RequestAccess,
     /// The user wants to see `WEBSITE`.
     OpenWebsite,
+    /// Language, colors or the menu bar item may be different now.
+    SettingsChanged,
 }
 
 /// Loads and keeps the icons of apps.
@@ -115,8 +147,36 @@ impl Icons {
     }
 }
 
+/// The settings while they are open.
+#[derive(Debug, Default)]
+struct OpenPage {
+    scroll: f32,
+    listing_languages: bool,
+    /// Amount that is being typed.
+    editing: Option<(Amount, String)>,
+}
+
 pub struct App {
     canvas: Canvas,
+    host: Host,
+    settings: Settings,
+    pace: Pace,
+    language: Language,
+    /// What "same as system" means here.
+    system_language: Language,
+    /// Languages that can be drawn on this system.
+    languages: Vec<Language>,
+    /// Use of the data limit, if there is one.
+    meter: Option<Meter>,
+    /// Seconds since the used data was stored.
+    unsaved: f64,
+    /// Runs only while the user wants site names.
+    lookup: Option<Lookup>,
+    page: Option<OpenPage>,
+    /// Areas of the last frame that open the settings.
+    links: Vec<Rect>,
+    /// How much larger than usual everything is.
+    zoom: f32,
     icons: Icons,
     live: Model,
     /// Snapshot shown while paused; measuring continues in `live`.
@@ -139,11 +199,36 @@ pub struct App {
 }
 
 impl App {
-    /// `load_icon` finds the icon of a program by its path.
-    pub fn new(font: Font, load_icon: fn(&str) -> Option<Image>) -> Self {
-        Self {
-            canvas: Canvas::new(font),
-            icons: Icons { load: load_icon, known: HashMap::new() },
+    pub fn new(font: Font, host: Host) -> Self {
+        let canvas = Canvas::new(font, host.draw_text);
+        let mut languages = Language::ALL.to_vec();
+        languages.retain(|language| {
+            canvas.can_draw(language.name())
+                && language.texts().all().iter().all(|(_, text)| canvas.can_draw(text))
+        });
+        let system_language = Language::best(&host.languages);
+        let system_language =
+            if languages.contains(&system_language) { system_language } else { Language::English };
+        let mut settings = Settings::read(&host.folder.load(Folder::SETTINGS));
+        settings.language = settings.language.filter(|language| languages.contains(language));
+        let now = (host.now)();
+        let stored = Meter::read(&host.folder.load(Folder::USAGE));
+        let meter = settings.limit.map(|_| stored.unwrap_or_else(|| Meter::new(now)));
+        let mut this = Self {
+            canvas,
+            icons: Icons { load: host.icon, known: HashMap::new() },
+            host,
+            settings,
+            pace: Pace::default(),
+            language: system_language,
+            system_language,
+            languages,
+            meter,
+            unsaved: 0.0,
+            lookup: None,
+            page: None,
+            links: Vec::new(),
+            zoom: 1.0,
             live: Model::default(),
             frozen: None,
             notice: None,
@@ -158,12 +243,116 @@ impl App {
             scroll: 0.0,
             pointer: None,
             size: DEFAULT_SIZE,
+        };
+        this.apply_settings();
+        this
+    }
+
+    /// Adds a measurement. Returns a warning when the data limit gets close.
+    pub fn update(&mut self, update: Update) -> Option<String> {
+        let mut warning = None;
+        if let (Some(meter), Some(limit)) = (&mut self.meter, self.settings.limit) {
+            let news = meter.record(&update.reading, limit, (self.host.now)(), &self.host.boot);
+            self.unsaved += update.seconds;
+            if self.unsaved >= SAVE_EVERY || news.is_some() {
+                self.save_usage();
+            }
+            warning = news.and_then(|level| self.limit_text(level));
+        }
+        self.live.apply(update.reading, update.seconds);
+        self.notice = update.notice;
+        if let Some(lookup) = &self.lookup {
+            let found = lookup.found();
+            self.live.name_sites(&found);
+            if let Some(frozen) = &mut self.frozen {
+                frozen.name_sites(&found);
+            }
+        }
+        warning
+    }
+
+    fn save_usage(&mut self) {
+        self.unsaved = 0.0;
+        if let Some(meter) = &self.meter
+            && let Err(error) = self.host.folder.save(Folder::USAGE, &meter.write())
+        {
+            eprintln!("bytewatch: cannot store the used data: {error}");
         }
     }
 
-    pub fn update(&mut self, update: Update) {
-        self.live.apply(update.reading, update.seconds);
-        self.notice = update.notice;
+    /// Stores what is not stored yet. Call this before the program ends.
+    pub fn close(&mut self) {
+        self.save_usage();
+    }
+
+    fn limit_text(&self, level: Level) -> Option<String> {
+        let (meter, limit) = (self.meter.as_ref()?, self.settings.limit?);
+        match level {
+            Level::Fine => None,
+            Level::Near => {
+                let share = self.units().share(meter.used() as f64 / limit.bytes.max(1) as f64);
+                Some(fill(self.texts().limit_near, &[&share]))
+            }
+            Level::Reached => Some(self.texts().limit_reached.to_owned()),
+        }
+    }
+
+    /// Used and allowed data, for a menu.
+    pub fn limit_summary(&self) -> Option<String> {
+        let (meter, limit) = (self.meter.as_ref()?, self.settings.limit?);
+        let [used, limit] = [meter.used(), limit.bytes].map(|bytes| self.units().bytes(bytes as f64));
+        Some(format!("{}: {}", self.texts().data_limit, fill(self.texts().used_of, &[&used, &limit])))
+    }
+
+    /// Texts in the language of the user.
+    pub fn texts(&self) -> &'static Texts {
+        self.language.texts()
+    }
+
+    fn units(&self) -> Format {
+        Format { bits: self.settings.bits, ..self.texts().units }
+    }
+
+    /// Decides when to measure.
+    pub fn pace(&self) -> Pace {
+        self.pace.clone()
+    }
+
+    /// Whether to go on after the window was closed.
+    pub fn keeps_running(&self) -> bool {
+        self.host.has_status_item && self.settings.keep_running
+    }
+
+    /// Whether to use dark colors, given what the system uses.
+    pub fn is_dark(&self, system: bool) -> bool {
+        match self.settings.appearance {
+            Appearance::System => system,
+            Appearance::Light => false,
+            Appearance::Dark => true,
+        }
+    }
+
+    /// Whether everything is mirrored.
+    pub fn is_rtl(&self) -> bool {
+        self.language.is_rtl()
+    }
+
+    fn apply_settings(&mut self) {
+        self.language = self.settings.language.unwrap_or(self.system_language);
+        self.pace.set(Duration::from_millis(self.settings.interval.into()));
+        match (&self.lookup, self.settings.site_names) {
+            (None, true) => self.lookup = Some(Lookup::start(self.host.site_name)),
+            (_, false) => self.lookup = None,
+            _ => {}
+        }
+        match (&self.meter, self.settings.limit) {
+            (None, Some(_)) => self.meter = Some(Meter::new((self.host.now)())),
+            (Some(_), None) => {
+                self.meter = None;
+                self.host.folder.delete(Folder::USAGE);
+            }
+            _ => {}
+        }
     }
 
     fn model(&self) -> &Model {
@@ -171,10 +360,34 @@ impl App {
     }
 
     fn layout(&self) -> Layout {
-        Layout::new(self.size.0, self.size.1)
+        let texts = self.texts();
+        let widths = View::ALL.map(|view| self.canvas.text_width(view.name(texts), 12.5) + 28.0);
+        let tab_width = widths.into_iter().fold(78.0, f32::max);
+        Layout::new(self.size, tab_width, self.is_rtl(), self.zoom)
+    }
+
+    /// From a place in the window to one in the layout.
+    fn locate(&self, x: f32, y: f32) -> (f32, f32) {
+        let (x, y) = (x / self.zoom, y / self.zoom);
+        (if self.is_rtl() { self.size.0 - x } else { x }, y)
     }
 
     pub fn handle(&mut self, event: Event) -> Response {
+        let event = match event {
+            Event::PointerMoved(x, y) => {
+                let (x, y) = self.locate(x, y);
+                Event::PointerMoved(x, y)
+            }
+            Event::Click(x, y) => {
+                let (x, y) = self.locate(x, y);
+                Event::Click(x, y)
+            }
+            Event::Scroll(by) => Event::Scroll(by / self.zoom),
+            other => other,
+        };
+        if self.page.is_some() && !self.about {
+            return self.handle_page(event);
+        }
         match event {
             Event::PointerMoved(x, y) => self.pointer = Some((x, y)),
             Event::PointerLeft => self.pointer = None,
@@ -200,6 +413,7 @@ impl App {
                 self.about = false;
                 self.searching = true;
             }
+            Event::Key(Key::Settings) => self.show_settings(),
             Event::Key(Key::Enter) => {
                 if self.searching && self.selected.is_none() {
                     self.open_row(0);
@@ -214,7 +428,7 @@ impl App {
     /// Starts each view with the most interesting rows on top.
     fn show(&mut self, view: View) {
         self.view = view;
-        self.sort = view.columns()[1].0;
+        self.sort = view.first_sort();
         self.descending = true;
         self.scroll = 0.0;
         self.about = false;
@@ -254,7 +468,9 @@ impl App {
             self.about = false;
         } else if layout.about_button().contains(at) {
             self.about = true;
-        } else if let Some(action) = self.notice.and_then(|n| n.action)
+        } else if layout.settings_button().contains(at) || self.links.iter().any(|link| link.contains(at)) {
+            self.show_settings();
+        } else if let Some(action) = self.notice.and_then(|notice| notice.action(self.texts()))
             && layout.footer_button(self.button_width(action)).contains(at)
         {
             return Response::RequestAccess;
@@ -264,10 +480,12 @@ impl App {
             self.clear_search();
         } else if layout.search.contains(at) {
             self.searching = true;
-        } else if self.selected.is_some() && layout.back_button(self.button_width(BACK_LABEL)).contains(at) {
+        } else if self.selected.is_some()
+            && layout.back_button(self.button_width(self.texts().back_to_apps)).contains(at)
+        {
             self.select(None);
         } else if let Some(&(column, _)) =
-            self.view.columns().iter().find(|(c, _)| layout.column(*c).contains(at))
+            self.view.columns(self.texts()).iter().find(|(c, _)| layout.column(*c).contains(at))
         {
             if self.sort == column {
                 self.descending = !self.descending;
@@ -292,7 +510,7 @@ impl App {
     /// connection, the search continues there.
     fn open_row(&mut self, index: usize) -> Response {
         let sort = (self.sort, self.descending);
-        let mut rows = found_apps(self.model(), &self.app_query, sort);
+        let mut rows = found_apps(self.model(), &self.search(), sort);
         if index >= rows.len() {
             return Response::Nothing;
         }
@@ -318,26 +536,207 @@ impl App {
 
     fn scroll_by(&mut self, by: f32) {
         let sort = (self.sort, self.descending);
-        let selected = self.selected.as_ref().and_then(|id| self.model().apps.get(id));
-        let count = match selected {
-            Some(app) => found_connections(app, &self.connection_query, sort).len(),
-            None => found_apps(self.model(), &self.app_query, sort).len(),
+        let (selected, search) = (self.selected.as_ref(), self.search());
+        let count = match selected.and_then(|id| self.model().apps.get(id)) {
+            Some(app) => found_connections(app, &search, sort).len(),
+            None => found_apps(self.model(), &search, sort).len(),
         };
         let end = self.layout().max_scroll(count, self.row_height());
         self.scroll = (self.scroll + by).clamp(0.0, end);
+    }
+
+    fn search(&self) -> Search {
+        Search::new(self.query(), self.language)
     }
 
     fn button_width(&self, label: &str) -> f32 {
         button_width(&self.canvas, label)
     }
 
+    pub fn show_settings(&mut self) {
+        self.about = false;
+        self.searching = false;
+        self.page.get_or_insert_default();
+    }
+
+    fn page(&self) -> Option<Page> {
+        let open = self.page.as_ref()?;
+        let today = (self.host.now)().date;
+        let state = State {
+            settings: &self.settings,
+            texts: self.texts(),
+            units: self.units(),
+            languages: &self.languages,
+            system_language: self.system_language,
+            listing_languages: open.listing_languages,
+            editing: open.editing.as_ref().map(|(amount, text)| (*amount, text.as_str())),
+            open_at_login: (self.host.open_at_login)(None),
+            has_status_item: self.host.has_status_item,
+            used: self.meter.as_ref().map_or(0, Meter::used),
+            renews_on: self.settings.limit.and_then(|limit| limit.renewal.next(today)),
+        };
+        Some(Page::new(&self.canvas, &self.layout(), &state))
+    }
+
+    fn handle_page(&mut self, event: Event) -> Response {
+        match event {
+            Event::PointerMoved(x, y) => self.pointer = Some((x, y)),
+            Event::PointerLeft => self.pointer = None,
+            Event::Scroll(by) => self.scroll_page(by),
+            Event::Key(Key::Up) => self.scroll_page(-ROW),
+            Event::Key(Key::Down) => self.scroll_page(ROW),
+            Event::Click(x, y) => return self.click_page((x, y)),
+            Event::Key(Key::Enter) => return self.finish_editing(),
+            Event::Key(Key::Escape) => {
+                let open = self.page.take().filter(|open| open.editing.is_some());
+                self.page = open.map(|open| OpenPage { editing: None, ..open });
+            }
+            Event::Text(c) => self.type_amount(c),
+            Event::Key(Key::Space) => self.type_amount(' '),
+            Event::Key(Key::Backspace) => {
+                if let Some((_, text)) = self.editing() {
+                    text.pop();
+                }
+            }
+            Event::Key(Key::Tab | Key::Find | Key::Settings) => return Response::Nothing,
+        }
+        Response::Redraw
+    }
+
+    fn editing(&mut self) -> Option<&mut (Amount, String)> {
+        self.page.as_mut()?.editing.as_mut()
+    }
+
+    fn type_amount(&mut self, c: char) {
+        if let Some((_, text)) = self.editing()
+            && !c.is_control()
+            && text.chars().count() < LONGEST_AMOUNT
+        {
+            text.push(c);
+        }
+    }
+
+    fn scroll_page(&mut self, by: f32) {
+        let visible = self.layout().page().h;
+        let end = self.page().map_or(0.0, |page| (page.height - visible).max(0.0));
+        if let Some(open) = &mut self.page {
+            open.scroll = (open.scroll + by).clamp(0.0, end);
+        }
+    }
+
+    fn click_page(&mut self, at: (f32, f32)) -> Response {
+        let layout = self.layout();
+        let scroll = self.page.as_ref().map_or(0.0, |open| open.scroll);
+        let done = layout.done_button(self.button_width(self.texts().done)).contains(at);
+        let page = self.page().filter(|_| layout.page().contains(at));
+        let action = page.and_then(|page| page.action_at(at, scroll));
+        // Clicking somewhere else is the same as pressing Enter.
+        let finished = self.finish_editing();
+        if done {
+            self.page = None;
+            return Response::Redraw.max(finished);
+        }
+        match action {
+            Some(action) => self.act(action).max(finished),
+            None => finished,
+        }
+    }
+
+    /// Takes over the typed amount. One that makes no sense is dropped.
+    fn finish_editing(&mut self) -> Response {
+        let Some((amount, text)) = self.page.as_mut().and_then(|open| open.editing.take()) else {
+            return Response::Nothing;
+        };
+        let bytes = self.units().parse_bytes(&text);
+        match (amount, bytes, &mut self.settings.limit, &mut self.meter) {
+            (Amount::Limit, Some(bytes), Some(limit), _) if bytes > 0 => {
+                limit.bytes = bytes;
+                self.change_settings()
+            }
+            (Amount::Used, Some(bytes), _, Some(meter)) => {
+                meter.set_used(bytes);
+                self.save_usage();
+                Response::SettingsChanged
+            }
+            _ => Response::Redraw,
+        }
+    }
+
+    fn act(&mut self, action: Action) -> Response {
+        let settings = &mut self.settings;
+        match action {
+            Action::ListLanguages => {
+                if let Some(open) = &mut self.page {
+                    open.listing_languages = !open.listing_languages;
+                }
+                return Response::Redraw;
+            }
+            Action::Edit(amount) => {
+                let bytes = match amount {
+                    Amount::Limit => settings.limit.map_or(0, |limit| limit.bytes),
+                    Amount::Used => self.meter.as_ref().map_or(0, Meter::used),
+                };
+                let text = self.units().bytes(bytes as f64);
+                if let Some(open) = &mut self.page {
+                    open.editing = Some((amount, text));
+                }
+                return Response::Redraw;
+            }
+            Action::ResetTotals => {
+                self.live.reset();
+                self.frozen = None;
+                self.selected = None;
+                return Response::Redraw;
+            }
+            Action::OpenAtLogin(on) => {
+                (self.host.open_at_login)(Some(on));
+                return Response::Redraw;
+            }
+            Action::Language(language) => {
+                settings.language = language;
+                if let Some(open) = &mut self.page {
+                    open.listing_languages = false;
+                }
+            }
+            Action::Appearance(appearance) => settings.appearance = appearance,
+            Action::TextSize(size) => settings.text_size = size,
+            Action::KeepRunning(on) => settings.keep_running = on,
+            Action::MenuBarSpeeds(on) => settings.menu_bar_speeds = on,
+            Action::Interval(interval) => settings.interval = interval,
+            Action::Span(span) => settings.span = span,
+            Action::Bits(on) => settings.bits = on,
+            Action::SiteNames(on) => settings.site_names = on,
+            Action::UseLimit(on) => settings.limit = on.then_some(FIRST_LIMIT),
+            Action::Renewal(renewal) => {
+                if let Some(limit) = &mut settings.limit {
+                    limit.renewal = renewal;
+                }
+            }
+            // The limit stays, because the user typed it and it cannot be guessed.
+            Action::RestoreDefaults => {
+                *settings = Settings { limit: settings.limit, ..Settings::default() };
+            }
+        }
+        self.change_settings()
+    }
+
+    fn change_settings(&mut self) -> Response {
+        self.apply_settings();
+        if let Err(error) = self.host.folder.save(Folder::SETTINGS, &self.settings.write()) {
+            eprintln!("bytewatch: cannot store the settings: {error}");
+        }
+        Response::SettingsChanged
+    }
+
     pub fn show_about(&mut self) {
         self.about = true;
     }
 
-    /// Current speed of everything together.
-    pub fn rate(&self) -> Rate {
-        self.live.overall.rate
+    /// Current speed of everything together, for a tooltip.
+    pub fn status_text(&self) -> String {
+        let (texts, units, rate) = (self.texts(), self.units(), self.live.overall.rate);
+        let (down, up) = (units.rate(rate.rx), units.rate(rate.tx));
+        format!("{TITLE}\n{}: {down}\n{}: {up}", texts.download, texts.upload)
     }
 
     /// The apps that use the network most right now, ready to print.
@@ -348,7 +747,7 @@ impl App {
         apps.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
         apps.into_iter()
             .take(count)
-            .map(|(rate, id)| format!("{}   {}", id.name, units::rate(rate)))
+            .map(|(rate, id)| format!("{}   {}", id.name, self.units().rate(rate)))
             .collect()
     }
 
@@ -357,23 +756,50 @@ impl App {
         icon::image(&mut self.canvas, size)
     }
 
-    /// Both speeds as small black text, for a menu bar.
+    /// Both speeds, or the logo, in black for a menu bar.
     pub fn status_image(&mut self, scale: f32) -> Image {
-        icon::status(&mut self.canvas, self.live.overall.rate, scale)
+        let part = match (&self.meter, self.settings.limit) {
+            (Some(meter), Some(limit)) if meter.level(limit) > Level::Fine => {
+                Some(meter.used() as f64 / limit.bytes.max(1) as f64)
+            }
+            _ => None,
+        };
+        let warning = part.map(|part| format!("{:.0}%", (part * 100.0).floor().min(999.0)));
+        let rate = self.settings.menu_bar_speeds.then_some(self.live.overall.rate);
+        // The letters are too small for other scripts.
+        let units = Format { bits: self.settings.bits, ..crate::units::PLAIN };
+        icon::status(&mut self.canvas, Status { rate, warning: warning.as_deref() }, &units, scale)
     }
 
     /// Background of the window, for systems that color the title bar.
-    pub fn background(dark: bool) -> Color {
-        if dark { theme::DARK.surface } else { theme::LIGHT.surface }
+    pub fn background(&self, system_dark: bool) -> Color {
+        self.theme(system_dark).surface
+    }
+
+    fn theme(&self, system_dark: bool) -> Theme {
+        if self.is_dark(system_dark) { theme::DARK } else { theme::LIGHT }
     }
 
     /// Draws a frame and returns its pixels (0x00RRGGBB, top row first).
-    pub fn render(&mut self, width: usize, height: usize, scale: f32, dark: bool) -> &[u32] {
-        self.size = (width as f32 / scale, height as f32 / scale);
+    /// `system_dark` says which colors the system uses.
+    pub fn render(&mut self, width: usize, height: usize, scale: f32, system_dark: bool) -> &[u32] {
+        let size = (width as f32 / scale, height as f32 / scale);
+        // Larger text needs a larger window; everything has to stay reachable.
+        let room = (size.0 / MIN_SIZE.0).min(size.1 / MIN_SIZE.1);
+        self.zoom = (self.settings.text_size as f32 / 100.0).min(room).max(1.0);
+        self.size = (size.0 / self.zoom, size.1 / self.zoom);
+        let theme = self.theme(system_dark);
+        self.canvas.rtl = self.is_rtl();
+        self.canvas.begin(width, height, scale * self.zoom, theme.surface);
+        self.canvas.mirror = self.is_rtl();
         self.scroll_by(0.0);
-        let layout = self.layout();
-        let theme = if dark { theme::DARK } else { theme::LIGHT };
-        self.canvas.begin(width, height, scale, theme.surface);
+        self.scroll_page(0.0);
+        let (layout, texts, units, language) = (self.layout(), self.texts(), self.units(), self.language);
+        let (page, search) = (self.page(), self.search());
+        let limit = match (&self.meter, self.settings.limit) {
+            (Some(meter), Some(limit)) => Some((meter, limit)),
+            _ => None,
+        };
 
         let model = self.frozen.as_ref().unwrap_or(&self.live);
         let sort = (self.sort, self.descending);
@@ -385,95 +811,126 @@ impl App {
             theme,
             view: self.view,
             pointer,
+            language,
+            texts,
+            units,
+            span: f64::from(self.settings.span) * 60.0,
+            figures_end: 0.0,
+            links: Vec::new(),
         };
+        if let (Some(page), Some(open)) = (&page, &self.page) {
+            frame.page_toolbar(texts.done);
+            frame.page(page, open.scroll);
+            if self.about {
+                frame.pointer = self.pointer;
+                frame.about();
+            }
+            self.links.clear();
+            return &self.canvas.pixels;
+        }
         let selected = self.selected.as_ref().and_then(|id| model.apps.get_key_value(id));
         let series = selected.map_or(&model.overall, |(_, app)| &app.series);
         frame.tabs();
         let paused = self.frozen.is_some();
         match self.view {
-            View::Traffic => {
-                frame.rates(series);
-                frame.chart(series, paused);
-            }
-            View::Quality => {
-                frame.quality(&series.quality);
-                frame.latency_chart(series, paused);
-            }
+            View::Traffic => frame.rates(series),
+            View::Quality => frame.quality(&series.quality),
         }
+        frame.chart(series, paused);
         if let Some((id, app)) = selected {
             let text = self.connection_query.as_str();
-            let rows = found_connections(app, text, sort);
+            let rows = found_connections(app, &search, sort);
             frame.app_title(id, &app.path);
-            frame.search(&Field { text, hint: "Search connections", active: self.searching });
+            frame.search(&Field { text, hint: texts.search_connections, active: self.searching });
             frame.connections(&rows, sort, self.scroll);
             if rows.is_empty() {
                 nothing_found(&mut frame, text);
             }
-            let count = count(rows.len(), app.connections.len(), "connection");
-            frame.footer(self.notice, &count, geo::CREDIT);
+            let first = (self.scroll / CONNECTION_ROW) as usize;
+            let visible = rows.iter().skip(first).take((layout.rows.h / CONNECTION_ROW) as usize + 2);
+            let unnamed = visible.filter(|(_, connection)| connection.site.is_none());
+            let unnamed = unnamed.filter_map(|(remote, _)| remote.map(|remote| remote.address));
+            let mut unnamed = unnamed.filter(|address| !geo::is_local(*address)).peekable();
+            // Without lookups the button explains how to get more names.
+            let offer = (self.lookup.is_none() && unnamed.peek().is_some()).then_some(texts.show_site_names);
+            if let Some(lookup) = &mut self.lookup {
+                unnamed.for_each(|address| lookup.ask(address));
+            }
+            let count = count(texts, texts.connection_count, rows.len(), app.connections.len());
+            frame.footer(self.notice, &count, geo::CREDIT, offer);
         } else {
             let text = self.app_query.as_str();
-            let rows = found_apps(model, text, sort);
-            frame.search(&Field { text, hint: "Search apps, networks, countries", active: self.searching });
+            let rows = found_apps(model, &search, sort);
+            if let Some((meter, limit)) = limit {
+                frame.limit(&Usage {
+                    used: meter.used(),
+                    limit: limit.bytes,
+                    level: meter.level(limit),
+                    top_app: meter.top_app(),
+                });
+            }
+            frame.search(&Field { text, hint: texts.search_apps, active: self.searching });
             frame.apps(&rows, sort, self.scroll);
             if model.apps.is_empty() {
-                frame.empty_list("No traffic yet", "Apps appear here as soon as they use the network.");
+                frame.empty_list(texts.no_traffic_yet, texts.no_traffic_help);
             } else if rows.is_empty() {
                 nothing_found(&mut frame, text);
             }
             let help = match self.view {
-                View::Traffic => "Click an app to see its connections",
-                View::Quality => "Covers TCP connections; UDP does not report its quality",
+                View::Traffic => texts.help_traffic,
+                View::Quality => texts.help_quality,
             };
-            let count = count(rows.len(), model.apps.len(), "app");
-            frame.footer(self.notice, &count, help);
+            let count = count(texts, texts.app_count, rows.len(), model.apps.len());
+            frame.footer(self.notice, &count, help, None);
         }
         frame.chart_tooltip(series);
         if self.about {
             frame.pointer = self.pointer;
             frame.about();
         }
+        self.links = frame.links;
         &self.canvas.pixels
     }
 }
 
 fn found_apps<'a>(
     model: &'a Model,
-    query: &str,
+    search: &Search,
     (by, descending): (SortBy, bool),
 ) -> Vec<(&'a AppId, &'a AppTraffic, Match)> {
-    let search = Search::new(query);
     let rows = model.sorted(by, descending).into_iter();
     rows.filter_map(|(id, app)| Some((id, app, search.app(id, app)?))).collect()
 }
 
 fn found_connections<'a>(
     app: &'a AppTraffic,
-    query: &str,
+    search: &Search,
     (by, descending): (SortBy, bool),
 ) -> Vec<(Option<Remote>, &'a Connection)> {
-    let search = Search::new(query);
     let mut rows = app.sorted_connections(by, descending);
-    rows.retain(|(remote, _)| search.connection(*remote));
+    rows.retain(|(remote, connection)| search.connection(*remote, connection));
     rows
 }
 
 fn nothing_found(frame: &mut Frame<'_>, query: &str) {
-    let title = format!("Nothing matches \u{201c}{}\u{201d}", query.trim());
-    frame.empty_list(&title, "Try a network, a country, an AS number or an address. Esc clears the search.");
+    let title = fill(frame.texts.nothing_matches, &[query.trim()]);
+    frame.empty_list(&title, frame.texts.nothing_matches_help);
 }
 
-/// "1 app", "12 apps" or "3 of 12 apps".
-fn count(shown: usize, all: usize, one: &str) -> String {
-    let plural = if all == 1 { "" } else { "s" };
-    if shown == all { format!("{all} {one}{plural}") } else { format!("{shown} of {all} {one}{plural}") }
+/// "Apps: 12" or "Apps: 3 of 12".
+fn count(texts: &Texts, name: &str, shown: usize, all: usize) -> String {
+    let all_text = all.to_string();
+    let number = if shown == all { all_text } else { fill(texts.some_of, &[&shown.to_string(), &all_text]) };
+    fill(name, &[&number])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gfx::Rect;
+    use crate::gfx::{Coverage, Drawn};
+    use crate::i18n::ENGLISH;
     use crate::model::{Owner, Protocol, Quality, Reading, Remote, Traffic, Usage};
+    use crate::quota::{Date, Moment};
     use std::sync::Arc;
 
     fn usage(name: &str, rx: u64, tx: u64) -> Usage {
@@ -485,9 +942,14 @@ mod tests {
     }
 
     fn app(names: &[&str]) -> App {
-        let mut app = App::new(Font::system().expect("a system font"), |_| None);
+        app_on(Host::default(), names)
+    }
+
+    fn app_on(host: Host, names: &[&str]) -> App {
+        let mut app = App::new(Font::system().expect("a system font"), host);
         let apps = names.iter().enumerate().map(|(i, name)| usage(name, 1000 * (i as u64 + 1), 10)).collect();
-        let reading = Reading { total: Traffic { rx: 9000, tx: 90 }, apps, complete: true };
+        let reading =
+            Reading { total: Traffic { rx: 9000, tx: 90 }, apps, complete: true, ..Reading::default() };
         app.update(Update { reading, seconds: 1.0, notice: None });
         app.render(860, 640, 1.0, true);
         app
@@ -510,7 +972,7 @@ mod tests {
         assert_eq!(app.selected, Some("large".into()));
         assert_eq!(click(&mut app, first), Response::Nothing);
         app.render(860, 640, 1.0, true);
-        let back = app.layout().back_button(app.button_width(BACK_LABEL));
+        let back = app.layout().back_button(app.button_width(ENGLISH.back_to_apps));
         click(&mut app, back);
         assert_eq!(app.selected, None);
     }
@@ -577,7 +1039,8 @@ mod tests {
 
     #[test]
     fn counts_are_readable() {
-        assert_eq!((count(1, 1, "app"), count(0, 2, "app")), ("1 app".into(), "0 of 2 apps".into()));
+        let count = |shown, all| count(&ENGLISH, ENGLISH.app_count, shown, all);
+        assert_eq!((count(1, 1), count(0, 2)), ("Apps: 1".into(), "Apps: 0 of 2".into()));
     }
 
     #[test]
@@ -597,7 +1060,7 @@ mod tests {
     fn menus_list_the_busiest_apps() {
         let app = app(&["small", "large"]);
         assert_eq!(app.busiest(1), ["large   2.01 KB/s"]);
-        assert_eq!(app.rate().rx, 9000.0);
+        assert_eq!(app.status_text(), "Bytewatch\nDownload: 9.00 KB/s\nUpload: 90 B/s");
     }
 
     #[test]
@@ -615,7 +1078,8 @@ mod tests {
         let mut app = app(&["a"]);
         app.handle(Event::Key(Key::Space));
         let apps = vec![usage("a", 500, 0)];
-        let reading = Reading { total: Traffic { rx: 500, tx: 0 }, apps, complete: true };
+        let reading =
+            Reading { total: Traffic { rx: 500, tx: 0 }, apps, complete: true, ..Reading::default() };
         app.update(Update { reading, seconds: 1.0, notice: None });
         assert_eq!(app.model().apps[&"a".into()].series.total.rx, 1000);
         app.handle(Event::Key(Key::Space));
@@ -635,9 +1099,170 @@ mod tests {
     #[test]
     fn notice_button_requests_access() {
         let mut app = app(&["a"]);
-        app.notice = Some(Notice { text: "Limited", action: Some("Allow") });
-        let button = app.layout().footer_button(app.button_width("Allow"));
+        app.notice = Some(Notice::WindowsNeedsAdmin);
+        let button = app.layout().footer_button(app.button_width(ENGLISH.restart_as_admin));
         assert_eq!(click(&mut app, button), Response::RequestAccess);
+    }
+
+    /// Presses a control of the settings.
+    fn press(app: &mut App, action: Action) -> Response {
+        let area = app.page().unwrap().area_of(action).unwrap_or_else(|| panic!("{action:?} is missing"));
+        let (x, y) = center(area);
+        let visible = app.layout().page();
+        app.scroll_page(-1e9);
+        app.scroll_page((y - visible.y - visible.h / 2.0).max(0.0));
+        let scroll = app.page.as_ref().unwrap().scroll;
+        app.render(860, 640, 1.0, true);
+        app.handle(Event::Click(x, y - scroll))
+    }
+
+    #[test]
+    fn settings_are_applied_and_remembered() {
+        let path = std::env::temp_dir().join(format!("bytewatch-app-{}", std::process::id()));
+        let host = Host {
+            folder: Folder(Some(path.clone())),
+            languages: vec!["de-DE".into()],
+            has_status_item: true,
+            now: || Moment { date: Date { year: 2026, month: 12, day: 26 }, seconds: 0 },
+            ..Host::default()
+        };
+        let mut app = app_on(host.clone(), &["a"]);
+        assert_eq!(app.language, Language::German);
+        let button = app.layout().settings_button();
+        click(&mut app, button);
+        assert!(app.page.is_some());
+        press(&mut app, Action::ListLanguages);
+        assert_eq!(press(&mut app, Action::Language(Some(Language::Turkish))), Response::SettingsChanged);
+        assert_eq!(app.texts().settings, "Ayarlar");
+        press(&mut app, Action::Interval(5000));
+        press(&mut app, Action::KeepRunning(false));
+        press(&mut app, Action::Appearance(Appearance::Light));
+        assert!(!app.keeps_running() && !app.is_dark(true));
+
+        press(&mut app, Action::UseLimit(true));
+        press(&mut app, Action::Edit(Amount::Limit));
+        (0..LONGEST_AMOUNT)
+            .for_each(|_| assert_eq!(app.handle(Event::Key(Key::Backspace)), Response::Redraw));
+        type_text(&mut app, "2,5");
+        // Opening another field takes over the first one.
+        press(&mut app, Action::Edit(Amount::Used));
+        assert_eq!(app.settings.limit.unwrap().bytes, 2_500_000_000);
+        app.handle(Event::Key(Key::Escape));
+        assert!(app.page.is_some());
+        app.close();
+        app.handle(Event::Key(Key::Escape));
+        assert!(app.page.is_none());
+
+        let mut again = app_on(host, &["a"]);
+        assert_eq!(again.settings, app.settings);
+        assert_eq!(again.limit_summary().unwrap(), "Veri kotası: 9,09 KB / 2,50 GB");
+        again.show_settings();
+        press(&mut again, Action::RestoreDefaults);
+        assert_eq!((again.language, again.settings.limit), (Language::German, app.settings.limit));
+        press(&mut again, Action::UseLimit(false));
+        assert!(!path.join(Folder::USAGE).exists());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn every_control_can_be_pressed_in_every_language() {
+        let host = Host {
+            has_status_item: true,
+            open_at_login: |_| Some(true),
+            draw_text: Some(|text, size, _, _| {
+                Some(Drawn {
+                    coverage: Coverage::default(),
+                    advance: size * 0.6 * text.chars().count() as f32,
+                })
+            }),
+            ..Host::default()
+        };
+        let mut app = app_on(host, &["a"]);
+        assert_eq!(app.languages.len(), Language::ALL.len());
+        app.settings.limit = Some(FIRST_LIMIT);
+        app.meter = Some(Meter::default());
+        for language in Language::ALL {
+            (app.settings.language, app.language) = (Some(language), language);
+            app.page = Some(OpenPage { listing_languages: true, ..OpenPage::default() });
+            for width in [560, 1100] {
+                app.render(width, 460, 1.0, true);
+                let page = app.page().unwrap();
+                let end = app.layout().width;
+                for action in page.actions() {
+                    let area = page.area_of(action).unwrap();
+                    assert!(area.x >= 0.0 && area.right() <= end, "{language:?} {action:?}");
+                    assert_eq!(page.action_at(center(area), 0.0), Some(action), "{language:?}");
+                }
+            }
+            app.page = None;
+            app.render(560, 460, 1.0, true);
+            app.render(1100, 700, 2.0, false);
+        }
+    }
+
+    #[test]
+    fn the_window_is_mirrored_for_arabic() {
+        let draw_text: crate::gfx::DrawText =
+            |_, _, _, _| Some(Drawn { coverage: Coverage::default(), advance: 20.0 });
+        let host = Host { languages: vec!["ar".into()], draw_text: Some(draw_text), ..Host::default() };
+        let mut app = app_on(host, &["a"]);
+        assert!(app.is_rtl());
+        let tab = app.layout().tab(1);
+        let (x, y) = center(tab);
+        app.handle(Event::Click(860.0 - x, y));
+        assert_eq!(app.view, View::Quality);
+    }
+
+    #[test]
+    fn larger_text_never_pushes_controls_out_of_the_window() {
+        let mut app = app(&["a"]);
+        app.settings.text_size = 130;
+        app.render(860, 640, 1.0, true);
+        assert_eq!(app.zoom, 1.3);
+        let (x, y) = center(app.layout().about_button());
+        app.handle(Event::Click(x * 1.3, y * 1.3));
+        assert!(app.about);
+        app.render(560, 460, 1.0, true);
+        assert_eq!(app.zoom, 1.0);
+    }
+
+    #[test]
+    fn a_limit_warns_and_is_shown() {
+        let mut app = app(&["a"]);
+        app.settings.limit = Some(Limit { bytes: 1000, renewal: Renewal::Never });
+        app.apply_settings();
+        let apps = vec![usage("a", 850, 0)];
+        let reading = Reading { total: Traffic { rx: 850, tx: 0 }, apps, ..Reading::default() };
+        let warning = app.update(Update { reading, seconds: 1.0, notice: None });
+        assert_eq!(warning.as_deref(), Some("85% of your data limit is used"));
+        app.render(860, 640, 1.0, true);
+        let area = app.links[0];
+        click(&mut app, area);
+        assert!(app.page.is_some());
+    }
+
+    #[test]
+    fn unnamed_sites_are_looked_up_when_wanted() {
+        let host = Host { site_name: |_| Some("dns.example".into()), ..Host::default() };
+        let mut app = app_on(host, &["a"]);
+        app.select(Some("a".into()));
+        app.render(860, 640, 1.0, true);
+        assert_eq!(app.links.len(), 1); // Offers it.
+        app.settings.site_names = true;
+        app.apply_settings();
+        app.render(860, 640, 1.0, true);
+        assert!(app.links.is_empty());
+        let named = |app: &App| {
+            app.live.apps[&"a".into()].connections.values().any(|connection| connection.site.is_some())
+        };
+        for _ in 0..1000 {
+            app.update(Update { reading: Reading::default(), seconds: 1.0, notice: None });
+            if named(&app) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(named(&app));
     }
 
     #[test]

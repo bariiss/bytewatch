@@ -40,3 +40,16 @@ cat "$output"
 grep -Eq '^  curl +(29|3[0-3])[.0-9]* MB down' "$output"
 grep -q '^Latency ' "$output"
 grep -q '^  Cloudflare' "$output"
+
+# The same with a limit that it exceeds, and the numbers as JSON.
+status=0
+json=$(mktemp -d)/usage.json
+${run[@]+"${run[@]}"} "$bytewatch" run --max-download 1MB --json "$json" -- curl --silent --fail --output /dev/null \
+	"https://speed.cloudflare.com/__down?bytes=${megabytes}000000" 2> "$output" || status=$?
+cat "$json"
+if [ "$status" -ne 3 ]; then
+	echo "expected exit code 3 for an exceeded limit, got $status" >&2
+	exit 1
+fi
+grep -q '"exceeded": \["download"\]' "$json"
+grep -q '"name": "speed.cloudflare.com"' "$json" || echo "note: the name of the site was not seen"

@@ -2,12 +2,16 @@
 //! through XWayland.
 
 mod protocol;
+#[cfg(target_env = "gnu")]
+mod text;
 
+use super::autostart;
 use crate::collect::{self, Update};
+use crate::gfx::DrawText;
 use crate::ui::{App, DEFAULT_SIZE, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
 use protocol::{Connection, Message, read_message, u16_at, u32_at};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 enum Input {
@@ -16,7 +20,66 @@ enum Input {
     Measured(Update),
 }
 
-pub fn run(app: App) -> Result<(), String> {
+/// A fully static program cannot load the libraries that draw other scripts.
+pub fn draw_text() -> Option<DrawText> {
+    #[cfg(target_env = "gnu")]
+    return text::is_available().then_some(text::draw);
+    #[cfg(not(target_env = "gnu"))]
+    None
+}
+
+/// Where programs store their settings, by the XDG rules.
+fn config_folder() -> Option<PathBuf> {
+    let folder = |variable: &str| std::env::var_os(variable).map(PathBuf::from).filter(|p| p.is_absolute());
+    folder("XDG_CONFIG_HOME").or_else(|| Some(folder("HOME")?.join(".config")))
+}
+
+pub fn settings_folder() -> Option<PathBuf> {
+    Some(config_folder()?.join("bytewatch"))
+}
+
+/// Changes each time the system starts.
+pub fn boot_id() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().map(|id| id.trim().to_owned())
+}
+
+/// Languages from the environment, best first.
+pub fn languages() -> Vec<String> {
+    let variable = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    languages_from(&variable)
+}
+
+fn languages_from(variable: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    let Some(locale) = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(variable) else {
+        return Vec::new();
+    };
+    // "C" turns translations off, also those in the list.
+    if locale == "C" || locale == "POSIX" || locale.starts_with("C.") {
+        return Vec::new();
+    }
+    let list = variable("LANGUAGE").unwrap_or_default();
+    list.split(':').filter(|name| !name.is_empty()).chain([locale.as_str()]).map(str::to_owned).collect()
+}
+
+/// Desktops start what is in the autostart folder.
+pub fn open_at_login(on: Option<bool>) -> Option<bool> {
+    let file = config_folder()?.join("autostart/bytewatch.desktop");
+    Some(autostart::switch(&file, on, |program| {
+        // Quoted twice: once for the command and once for the file format.
+        let escaped: String = program
+            .chars()
+            .flat_map(|c| match c {
+                '"' | '`' | '$' | '\\' => vec!['\\', '\\', c],
+                '%' => vec!['%', '%'],
+                c => vec![c],
+            })
+            .collect();
+        format!("[Desktop Entry]\nType=Application\nName={TITLE}\nExec=\"{escaped}\"\nIcon=bytewatch\n")
+    }))
+}
+
+/// There is no icon to start in, so the window always opens.
+pub fn run(app: App, _hidden: bool) -> Result<(), String> {
     Window::open(app).and_then(Window::run).map_err(|error| error.to_string())
 }
 
@@ -81,7 +144,7 @@ impl Window {
             }
             let _ = events.send(Input::Disconnected);
         });
-        collect::spawn(move |update| {
+        collect::spawn(self.app.pace(), move |update| {
             let _ = sender.send(Input::Measured(update));
         });
 
@@ -92,7 +155,10 @@ impl Window {
                 match self.handle(input) {
                     Next::Wait => {}
                     Next::Redraw => dirty = true,
-                    Next::Quit => return Ok(()),
+                    Next::Quit => {
+                        self.app.close();
+                        return Ok(());
+                    }
                 }
             }
             if dirty {
@@ -106,6 +172,7 @@ impl Window {
         let head = match input {
             Input::Disconnected => return Next::Quit,
             Input::Measured(update) => {
+                // The window shows warnings about the data limit.
                 self.app.update(update);
                 return Next::Redraw;
             }
@@ -134,6 +201,7 @@ impl Window {
                     0xff52 => Event::Key(Key::Up),
                     0xff54 => Event::Key(Key::Down),
                     0x66 if modifiers & CONTROL != 0 => Event::Key(Key::Find),
+                    0x2c if modifiers & CONTROL != 0 => Event::Key(Key::Settings),
                     symbol => match character(symbol).filter(|_| modifiers & (CONTROL | ALT) == 0) {
                         Some(c) => Event::Text(c),
                         None => return Next::Wait,
@@ -157,7 +225,7 @@ impl Window {
         };
         match self.app.handle(event) {
             Response::Nothing => Next::Wait,
-            Response::Redraw | Response::RequestAccess => Next::Redraw,
+            Response::Redraw | Response::RequestAccess | Response::SettingsChanged => Next::Redraw,
             Response::OpenWebsite => {
                 open_website();
                 Next::Wait
@@ -238,6 +306,19 @@ mod tests {
         assert_eq!(scale_from("Xcursor.size:\t24\nXft.dpi:\t192\n"), 2.0);
         assert_eq!(scale_from("Xft.dpi: 60"), 1.0);
         assert_eq!(scale_from(""), 1.0);
+    }
+
+    #[test]
+    fn languages_follow_the_locale_variables() {
+        let languages = |values: &[(&str, &str)]| {
+            languages_from(&|name| {
+                values.iter().find(|(known, _)| *known == name).map(|(_, value)| (*value).to_owned())
+            })
+        };
+        assert_eq!(languages(&[("LANG", "tr_TR.UTF-8")]), ["tr_TR.UTF-8"]);
+        assert_eq!(languages(&[("LANG", "en_US"), ("LANGUAGE", "de:fr")]), ["de", "fr", "en_US"]);
+        assert_eq!(languages(&[("LANG", "tr_TR"), ("LC_ALL", "C.UTF-8"), ("LANGUAGE", "de")]), [""; 0]);
+        assert_eq!(languages(&[]), [""; 0]);
     }
 
     #[test]

@@ -5,13 +5,12 @@
 //!        cargo run --example icon -- packaging/windows/icon.res
 
 use bytewatch::gfx::{Font, png};
-use bytewatch::platform::app_icon;
-use bytewatch::ui::App;
+use bytewatch::ui::{App, Host};
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let path = args.next().unwrap_or_else(|| "icon.png".into());
-    let mut app = App::new(Font::system().expect("no usable TrueType font found"), app_icon);
+    let mut app = App::new(Font::system().expect("no usable TrueType font found"), Host::default());
     let mut image = |size: u8| encode(&mut app, usize::from(size));
     let data = if path.ends_with(".res") {
         resources(&[16, 24, 32, 48, 64, 128].map(|size| (size, image(size))))

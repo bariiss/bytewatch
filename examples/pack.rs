@@ -2,8 +2,10 @@
 //!
 //! Usage: cargo run --example pack -- networks EDITION SOURCE_DIR OUT
 //!        cargo run --example pack -- flags SOURCE_DIR OUT
+//!        cargo run --example pack -- countries SOURCE_DIR OUT
 
-use bytewatch::geo::FLAG_SIZE;
+use bytewatch::geo::{Country, FLAG_SIZE};
+use bytewatch::i18n::Language;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fs;
@@ -17,6 +19,7 @@ fn main() -> Result<()> {
     let (data, out) = match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["networks", edition, source, out] => (networks(edition, Path::new(source))?, out),
         ["flags", source, out] => (flags(Path::new(source))?, out),
+        ["countries", source, out] => (countries(Path::new(source))?, out),
         _ => return Err("see the top of examples/pack.rs".into()),
     };
     fs::write(out, &data)?;
@@ -246,6 +249,34 @@ fn flags(source: &Path) -> Result<Vec<u8>> {
         out.extend(colors.concat());
         out.extend_from_slice(&u16::try_from(runs.len())?.to_le_bytes());
         out.extend(runs);
+    }
+    Ok(out)
+}
+
+/// Names from the Unicode CLDR, one file per language with one
+/// `"TR": "Türkiye",` per line. See `src/geo/flags.rs` for the format.
+fn countries(source: &Path) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    // English comes with the flags.
+    for language in &Language::ALL[1..] {
+        let text = fs::read_to_string(source.join(format!("{}.json", language.code())))?;
+        let names: HashMap<&str, &str> = text
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split('"');
+                Some((parts.nth(1)?, parts.nth(1)?))
+            })
+            .collect();
+        for country in Country::all() {
+            let code = country.code();
+            // Some names have a shorter form that people use more often. For these
+            // two it is only an abbreviation.
+            let short = names.get(format!("{code}-alt-short").as_str());
+            let short = short.filter(|_| !["GB", "US"].contains(&code));
+            let name = short.or_else(|| names.get(code)).ok_or(format!("{language:?} lacks {code}"))?;
+            out.push(u8::try_from(name.len())?);
+            out.extend_from_slice(name.as_bytes());
+        }
     }
     Ok(out)
 }

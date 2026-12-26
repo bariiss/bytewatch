@@ -14,6 +14,9 @@ pub struct Theme {
     /// The chosen tab.
     pub tab: Color,
     pub grid: Color,
+    /// What is chosen or switched on, and text on it.
+    pub accent: Color,
+    pub on_accent: Color,
     pub text: Color,
     pub muted: Color,
     pub download: Color,
@@ -32,6 +35,8 @@ pub const LIGHT: Theme = Theme {
     raised: 0xe8ebf0,
     tab: 0xffffff,
     grid: 0xd5dae2,
+    accent: 0x1b6fce,
+    on_accent: 0xffffff,
     text: 0x14171d,
     muted: 0x5c6573,
     download: 0x1f78dc,
@@ -49,6 +54,8 @@ pub const DARK: Theme = Theme {
     raised: 0x2a2f39,
     tab: 0x434b5a,
     grid: 0x343a46,
+    accent: 0x2f7fd9,
+    on_accent: 0xffffff,
     text: 0xf1f3f6,
     muted: 0x9aa2b1,
     download: 0x3d95f5,

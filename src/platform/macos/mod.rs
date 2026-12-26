@@ -3,10 +3,16 @@
 //! Closing the window leaves the menu bar item running. One object, the content
 //! view, also acts as delegate of the application, the window and the menu.
 
+mod text;
+
+use super::autostart;
 use crate::collect;
-use crate::gfx::Image;
+use crate::gfx::{DrawText, Image};
+use crate::i18n::{Texts, fill};
+use crate::platform::HIDDEN;
 use crate::ui::{App, DEFAULT_SIZE, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -87,10 +93,18 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn CFDataCreate(allocator: Id, bytes: *const u8, len: isize) -> Id;
     fn CFRelease(object: Id);
+    fn CFLocaleCopyPreferredLanguages() -> Id;
 }
 
 unsafe extern "C" {
     fn fcntl(file: c_int, command: c_int, ...) -> c_int;
+    fn sysctlbyname(
+        name: *const c_char,
+        old: *mut u8,
+        len: *mut usize,
+        new: *const u8,
+        new_len: usize,
+    ) -> c_int;
     static _dispatch_main_q: c_void;
     fn dispatch_async_f(queue: *const c_void, context: Id, work: extern "C" fn(Id));
 }
@@ -104,6 +118,8 @@ macro_rules! send {
         function($object, sel_registerName($selector.as_ptr()) $(, $value)*)
     }};
 }
+
+use send;
 
 static APP: Mutex<Option<App>> = Mutex::new(None);
 /// Objects that live as long as the process, only used on the main thread.
@@ -123,6 +139,7 @@ unsafe impl Sync for Objects {}
 
 /// Asks a running Bytewatch to show its window.
 const OPEN_NOTIFICATION: &str = "io.github.bariiss.bytewatch.open";
+const IDENTIFIER: &str = "io.github.bariiss.bytewatch";
 /// With a window the app is in the Dock; without one only in the menu bar.
 const REGULAR: isize = 0;
 const ACCESSORY: isize = 1;
@@ -131,7 +148,80 @@ fn app() -> MutexGuard<'static, Option<App>> {
     APP.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub fn run(state: App) -> Result<(), String> {
+pub fn draw_text() -> Option<DrawText> {
+    Some(text::draw)
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from).filter(|home| home.is_absolute())
+}
+
+pub fn settings_folder() -> Option<PathBuf> {
+    Some(home()?.join("Library/Application Support").join(TITLE))
+}
+
+/// Changes each time the system starts.
+pub fn boot_id() -> Option<String> {
+    let mut value = [0u8; 64];
+    let mut len = value.len();
+    // SAFETY: the system writes at most `len` bytes and stores how many.
+    let status =
+        unsafe { sysctlbyname(c"kern.bootsessionuuid".as_ptr(), value.as_mut_ptr(), &mut len, null(), 0) };
+    let text = CStr::from_bytes_until_nul(&value).ok()?.to_str().ok()?;
+    (status == 0).then(|| text.to_owned())
+}
+
+/// Languages from the system settings, best first.
+pub fn languages() -> Vec<String> {
+    // SAFETY: the array holds NSString objects, whose text is copied before the
+    // array is released.
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let list = CFLocaleCopyPreferredLanguages();
+        let count = send!(list, c"count"; usize);
+        let names = (0..count).map(|index| {
+            let name = send!(list, c"objectAtIndex:", index => usize; Id);
+            CStr::from_ptr(send!(name, c"UTF8String"; *const c_char)).to_string_lossy().into_owned()
+        });
+        let names = names.collect();
+        if !list.is_null() {
+            CFRelease(list);
+        }
+        objc_autoreleasePoolPop(pool);
+        names
+    }
+}
+
+/// A launch agent starts us in the menu bar.
+pub fn open_at_login(on: Option<bool>) -> Option<bool> {
+    let file = home()?.join("Library/LaunchAgents").join(format!("{IDENTIFIER}.plist"));
+    Some(autostart::switch(&file, on, |program| {
+        let program = program.replace('&', "&amp;").replace('<', "&lt;");
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>{IDENTIFIER}</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>{program}</string>
+		<string>{HIDDEN}</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>
+"#
+        )
+    }))
+}
+
+pub fn run(state: App, hidden: bool) -> Result<(), String> {
+    let pace = state.pace();
     *app() = Some(state);
     // SAFETY: called on the main thread; every selector and signature below
     // matches the AppKit headers.
@@ -144,8 +234,8 @@ pub fn run(state: App) -> Result<(), String> {
             return Ok(());
         }
         let ns_app = shared_application();
-        send!(ns_app, c"setActivationPolicy:", REGULAR => isize; i8);
-        send!(ns_app, c"setMainMenu:", main_menu() => Id; ());
+        let policy = if hidden { ACCESSORY } else { REGULAR };
+        send!(ns_app, c"setActivationPolicy:", policy => isize; i8);
 
         // Titled, closable, miniaturizable, resizable, content below the title bar.
         const STYLE: usize = 1 | 2 | 4 | 8 | 1 << 15;
@@ -185,9 +275,12 @@ pub fn run(state: App) -> Result<(), String> {
         send!(window, c"center"; ());
         send!(window, c"setFrameAutosaveName:", string("Main") => Id; i8);
         send!(window, c"makeFirstResponder:", view => Id; i8);
-        send!(window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
+        if !hidden {
+            send!(window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
+        }
         send!(ns_app, c"setDelegate:", view => Id; ());
         let _ = OBJECTS.set(Objects { view, window, status_button: status_item(view) });
+        apply_settings();
         if send!(main_bundle(), c"bundleIdentifier"; Id).is_null()
             && let Some(app) = app().as_mut()
         {
@@ -199,7 +292,9 @@ pub fn run(state: App) -> Result<(), String> {
         send!(center, c"addObserver:selector:name:object:", view => Id,
             sel_registerName(c"openWindow:".as_ptr()) => Sel, string(OPEN_NOTIFICATION) => Id,
             null_mut() => Id; ());
-        send!(ns_app, c"activateIgnoringOtherApps:", 1 => i8; ());
+        if !hidden {
+            send!(ns_app, c"activateIgnoringOtherApps:", 1 => i8; ());
+        }
 
         // Without this macOS slows the sampling down while the window is hidden.
         const KEEP_SAMPLING: u64 = 0x00ff_ffff & !(1 << 20);
@@ -208,8 +303,9 @@ pub fn run(state: App) -> Result<(), String> {
             KEEP_SAMPLING => u64, string("Measuring network traffic") => Id; Id);
         send!(activity, c"retain"; Id);
 
-        collect::spawn(|update| {
+        collect::spawn(pace, |update| {
             if let Some(app) = app().as_mut() {
+                // The menu bar item shows warnings about the data limit.
                 app.update(update);
             }
             dispatch_async_f(&raw const _dispatch_main_q, null_mut(), redraw_on_main);
@@ -321,7 +417,7 @@ fn status_item(view: Id) -> Id {
         send!(menu, c"setDelegate:", view => Id; ());
         send!(item, c"setMenu:", menu => Id; ());
         let button = send!(item, c"button"; Id);
-        send!(button, c"setToolTip:", string("Bytewatch: upload and download speed") => Id; ());
+        send!(button, c"setToolTip:", string(TITLE) => Id; ());
         button
     }
 }
@@ -392,28 +488,56 @@ const fn rect(width: f64, height: f64) -> RectF {
 }
 
 /// A menu bar with About and the standard Hide, Close and Quit shortcuts.
-unsafe fn main_menu() -> Id {
+unsafe fn main_menu(texts: &Texts) -> Id {
     // SAFETY: plain AppKit object construction on the main thread.
     unsafe {
         let bar = new_menu("");
         let application = new_menu(TITLE);
-        add_item(application, &format!("About {TITLE}"), Some(c"showAbout:"), "");
-        add_item(application, &format!("{TITLE} on GitHub"), Some(c"openWebsite:"), "");
+        add_item(application, &fill(texts.about, &[TITLE]), Some(c"showAbout:"), "");
+        add_item(application, &fill(texts.on_github, &[TITLE]), Some(c"openWebsite:"), "");
         add_separator(application);
-        add_item(application, &format!("Hide {TITLE}"), Some(c"hide:"), "h");
-        add_item(application, &format!("Quit {TITLE}"), Some(c"terminate:"), "q");
-        let edit = new_menu("Edit");
-        add_item(edit, "Paste", Some(c"paste:"), "v");
-        add_item(edit, "Find", Some(c"find:"), "f");
-        let window = new_menu("Window");
-        add_item(window, "Minimize", Some(c"performMiniaturize:"), "m");
-        add_item(window, "Close", Some(c"performClose:"), "w");
-        for (title, menu) in [(TITLE, application), ("Edit", edit), ("Window", window)] {
+        add_item(application, &format!("{}…", texts.settings), Some(c"showSettings:"), ",");
+        add_separator(application);
+        add_item(application, &fill(texts.hide, &[TITLE]), Some(c"hide:"), "h");
+        add_item(application, &fill(texts.quit, &[TITLE]), Some(c"terminate:"), "q");
+        let edit = new_menu(texts.edit);
+        add_item(edit, texts.paste, Some(c"paste:"), "v");
+        add_item(edit, texts.find, Some(c"find:"), "f");
+        let window = new_menu(texts.window);
+        add_item(window, texts.minimize, Some(c"performMiniaturize:"), "m");
+        add_item(window, texts.close, Some(c"performClose:"), "w");
+        for (title, menu) in [(TITLE, application), (texts.edit, edit), (texts.window, window)] {
             let item = add_item(bar, title, None, "");
             send!(item, c"setSubmenu:", menu => Id; ());
         }
         bar
     }
+}
+
+/// Brings everything outside the window in line with the settings.
+fn apply_settings() {
+    let Some(objects) = OBJECTS.get() else { return };
+    let Some((texts, dark)) = app().as_ref().map(|app| (app.texts(), [false, true].map(|d| app.is_dark(d))))
+    else {
+        return;
+    };
+    let appearance = match dark {
+        [false, false] => string("NSAppearanceNameAqua"),
+        [true, true] => string("NSAppearanceNameDarkAqua"),
+        _ => null_mut(), // Follows the system.
+    };
+    // SAFETY: called on the main thread with live objects. A null appearance is
+    // allowed and means the one of the system.
+    unsafe {
+        send!(shared_application(), c"setMainMenu:", main_menu(texts) => Id; ());
+        let appearance = if appearance.is_null() {
+            appearance
+        } else {
+            send!(class(c"NSAppearance"), c"appearanceNamed:", appearance => Id; Id)
+        };
+        send!(objects.window, c"setAppearance:", appearance => Id; ());
+    }
+    redraw_on_main(null_mut());
 }
 
 /// Registers the content view, which is also the delegate described above.
@@ -430,9 +554,11 @@ fn view_class() -> Id {
         add(c"acceptsFirstMouse:", yes, c"c@:@");
         add(c"applicationShouldHandleReopen:hasVisibleWindows:", reopen as *const c_void, c"c@:@c");
         add(c"windowWillClose:", window_closes as *const c_void, c"v@:@");
+        add(c"applicationWillTerminate:", terminates as *const c_void, c"v@:@");
         add(c"menuNeedsUpdate:", fill_status_menu as *const c_void, c"v@:@");
         add(c"openWindow:", open_window as *const c_void, c"v@:@");
         add(c"showAbout:", show_about as *const c_void, c"v@:@");
+        add(c"showSettings:", show_settings as *const c_void, c"v@:@");
         add(c"openWebsite:", open_website as *const c_void, c"v@:@");
         add(c"drawRect:", draw as *const c_void, c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}");
         add(c"viewDidChangeEffectiveAppearance", appearance_changed as *const c_void, c"v@:");
@@ -483,8 +609,21 @@ extern "C" fn open_window(_: Id, _: Sel, _: Id) {
 }
 
 extern "C" fn window_closes(_: Id, _: Sel, _: Id) {
+    let stays = app().as_ref().is_some_and(App::keeps_running);
     // SAFETY: called on the main thread.
-    unsafe { send!(shared_application(), c"setActivationPolicy:", ACCESSORY => isize; i8) };
+    unsafe {
+        if stays {
+            send!(shared_application(), c"setActivationPolicy:", ACCESSORY => isize; i8);
+        } else {
+            send!(shared_application(), c"terminate:", null_mut() => Id; ());
+        }
+    }
+}
+
+extern "C" fn terminates(_: Id, _: Sel, _: Id) {
+    if let Some(app) = app().as_mut() {
+        app.close();
+    }
 }
 
 extern "C" fn reopen(view: Id, selector: Sel, sender: Id, _: i8) -> i8 {
@@ -495,6 +634,13 @@ extern "C" fn reopen(view: Id, selector: Sel, sender: Id, _: i8) -> i8 {
 extern "C" fn show_about(view: Id, selector: Sel, sender: Id) {
     if let Some(app) = app().as_mut() {
         app.show_about();
+    }
+    open_window(view, selector, sender);
+}
+
+extern "C" fn show_settings(view: Id, selector: Sel, sender: Id) {
+    if let Some(app) = app().as_mut() {
+        app.show_settings();
     }
     open_window(view, selector, sender);
 }
@@ -511,20 +657,26 @@ extern "C" fn open_website(_: Id, _: Sel, _: Id) {
 /// Builds the menu of the menu bar item each time it opens.
 extern "C" fn fill_status_menu(view: Id, _: Sel, menu: Id) {
     const LISTED: usize = 5;
-    let busiest = app().as_ref().map(|app| app.busiest(LISTED)).unwrap_or_default();
+    let state = app().as_ref().map(|app| (app.texts(), app.busiest(LISTED), app.limit_summary()));
+    let Some((texts, busiest, limit)) = state else { return };
     // SAFETY: `menu` is the live menu that is about to open.
     unsafe { send!(menu, c"removeAllItems"; ()) };
-    let heading =
-        if busiest.is_empty() { "Nothing uses the network right now" } else { "Using the network now" };
+    let heading = if busiest.is_empty() { texts.nothing_uses_network } else { texts.using_network_now };
     add_item(menu, heading, None, "");
     let open = Some(c"openWindow:");
+    let settings = Some(c"showSettings:");
     let mut items: Vec<Id> = busiest.iter().map(|app| add_item(menu, app, open, "")).collect();
     add_separator(menu);
-    items.push(add_item(menu, &format!("Open {TITLE}"), open, ""));
-    items.push(add_item(menu, &format!("About {TITLE}"), Some(c"showAbout:"), ""));
-    items.push(add_item(menu, &format!("{TITLE} on GitHub"), Some(c"openWebsite:"), ""));
+    if let Some(limit) = limit {
+        items.push(add_item(menu, &limit, settings, ""));
+        add_separator(menu);
+    }
+    items.push(add_item(menu, &fill(texts.open, &[TITLE]), open, ""));
+    items.push(add_item(menu, &format!("{}…", texts.settings), settings, ","));
+    items.push(add_item(menu, &fill(texts.about, &[TITLE]), Some(c"showAbout:"), ""));
+    items.push(add_item(menu, &fill(texts.on_github, &[TITLE]), Some(c"openWebsite:"), ""));
     add_separator(menu);
-    add_item(menu, &format!("Quit {TITLE}"), Some(c"terminate:"), "q");
+    add_item(menu, &fill(texts.quit, &[TITLE]), Some(c"terminate:"), "q");
     for item in items {
         // SAFETY: `item` was just created and `view` implements its action.
         unsafe { send!(item, c"setTarget:", view => Id; ()) };
@@ -546,6 +698,7 @@ fn dispatch(view: Id, event: Event) {
         Response::Nothing => {}
         Response::OpenWebsite => open_website(view, null(), null_mut()),
         Response::Redraw | Response::RequestAccess => redraw(view),
+        Response::SettingsChanged => apply_settings(),
     }
 }
 

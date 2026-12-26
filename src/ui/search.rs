@@ -1,14 +1,19 @@
 //! Finds apps and connections by what the user types.
 //!
 //! Every word has to match somewhere: in the app's name, in what started it, or
-//! in one of its connections (network, country, AS number, address or port).
+//! in one of its connections (site, network, country, AS number, address or port).
 
 use crate::geo;
-use crate::model::{AppId, AppTraffic, Remote};
+use crate::i18n::Language;
+use crate::model::{AppId, AppTraffic, Connection, Remote};
 
 /// The words of a query, ready to compare.
 #[derive(Debug)]
-pub struct Search(Vec<String>);
+pub struct Search {
+    words: Vec<String>,
+    /// Countries are found by their name in this language and in English.
+    language: Language,
+}
 
 /// Why an app is in the results.
 #[derive(Debug, PartialEq)]
@@ -19,18 +24,18 @@ pub enum Match {
 }
 
 impl Search {
-    pub fn new(query: &str) -> Self {
-        Self(fold(query).split_whitespace().map(str::to_owned).collect())
+    pub fn new(query: &str, language: Language) -> Self {
+        Self { words: fold(query).split_whitespace().map(str::to_owned).collect(), language }
     }
 
     pub fn app(&self, id: &AppId, app: &AppTraffic) -> Option<Match> {
         let name = fold(&id.to_string());
-        let rest: Vec<_> = self.0.iter().filter(|word| !contains(&name, word)).collect();
+        let rest: Vec<_> = self.words.iter().filter(|word| !contains(&name, word)).collect();
         if rest.is_empty() {
             return Some(Match::Name);
         }
-        let found = app.connections.iter().filter(|(remote, _)| {
-            let text = connection_text(**remote);
+        let found = app.connections.iter().filter(|(remote, connection)| {
+            let text = self.connection_text(**remote, connection);
             rest.iter().all(|word| contains(&text, word))
         });
         let (remote, _) = found.max_by_key(|(remote, connection)| (connection.total.sum(), **remote))?;
@@ -38,18 +43,23 @@ impl Search {
         Some(Match::Connection(*remote, words.join(" ")))
     }
 
-    pub fn connection(&self, remote: Option<Remote>) -> bool {
-        self.0.is_empty() || {
-            let text = connection_text(remote);
-            self.0.iter().all(|word| contains(&text, word))
+    pub fn connection(&self, remote: Option<Remote>, connection: &Connection) -> bool {
+        self.words.is_empty() || {
+            let text = self.connection_text(remote, connection);
+            self.words.iter().all(|word| contains(&text, word))
         }
     }
-}
 
-fn connection_text(remote: Option<Remote>) -> String {
-    let Some(remote) = remote else { return "unknown address".into() };
-    let code = geo::place(remote.address).country.map_or("", |country| country.code());
-    fold(&format!("{} {code} {remote}", geo::describe(remote.address)))
+    fn connection_text(&self, remote: Option<Remote>, connection: &Connection) -> String {
+        let texts = self.language.texts();
+        let Some(remote) = remote else { return fold(texts.unknown_address) };
+        let country = geo::place(remote.address).country;
+        let code = country.map_or("", |country| country.code());
+        let local = if geo::is_local(remote.address) { texts.local_network } else { "" };
+        let country = country.map_or(local, |country| country.name(self.language));
+        let site = connection.site.as_deref().unwrap_or_default();
+        fold(&format!("{site} {} {country} {code} {remote}", geo::describe(remote.address)))
+    }
 }
 
 /// Short words only match the start of a word, so that "us" finds the United
@@ -102,7 +112,10 @@ mod tests {
         for address in ["1.1.1.1", "193.140.0.1", "192.168.1.20"] {
             app.connections.insert(remote(address), Connection::default());
         }
-        Search::new(query).app(&id, &app)
+        let mut named = Connection::default();
+        named.site = Some("dns.example".into());
+        app.connections.insert(remote("9.9.9.9"), named);
+        Search::new(query, Language::Turkish).app(&id, &app)
     }
 
     #[test]
@@ -121,7 +134,11 @@ mod tests {
         assert_eq!(find("1.1.1.1"), cloudflare("1.1.1.1"));
         assert_eq!(find("turkiye"), Some(Match::Connection(remote("193.140.0.1"), "turkiye".into())));
         assert_eq!(find("TR"), Some(Match::Connection(remote("193.140.0.1"), "tr".into())));
+        for query in ["united", "amerika"] {
+            assert!(matches!(find(query), Some(Match::Connection(..))), "{query}");
+        }
         assert_eq!(find("local"), Some(Match::Connection(remote("192.168.1.20"), "local".into())));
+        assert_eq!(find("dns.example"), Some(Match::Connection(remote("9.9.9.9"), "dns.example".into())));
         // Both words have to fit the same connection.
         assert_eq!(find("cloudflare turkiye"), None);
     }

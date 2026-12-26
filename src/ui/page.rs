@@ -1,0 +1,475 @@
+//! The settings.
+//!
+//! `Page::new` places every control once. Drawing and clicking both use the
+//! result, so what is seen is what can be clicked.
+
+use super::layout::Layout;
+use super::view::{Frame, bold};
+use crate::geo::Country;
+use crate::gfx::{Align, Canvas, Rect};
+use crate::i18n::{Language, Texts, fill};
+use crate::quota::{Date, Limit, Renewal};
+use crate::settings::{Appearance, INTERVALS, SPANS, Settings, TEXT_SIZES};
+use crate::units::Format;
+
+/// What a click on a control does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    ListLanguages,
+    Language(Option<Language>),
+    Appearance(Appearance),
+    TextSize(u32),
+    OpenAtLogin(bool),
+    KeepRunning(bool),
+    MenuBarSpeeds(bool),
+    Interval(u32),
+    Span(u32),
+    Bits(bool),
+    SiteNames(bool),
+    UseLimit(bool),
+    Edit(Amount),
+    Renewal(Renewal),
+    ResetTotals,
+    RestoreDefaults,
+}
+
+/// Amounts of data that can be typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Amount {
+    Limit,
+    Used,
+}
+
+/// Everything the page shows.
+pub struct State<'a> {
+    pub settings: &'a Settings,
+    pub texts: &'static Texts,
+    pub units: Format,
+    /// Languages that can be drawn here.
+    pub languages: &'a [Language],
+    pub system_language: Language,
+    pub listing_languages: bool,
+    pub editing: Option<(Amount, &'a str)>,
+    /// `None` when the system does not support it.
+    pub open_at_login: Option<bool>,
+    pub has_status_item: bool,
+    pub used: u64,
+    pub renews_on: Option<Date>,
+}
+
+enum Shape {
+    Card,
+    Line,
+    Title(String),
+    Label(String),
+    Help(String),
+    /// Behind the segments of a choice.
+    Track,
+    Segment(String, bool),
+    Toggle(bool),
+    Button(String),
+    Field(String, bool),
+    Language(Option<Country>, String, bool),
+    /// Opens and closes the list of languages.
+    Picker(Option<Country>, String, bool),
+}
+
+struct Part {
+    area: Rect,
+    shape: Shape,
+    action: Option<Action>,
+}
+
+pub struct Page {
+    parts: Vec<Part>,
+    /// Of everything, including what does not fit into the window.
+    pub height: f32,
+}
+
+const CONTROL: f32 = 28.0;
+const PADDING: f32 = 16.0;
+const TEXT: f32 = 13.0;
+const SMALL: f32 = 11.5;
+const FLAG: (f32, f32) = (22.0, 14.0);
+
+impl Page {
+    pub fn new(canvas: &Canvas, layout: &Layout, state: &State<'_>) -> Self {
+        let (settings, texts) = (state.settings, state.texts);
+        let width = (layout.width - 40.0).min(640.0);
+        let left = (layout.width - width) / 2.0;
+        let mut page = Builder { canvas, left, width, y: layout.page().y, card: 0, parts: Vec::new() };
+
+        page.open_card(texts.general);
+        page.languages(state);
+        page.choice(
+            texts.appearance,
+            None,
+            Appearance::ALL,
+            settings.appearance,
+            Action::Appearance,
+            |choice| {
+                match choice {
+                    Appearance::System => texts.system,
+                    Appearance::Light => texts.light,
+                    Appearance::Dark => texts.dark,
+                }
+                .to_owned()
+            },
+        );
+        page.choice(texts.text_size, None, TEXT_SIZES, settings.text_size, Action::TextSize, |size| {
+            let names = [texts.normal, texts.large, texts.larger];
+            TEXT_SIZES
+                .iter()
+                .zip(names)
+                .find(|(other, _)| **other == size)
+                .map_or("", |(_, name)| name)
+                .into()
+        });
+        if let Some(on) = state.open_at_login {
+            page.toggle(texts.open_at_login, None, on, Action::OpenAtLogin(!on));
+        }
+        if state.has_status_item {
+            let choices = [true, false];
+            page.choice(
+                texts.when_window_closes,
+                None,
+                choices,
+                settings.keep_running,
+                Action::KeepRunning,
+                |keep| if keep { texts.keep_running } else { texts.quit_app }.to_owned(),
+            );
+        }
+        if state.has_status_item && cfg!(target_os = "macos") {
+            let on = settings.menu_bar_speeds;
+            page.toggle(texts.menu_bar_speeds, None, on, Action::MenuBarSpeeds(!on));
+        }
+        page.close_card();
+
+        page.open_card(texts.measurement);
+        let help = Some(texts.update_every_help);
+        page.choice(texts.update_every, help, INTERVALS, settings.interval, Action::Interval, |interval| {
+            let seconds = (f64::from(interval) / 1000.0).to_string();
+            fill(texts.seconds, &[&state.units.number(&seconds)])
+        });
+        page.choice(texts.chart_shows, None, SPANS, settings.span, Action::Span, |minutes| {
+            fill(texts.minutes, &[&minutes.to_string()])
+        });
+        page.choice(texts.speed_unit, None, [false, true], settings.bits, Action::Bits, |bits| {
+            // The unit alone, as it appears next to a speed.
+            let example = Format { bits, ..state.units }.rate(5e6);
+            example.split_once(' ').map_or("", |(_, unit)| unit).to_owned()
+        });
+        let on = settings.site_names;
+        page.toggle(texts.site_names, Some(texts.site_names_help), on, Action::SiteNames(!on));
+        page.close_card();
+
+        page.open_card(texts.data_limit);
+        let on = settings.limit.is_some();
+        page.toggle(texts.use_data_limit, Some(texts.data_limit_help), on, Action::UseLimit(!on));
+        if let Some(limit) = settings.limit {
+            page.limit(state, limit);
+        }
+        page.close_card();
+
+        page.buttons(&[
+            (texts.reset_totals, Action::ResetTotals),
+            (texts.restore_defaults, Action::RestoreDefaults),
+        ]);
+        Self { height: page.y + 16.0 - layout.page().y, parts: page.parts }
+    }
+
+    /// What is at a point, which must be inside the visible part of the page.
+    pub fn action_at(&self, (x, y): (f32, f32), scroll: f32) -> Option<Action> {
+        let hit =
+            self.parts.iter().rev().find(|part| part.action.is_some() && part.area.contains((x, y + scroll)));
+        hit?.action
+    }
+
+    #[cfg(test)]
+    pub fn area_of(&self, action: Action) -> Option<Rect> {
+        self.parts.iter().find(|part| part.action == Some(action)).map(|part| part.area)
+    }
+
+    /// Actions of all controls.
+    #[cfg(test)]
+    pub fn actions(&self) -> Vec<Action> {
+        self.parts.iter().filter_map(|part| part.action).collect()
+    }
+}
+
+struct Builder<'a> {
+    canvas: &'a Canvas,
+    left: f32,
+    width: f32,
+    y: f32,
+    /// Index of the open card, whose height is not known yet.
+    card: usize,
+    parts: Vec<Part>,
+}
+
+impl Builder<'_> {
+    fn add(&mut self, area: Rect, shape: Shape, action: Option<Action>) {
+        self.parts.push(Part { area, shape, action });
+    }
+
+    fn open_card(&mut self, title: &str) {
+        let title = Shape::Title(title.to_owned());
+        self.add(Rect::new(self.left + PADDING, self.y + 8.0, self.width, 24.0), title, None);
+        self.y += 36.0;
+        self.card = self.parts.len();
+        self.add(Rect::new(self.left, self.y, self.width, 0.0), Shape::Card, None);
+    }
+
+    fn close_card(&mut self) {
+        let card = &mut self.parts[self.card].area;
+        card.h = self.y - card.y;
+        self.y += 10.0;
+    }
+
+    /// A line of the card, with room for a control at its end or, when the text
+    /// is too long for that, below the text.
+    fn row(&mut self, label: &str, help: Option<&str>, control: f32) -> Rect {
+        let (x, inner) = (self.left + PADDING, self.width - 2.0 * PADDING);
+        if self.parts.len() > self.card + 1 {
+            self.add(Rect::new(x, self.y, inner, 1.0), Shape::Line, None);
+        }
+        let below = self.canvas.text_width(label, TEXT) + 16.0 + control > inner;
+        self.add(Rect::new(x, self.y, inner, 44.0), Shape::Label(label.to_owned()), None);
+        let area = if below {
+            self.y += 36.0;
+            Rect::new(x, self.y, control.min(inner), CONTROL)
+        } else {
+            Rect::new(x + inner - control, self.y + 8.0, control, CONTROL)
+        };
+        self.y = area.bottom() + if below { 10.0 } else { 8.0 };
+        if let Some(help) = help {
+            self.y -= 4.0;
+            for line in self.canvas.wrap(help, SMALL, inner) {
+                self.add(Rect::new(x, self.y, inner, 16.0), Shape::Help(line), None);
+                self.y += 16.0;
+            }
+            self.y += 10.0;
+        }
+        area
+    }
+
+    fn toggle(&mut self, label: &str, help: Option<&str>, on: bool, action: Action) {
+        let area = self.row(label, help, 42.0);
+        self.add(Rect::new(area.x, area.y + 2.0, area.w, 24.0), Shape::Toggle(on), Some(action));
+    }
+
+    fn choice<T: Copy + PartialEq, const N: usize>(
+        &mut self,
+        label: &str,
+        help: Option<&str>,
+        choices: [T; N],
+        chosen: T,
+        action: fn(T) -> Action,
+        name: impl Fn(T) -> String,
+    ) {
+        let names = choices.map(name);
+        let widths = names.each_ref().map(|name| (self.canvas.text_width(name, 12.0) + 24.0).max(44.0));
+        let area = self.row(label, help, widths.iter().sum());
+        self.add(area, Shape::Track, None);
+        let mut x = area.x;
+        for ((choice, name), width) in choices.into_iter().zip(names).zip(widths) {
+            let segment = Rect::new(x, area.y, width, area.h);
+            self.add(segment, Shape::Segment(name, choice == chosen), Some(action(choice)));
+            x += width;
+        }
+    }
+
+    fn languages(&mut self, state: &State<'_>) {
+        let flag = |language: Language| Country::by_code(language.flag());
+        let system = format!("{} ({})", state.texts.same_as_system, state.system_language.name());
+        let current = state.settings.language;
+        let shown = current.map_or_else(|| system.clone(), |language| language.name().to_owned());
+        let width = self.canvas.text_width(&shown, 12.0) + 72.0;
+        let area = self.row(state.texts.language, None, width);
+        let shown_flag = flag(current.unwrap_or(state.system_language));
+        let picker = Shape::Picker(shown_flag, shown, state.listing_languages);
+        self.add(area, picker, Some(Action::ListLanguages));
+        if !state.listing_languages {
+            return;
+        }
+        const HEIGHT: f32 = 34.0;
+        let inner = self.width - 2.0 * PADDING;
+        let columns = (inner / 160.0).floor().max(1.0);
+        let x = self.left + PADDING;
+        let all = Rect::new(x, self.y, inner, HEIGHT);
+        let system = Shape::Language(flag(state.system_language), system, current.is_none());
+        self.add(all, system, Some(Action::Language(None)));
+        self.y += HEIGHT;
+        for line in state.languages.chunks(columns as usize) {
+            for (column, language) in line.iter().enumerate() {
+                let width = inner / columns;
+                let area = Rect::new(x + column as f32 * width, self.y, width, HEIGHT);
+                let shape =
+                    Shape::Language(flag(*language), language.name().to_owned(), current == Some(*language));
+                self.add(area, shape, Some(Action::Language(Some(*language))));
+            }
+            self.y += HEIGHT;
+        }
+        self.y += 8.0;
+    }
+
+    fn limit(&mut self, state: &State<'_>, limit: Limit) {
+        let texts = state.texts;
+        self.amount(state, texts.limit, None, Amount::Limit, limit.bytes);
+        let day = if let Renewal::Monthly(day) = limit.renewal { day } else { 1 };
+        let choices = [Renewal::Never, Renewal::Daily, Renewal::Monthly(day)];
+        self.choice(texts.renews, None, choices, limit.renewal, Action::Renewal, |renewal| {
+            match renewal {
+                Renewal::Never => texts.never,
+                Renewal::Daily => texts.daily,
+                Renewal::Monthly(_) => texts.monthly,
+            }
+            .to_owned()
+        });
+        if limit.renewal == Renewal::Monthly(day) {
+            const NUMBER: f32 = 40.0;
+            let area = self.row(texts.on_day, None, 2.0 * CONTROL + NUMBER);
+            let before = if day == 1 { 31 } else { day - 1 };
+            let steps = [(0.0, "–", before), (CONTROL + NUMBER, "+", day % 31 + 1)];
+            for (x, sign, day) in steps {
+                let button = Rect::new(area.x + x, area.y, CONTROL, CONTROL);
+                self.add(button, Shape::Button(sign.into()), Some(Action::Renewal(Renewal::Monthly(day))));
+            }
+            let number = Rect::new(area.x + CONTROL, area.y, NUMBER, CONTROL);
+            self.add(number, Shape::Segment(day.to_string(), false), None);
+        }
+        let help = state.renews_on.map(|date| fill(texts.renews_on, &[&date.to_string()]));
+        self.amount(state, texts.used_so_far, help.as_deref(), Amount::Used, state.used);
+    }
+
+    fn amount(&mut self, state: &State<'_>, label: &str, help: Option<&str>, amount: Amount, bytes: u64) {
+        let area = self.row(label, help, 110.0);
+        let typed = state.editing.filter(|(editing, _)| *editing == amount);
+        let text = typed.map_or_else(|| state.units.bytes(bytes as f64), |(_, text)| text.to_owned());
+        self.add(area, Shape::Field(text, typed.is_some()), Some(Action::Edit(amount)));
+    }
+
+    /// Next to each other, or below each other when they are too long.
+    fn buttons(&mut self, buttons: &[(&str, Action)]) {
+        let mut x = self.left;
+        self.y += 8.0;
+        for (label, action) in buttons {
+            let width = self.canvas.text_width(label, 12.0) + 28.0;
+            if x > self.left && x + width > self.left + self.width {
+                (x, self.y) = (self.left, self.y + CONTROL + 8.0);
+            }
+            let area = Rect::new(x, self.y, width, CONTROL);
+            self.add(area, Shape::Button((*label).to_owned()), Some(*action));
+            x += width + 10.0;
+        }
+        self.y += CONTROL;
+    }
+}
+
+impl Frame<'_> {
+    /// The row above the settings, which leads back.
+    pub fn page_toolbar(&mut self, done: &str) {
+        let (t, button) = (self.theme, self.layout.done_button(self.button_width(done)));
+        let y = button.y + button.h / 2.0;
+        let x = self.layout.tab(0).x + 4.0;
+        self.label(self.texts.settings, (x, y), bold(16.0), t.text, Align::Left);
+        let hover = if self.hovers(button) { 0.85 } else { 1.0 };
+        self.canvas.rounded_rect(button, button.h / 2.0, t.accent, hover);
+        self.label(done, (button.x + button.w / 2.0, y), 12.0, t.on_accent, Align::Center);
+    }
+
+    pub fn page(&mut self, page: &Page, scroll: f32) {
+        let area = self.layout.page();
+        self.canvas.clip(area);
+        for part in &page.parts {
+            let shown = Rect { y: part.area.y - scroll, ..part.area };
+            if shown.bottom() >= area.y && shown.y <= area.bottom() {
+                let hovered = part.action.is_some() && self.hovers(shown) && self.hovers(area);
+                self.part(shown, &part.shape, hovered);
+            }
+        }
+        self.canvas.clip_none();
+        let max = (page.height - area.h).max(0.0);
+        self.scrollbar(Rect::new(area.x, area.y, area.w - 9.0, area.h), max, scroll);
+    }
+
+    fn part(&mut self, area: Rect, shape: &Shape, hovered: bool) {
+        let t = self.theme;
+        let (middle, y) = (area.x + area.w / 2.0, area.y + area.h / 2.0);
+        match shape {
+            Shape::Card => self.canvas.rounded_rect(area, 14.0, t.sheet, 1.0),
+            Shape::Line => self.canvas.rect(area, t.grid, 0.6),
+            Shape::Title(text) => self.label(text, (area.x, y), bold(TEXT), t.text, Align::Left),
+            Shape::Label(text) => self.label(text, (area.x, y), TEXT, t.text, Align::Left),
+            Shape::Help(text) => self.label(text, (area.x, y), SMALL, t.muted, Align::Left),
+            Shape::Track => self.canvas.rounded_rect(area, area.h / 2.0, t.raised, 1.0),
+            Shape::Segment(text, chosen) => {
+                if *chosen {
+                    let inner = Rect::new(area.x + 2.0, area.y + 2.0, area.w - 4.0, area.h - 4.0);
+                    self.canvas.rounded_rect(inner, inner.h / 2.0, t.accent, 1.0);
+                }
+                let color = match (chosen, hovered) {
+                    (true, _) => t.on_accent,
+                    (false, true) => t.text,
+                    (false, false) => t.muted,
+                };
+                self.label(text, (middle, y), 12.0, color, Align::Center);
+            }
+            Shape::Toggle(on) => {
+                self.canvas.rounded_rect(area, area.h / 2.0, if *on { t.accent } else { t.neutral }, 1.0);
+                let knob = if *on { area.right() - area.h / 2.0 } else { area.x + area.h / 2.0 };
+                self.canvas.circle((knob, y), area.h / 2.0 - 3.0, 0xffffff);
+            }
+            Shape::Button(text) => self.button(area, text),
+            Shape::Field(text, active) => {
+                if *active {
+                    let ring = Rect::new(area.x - 1.5, area.y - 1.5, area.w + 3.0, area.h + 3.0);
+                    self.canvas.rounded_rect(ring, 9.5, t.accent, 1.0);
+                }
+                let fill = match (active, hovered) {
+                    (true, _) => t.sheet,
+                    (false, true) => t.grid,
+                    (false, false) => t.raised,
+                };
+                self.canvas.rounded_rect(area, 8.0, fill, 1.0);
+                self.label(text, (area.x + 10.0, y), TEXT, t.text, Align::Left);
+                if *active {
+                    let x = area.x + 10.5 + self.canvas.text_width(text, TEXT);
+                    self.canvas.rect(Rect::new(x, y - 8.0, 1.5, 16.0), t.accent, 1.0);
+                }
+            }
+            Shape::Language(country, text, chosen) => {
+                if *chosen || hovered {
+                    let inner = Rect::new(area.x, area.y + 1.0, area.w - 4.0, area.h - 2.0);
+                    self.canvas.rounded_rect(inner, 9.0, t.raised, 1.0);
+                }
+                self.flag(*country, (area.x + 9.0, y));
+                let room = area.w - 70.0;
+                let text = self.canvas.elide(text, TEXT, room);
+                self.label(&text, (area.x + 40.0, y), TEXT, t.text, Align::Left);
+                if *chosen {
+                    let x = area.right() - 22.0;
+                    self.canvas.polyline(
+                        &[(x - 4.5, y), (x - 1.0, y + 3.5), (x + 5.0, y - 4.0)],
+                        1.8,
+                        t.accent,
+                    );
+                }
+            }
+            Shape::Picker(country, text, open) => {
+                let fill = if hovered { t.grid } else { t.raised };
+                self.canvas.rounded_rect(area, area.h / 2.0, fill, 1.0);
+                self.flag(*country, (area.x + 12.0, y));
+                self.label(text, (area.x + 42.0, y), 12.0, t.text, Align::Left);
+                let (x, tip) = (area.right() - 17.0, if *open { -2.0 } else { 2.0 });
+                self.canvas.polyline(&[(x - 4.0, y - tip), (x, y + tip), (x + 4.0, y - tip)], 1.6, t.muted);
+            }
+        }
+    }
+
+    fn flag(&mut self, country: Option<Country>, (x, y): (f32, f32)) {
+        if let Some(country) = country {
+            self.canvas.image(Rect::new(x, y - FLAG.1 / 2.0, FLAG.0, FLAG.1), &country.flag());
+        }
+    }
+}

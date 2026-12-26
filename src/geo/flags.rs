@@ -1,13 +1,18 @@
-//! Country names and flags from `data/flags.bin`.
+//! Country names and flags from `data/flags.bin` and `data/countries.bin`.
 //!
-//! The file starts with the number of countries. An entry has the code, a name
+//! `countries.bin` has the names in the other languages of the window: for each
+//! language all countries in the same order, each name with its length in front.
+//! `flags.bin` starts with the number of countries. An entry has the code, a name
 //! with its length in front, 32 colors (red, green, blue, opacity) and the
 //! length of the image, in which every byte repeats a color 1 to 8 times.
 
 use crate::gfx::Image;
+use crate::i18n::Language;
 use std::sync::LazyLock;
 
 static DATA: &[u8] = include_bytes!("../../data/flags.bin");
+static NAMES: &[u8] = include_bytes!("../../data/countries.bin");
+static TRANSLATED: LazyLock<Vec<&str>> = LazyLock::new(|| read_names(NAMES));
 static COUNTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| read(DATA).unwrap_or_default());
 
 /// Width and height of the images in pixels. Narrower flags are centered.
@@ -25,6 +30,11 @@ struct Entry {
 pub struct Country(usize);
 
 impl Country {
+    /// By code.
+    pub fn all() -> impl Iterator<Item = Self> {
+        (0..COUNTRIES.len()).map(Self)
+    }
+
     pub fn by_code(code: [u8; 2]) -> Option<Self> {
         COUNTRIES.binary_search_by_key(&code.as_slice(), |entry| entry.code.as_bytes()).ok().map(Self)
     }
@@ -34,8 +44,11 @@ impl Country {
         COUNTRIES[self.0].code
     }
 
-    pub fn name(self) -> &'static str {
-        COUNTRIES[self.0].name
+    pub fn name(self, language: Language) -> &'static str {
+        // English is the first language and comes with the flags.
+        let index = Language::ALL.iter().position(|other| *other == language).unwrap_or(0);
+        let translated = index.checked_sub(1).and_then(|i| TRANSLATED.get(i * COUNTRIES.len() + self.0));
+        translated.copied().unwrap_or(COUNTRIES[self.0].name)
     }
 
     pub fn flag(self) -> Image {
@@ -54,6 +67,17 @@ impl std::fmt::Debug for Country {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.code())
     }
+}
+
+fn read_names(mut data: &'static [u8]) -> Vec<&'static str> {
+    let mut names = Vec::new();
+    while let Some((len, rest)) = data.split_first()
+        && let Some((name, rest)) = rest.split_at_checked(usize::from(*len))
+    {
+        names.push(std::str::from_utf8(name).unwrap_or_default());
+        data = rest;
+    }
+    names
 }
 
 fn read(data: &'static [u8]) -> Option<Vec<Entry>> {
@@ -88,6 +112,16 @@ mod tests {
             let pixels: usize = entry.runs.iter().map(|run| usize::from(run & 7) + 1).sum();
             assert_eq!(pixels, FLAG_SIZE.0 * FLAG_SIZE.1, "{}", entry.name);
         }
+    }
+
+    #[test]
+    fn countries_have_a_name_in_every_language() {
+        assert_eq!(TRANSLATED.len(), COUNTRIES.len() * (Language::ALL.len() - 1));
+        assert!(TRANSLATED.iter().all(|name| !name.is_empty()));
+        let name = |code: &[u8; 2], language| Country::by_code(*code).unwrap().name(language);
+        assert_eq!(name(b"DE", Language::Turkish), "Almanya");
+        assert_eq!(name(b"JP", Language::Japanese), "日本");
+        assert_eq!(name(b"TR", Language::English), "Türkiye");
     }
 
     #[test]
