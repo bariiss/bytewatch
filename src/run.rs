@@ -5,8 +5,9 @@ use crate::geo;
 use crate::model::{Quality, Reading, Traffic};
 use crate::{platform, units};
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
@@ -53,16 +54,32 @@ pub fn run(command: &[OsString]) -> i32 {
 }
 
 fn start(program: &OsString, arguments: &[OsString]) -> io::Result<Child> {
-    let spawn = |program: &OsString| Command::new(program).args(arguments).spawn();
-    match spawn(program) {
-        // Tools such as npm are batch files on Windows.
-        Err(error) if cfg!(windows) && error.kind() == io::ErrorKind::NotFound => {
-            let mut batch = program.clone();
-            batch.push(".cmd");
-            spawn(&batch).map_err(|_| error)
-        }
-        result => result,
-    }
+    let search = cfg!(windows) && Path::new(program).components().count() == 1;
+    let program = if search {
+        let folders = std::env::var_os("PATH").unwrap_or_default();
+        find(program, std::env::split_paths(&folders)).ok_or(io::ErrorKind::NotFound)?
+    } else {
+        program.into()
+    };
+    Command::new(program).args(arguments).spawn()
+}
+
+/// Looks for a program the way a terminal does. Windows itself would first try
+/// the folder of Bytewatch, which may be a download folder where anything can
+/// lie, and would not find batch files such as npm.
+fn find(program: &OsStr, folders: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    let endings = ["", ".exe", ".com", ".cmd", ".bat"];
+    let has_ending = Path::new(program).extension().is_some_and(|extension| {
+        endings.iter().any(|e| e.strip_prefix('.').is_some_and(|e| extension.eq_ignore_ascii_case(e)))
+    });
+    let endings = if has_ending { &endings[..1] } else { &endings[1..] };
+    folders.filter(|folder| folder.is_absolute()).find_map(|folder| {
+        endings.iter().find_map(|ending| {
+            let mut name = program.to_owned();
+            name.push(ending);
+            Some(folder.join(name)).filter(|path| path.is_file())
+        })
+    })
 }
 
 fn exit_code(status: ExitStatus) -> i32 {
@@ -159,6 +176,25 @@ impl Used {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_come_from_the_search_path_only() {
+        let root = std::env::temp_dir().join(format!("bytewatch-find-{}", std::process::id()));
+        let (first, second) = (root.join("first"), root.join("second"));
+        for (folder, file) in [(&first, "npm.cmd"), (&second, "npm.exe"), (&second, "node.exe")] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join(file), "").unwrap();
+        }
+        let find = |name: &str| {
+            find(OsStr::new(name), ["".into(), ".".into(), first.clone(), second.clone()].into_iter())
+        };
+        assert_eq!(find("npm"), Some(first.join("npm.cmd")));
+        assert_eq!(find("npm.exe"), Some(second.join("npm.exe")));
+        assert_eq!(find("node"), Some(second.join("node.exe")));
+        // Exists in the current folder, which is not part of the search path.
+        assert_eq!(find("Cargo.toml"), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     use crate::model::{Owner, Protocol, Quality, Remote, Usage};
     use std::sync::Arc;
 

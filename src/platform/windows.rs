@@ -167,6 +167,8 @@ const _: () = {
 
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn GetShellWindow() -> Handle;
+    fn GetWindowThreadProcessId(window: Handle, process: *mut u32) -> u32;
     fn SetProcessDpiAwarenessContext(context: isize) -> i32;
     fn LoadCursorW(instance: Handle, name: usize) -> Handle;
     fn RegisterClassW(class: *const WindowClass) -> u16;
@@ -283,6 +285,7 @@ unsafe extern "system" {
 
 #[link(name = "shell32")]
 unsafe extern "system" {
+    fn IsUserAnAdmin() -> i32;
     fn ShellExecuteW(
         window: Handle,
         verb: *const u16,
@@ -296,6 +299,26 @@ unsafe extern "system" {
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
+    fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+    fn DuplicateTokenEx(
+        token: Handle,
+        access: u32,
+        attributes: *const c_void,
+        level: i32,
+        kind: i32,
+        copy: *mut Handle,
+    ) -> i32;
+    fn CreateProcessWithTokenW(
+        token: Handle,
+        logon: u32,
+        program: *const u16,
+        command: *mut u16,
+        flags: u32,
+        environment: *const c_void,
+        folder: *const u16,
+        startup: *const StartupInfo,
+        started: *mut ProcessInformation,
+    ) -> i32;
     fn RegGetValueW(
         key: isize,
         path: *const u16,
@@ -309,6 +332,8 @@ unsafe extern "system" {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, process: u32) -> Handle;
+    fn CloseHandle(handle: Handle) -> i32;
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn AttachConsole(process: u32) -> i32;
     fn SetDefaultDllDirectories(flags: u32) -> i32;
@@ -650,9 +675,115 @@ fn show_menu(window: Handle) {
 }
 
 fn open_website(window: Handle) {
+    // SAFETY: no arguments.
+    if unsafe { IsUserAnAdmin() } != 0 {
+        // Never start a browser with administrator rights. If this fails, the
+        // address can still be read in the window.
+        let _ = open_as_desktop_user(WEBSITE);
+        return;
+    }
     let (verb, address) = (wide("open"), wide(WEBSITE));
     // SAFETY: all strings are NUL-terminated and outlive the call.
     unsafe { ShellExecuteW(window, verb.as_ptr(), address.as_ptr(), null(), null(), SHOW_NORMAL) };
+}
+
+/// Opens an address with the rights of the desktop instead of our own.
+fn open_as_desktop_user(address: &str) -> Option<()> {
+    const QUERY_INFORMATION: u32 = 0x400;
+    const DUPLICATE: u32 = 0x2;
+    /// Query, duplicate, assign, and adjust the defaults and the session
+    const START_PROCESS: u32 = 0x18b;
+    const IMPERSONATION: i32 = 2;
+    const PRIMARY: i32 = 1;
+    let explorer = std::path::PathBuf::from(std::env::var_os("SystemRoot")?).join("explorer.exe");
+    let explorer = explorer.to_str()?;
+    let mut command = wide(&format!("\"{explorer}\" \"{address}\""));
+    let explorer = wide(explorer);
+    let startup = StartupInfo { size: size_of::<StartupInfo>() as u32, ..StartupInfo::default() };
+    let mut started = ProcessInformation::default();
+    // SAFETY: every pointer refers to a live local value of the documented type,
+    // the strings are NUL-terminated, and `Owned` closes each handle once.
+    unsafe {
+        let mut shell = 0;
+        GetWindowThreadProcessId(GetShellWindow(), &mut shell);
+        let process = Owned::new(OpenProcess(QUERY_INFORMATION, 0, shell))?;
+        let mut token = null_mut();
+        OpenProcessToken(process.0, DUPLICATE, &mut token);
+        let token = Owned::new(token)?;
+        let mut copy = null_mut();
+        DuplicateTokenEx(token.0, START_PROCESS, null(), IMPERSONATION, PRIMARY, &mut copy);
+        let copy = Owned::new(copy)?;
+        let done = CreateProcessWithTokenW(
+            copy.0,
+            0,
+            explorer.as_ptr(),
+            command.as_mut_ptr(),
+            0,
+            null(),
+            null(),
+            &startup,
+            &mut started,
+        );
+        if done == 0 {
+            return None;
+        }
+    }
+    drop((Owned::new(started.process), Owned::new(started.thread)));
+    Some(())
+}
+
+/// A kernel handle that is closed when it goes out of scope.
+struct Owned(Handle);
+
+impl Owned {
+    fn new(handle: Handle) -> Option<Self> {
+        (!handle.is_null()).then_some(Self(handle))
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: the handle is open and belongs to this value alone.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// `STARTUPINFOW`
+#[repr(C)]
+struct StartupInfo {
+    size: u32,
+    names: [*mut u16; 3],
+    position_and_flags: [u32; 8],
+    show_and_reserved: [u16; 2],
+    reserved: *mut u8,
+    streams: [Handle; 3],
+}
+
+impl Default for StartupInfo {
+    fn default() -> Self {
+        Self {
+            size: 0,
+            names: [null_mut(); 3],
+            position_and_flags: [0; 8],
+            show_and_reserved: [0; 2],
+            reserved: null_mut(),
+            streams: [null_mut(); 3],
+        }
+    }
+}
+
+/// `PROCESS_INFORMATION`
+#[repr(C)]
+struct ProcessInformation {
+    process: Handle,
+    thread: Handle,
+    ids: [u32; 2],
+}
+
+impl Default for ProcessInformation {
+    fn default() -> Self {
+        Self { process: null_mut(), thread: null_mut(), ids: [0; 2] }
+    }
 }
 
 pub fn message_box(text: &str) {
