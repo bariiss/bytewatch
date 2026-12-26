@@ -221,12 +221,18 @@ fn measure(ready: &Sender<Result<(), &'static str>>, root: &Receiver<u32>) -> Us
     let _ = ready.send(Ok(()));
     let mut used = Used { complete: session.notice().is_none(), ..Used::default() };
     let Ok(id) = root.recv() else { return used };
+    let mut add_sample = || {
+        let update = session.sample();
+        used.add(&update.reading, id);
+        // The measurement can break off while the command runs.
+        used.complete &= update.notice.is_none();
+    };
     while root.recv_timeout(INTERVAL) == Err(RecvTimeoutError::Timeout) {
-        used.add(&session.sample().reading, id);
+        add_sample();
     }
     for _ in 0..2 {
         std::thread::sleep(SETTLE);
-        used.add(&session.sample().reading, id);
+        add_sample();
     }
     used
 }
