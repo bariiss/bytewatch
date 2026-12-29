@@ -43,7 +43,8 @@ jobs:
         run: |
           mkdir windows
           while read -r theme view language; do
-            cargo +stable run --quiet --release --locked --example preview -- "windows/$view-$language.png" "$theme" 880x720 "$view" "$language"
+            case "$view" in small) size=290x154 ;; *) size=880x720 ;; esac
+            cargo +stable run --quiet --release --locked --example preview -- "windows/$view-$language.png" "$theme" "$size" "$view" "$language"
           done <<EOF
           dark apps en
           light app ar
@@ -51,6 +52,10 @@ jobs:
           light quality zh
           dark limit ja
           light settings ur
+          dark alerts mr
+          light alert bn
+          dark slow ru
+          light small ar
           EOF
       - uses: actions/upload-artifact@v7
         with:

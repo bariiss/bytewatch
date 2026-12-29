@@ -14,6 +14,10 @@
 - Click an app to see where it is connected: site, country, network (ASN) and address
 - **Quality** view: latency, how much it varies and how much data was lost
 - Search by app, network, country, address or port
+- **Why is it slow?** One sentence that names the app which fills your connection
+- **Alerts** when a new app uses the internet, when an app uploads for a long time or
+  when it reaches its own daily limit
+- A **small window** that stays on top of all others
 - **Data limit**: how much of your monthly or daily data is used, and by which app
 - 16 languages, and settings for how often to measure, how it looks and more
 - The current speed in the macOS menu bar or the Windows notification area
@@ -63,6 +67,7 @@ cargo install --git https://github.com/bariiss/bytewatch
 | Point at the chart | Read the values for that second |
 | `Space` | Pause the display (measuring continues) |
 | Click the gear, or `Cmd+,` (`Ctrl+,`) | Open the [settings](#settings) |
+| Click the small window, or `Cmd+T` (`Ctrl+T`) | Switch to the [small window](#small-window) and back |
 | Click **i** | Show the version and a link to this page |
 
 On macOS and Windows, closing the window keeps the speed in the menu bar or the
@@ -70,6 +75,14 @@ notification area. Choose **Quit** there to stop Bytewatch, or let the settings
 quit it with the window.
 
 `bytewatch --text` prints the same numbers to the terminal.
+
+### Small window
+
+<img src="docs/small.png" alt="The small window: speed, a chart and the three busiest apps (sample data)" width="290">
+
+The small window shows the speed, a chart and the three busiest apps, and stays on
+top of all other windows. Drag it anywhere. The arrows, `Enter` or `Cmd+T`
+(`Ctrl+T`) lead back to the full window. Bytewatch opens the way you left it.
 
 ### Search
 
@@ -111,6 +124,25 @@ Bytewatch was closed is added when it starts again, from the counters of the
 operating system. Those do not tell apps apart, and after a restart of the
 computer they begin at zero, so let Bytewatch open at login for exact numbers.
 
+### Alerts
+
+All alerts are off until you turn them on in the settings. Bytewatch can tell you
+when
+
+- **a new app uses the internet.** For one day it learns which apps you use, and
+  after that it reports each new one. It goes by the name of the app, so this shows
+  what is going on, but does not protect against programs that hide.
+- **an app uploads for 10 minutes**, at least 3 MB each minute. Calls do not count,
+  because they receive about as much as they send.
+- **an app uses a lot within an hour**: 500 MB, 1, 2 or 5 GB.
+- **an app reaches its daily limit.** Click the app in the list, then **Set a daily
+  limit**. The limit only warns; nothing is blocked.
+
+Alerts appear in the window and as a notification of the system. macOS asks for
+your permission first. Your local network never counts. The names of the known apps
+and what apps with a limit used today are stored in one small text file, and only
+while an alert needs them.
+
 ### Settings
 
 ![The settings, with the list of languages open (sample data)](docs/settings.png)
@@ -127,13 +159,24 @@ computer they begin at zero, so let Bytewatch open at login for exact numbers.
 The translations have not been checked by native speakers yet. Corrections are
 welcome: each language is one file in [`src/i18n`](src/i18n).
 
-Settings and the use of the data limit are two text files in
+Settings, the use of the data limit and what the alerts remember are text files in
 `~/Library/Application Support/Bytewatch`, `%APPDATA%\Bytewatch` or
 `~/.config/bytewatch`.
 
 ### Connection quality
 
 ![The Quality view: a rating, latency over time and the numbers of each app (sample data)](docs/quality.png)
+
+The line above the chart says in one sentence why your connection is slow, or that it
+is not:
+
+> Photos fills your upload. Latency rose from 27 ms to 196 ms.
+
+For this, Bytewatch compares each connection with its own best latency, because a
+far server is slow without anything being wrong. When the latency rises while this
+computer moves a lot of data, the line names the app that moves most of it. When it
+rises without that, the cause is somewhere else, such as Wi-Fi or another device. A
+dot next to **Quality** tells you about a problem while you look at another view.
 
 The **Quality** view shows how well the connections of your apps work. The
 numbers are what TCP already measures for its own use, so Bytewatch sends no
@@ -242,6 +285,8 @@ src/
   model.rs    rates, history, sorting
   geo/        country, network and flag of an address
   quota.rs    the data limit
+  alerts.rs   when to tell the user about an app
+  diagnosis.rs why the connection is slow
   settings.rs what the user chose
   i18n/       the texts in each language
   run.rs      the "run" command

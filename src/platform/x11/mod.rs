@@ -190,10 +190,14 @@ impl Window {
     fn set_size_limits(&mut self) -> io::Result<()> {
         const MINIMUM: u32 = 1 << 4;
         const MAXIMUM: u32 = 1 << 5;
+        const GRAVITY: u32 = 1 << 9;
+        /// Positions mean the content, wherever a title bar comes or goes.
+        const STATIC: u32 = 10;
         let (width, height) = self.pixels(if self.small { self.app.small_size() } else { MIN_SIZE });
         let mut hints = [0u32; 18];
-        hints[0] = MINIMUM;
+        hints[0] = MINIMUM | GRAVITY;
         (hints[5], hints[6]) = (width.into(), height.into());
+        hints[17] = STATIC;
         if self.small {
             hints[0] |= MAXIMUM;
             (hints[7], hints[8]) = (width.into(), height.into());
@@ -225,6 +229,8 @@ impl Window {
         self.set_size_limits()?;
         let states = [u32::from(small), self.atoms.above, self.atoms.sticky, FROM_PROGRAM, 0];
         self.x.ask_manager(self.window, self.atoms.state, states)?;
+        // Window managers only tell when the user moves the window.
+        self.position = position;
         let (x, y) = position.unzip();
         self.x.configure(self.window, [x, y, Some(size.0.into()), Some(size.1.into())])
     }
