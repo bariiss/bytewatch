@@ -3,6 +3,7 @@
 use super::{Id, Sel, class, objc_msgSend, sel_registerName, send, string};
 use crate::gfx::{Coverage, Drawn, Weight};
 use std::ffi::{CStr, c_void};
+use std::mem::DropGuard;
 use std::ptr::null_mut;
 
 #[link(name = "CoreText", kind = "framework")]
@@ -37,10 +38,11 @@ pub fn draw(text: &str, size: f32, weight: Weight, rtl: bool) -> Option<Drawn> {
     // `pixels`, which outlives the context, and toll-free bridging makes
     // NSAttributedString and NSDictionary valid arguments.
     unsafe {
-        let pool = super::objc_autoreleasePoolPush();
+        let _pool =
+            DropGuard::new(super::objc_autoreleasePoolPush(), |pool| super::objc_autoreleasePoolPop(pool));
         let line = create_line(text, size, weight, rtl);
         let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
-        let advance = CTLineGetTypographicBounds(line, &mut ascent, &mut descent, &mut leading);
+        let advance = CTLineGetTypographicBounds(*line, &mut ascent, &mut descent, &mut leading);
         // Some letters reach out of their box.
         let space = f64::from(size).ceil();
         let below = descent.ceil() + space;
@@ -58,11 +60,9 @@ pub fn draw(text: &str, size: f32, weight: Weight, rtl: bool) -> Option<Drawn> {
         );
         if !context.is_null() {
             CGContextSetTextPosition(context, space, below);
-            CTLineDraw(line, context);
+            CTLineDraw(*line, context);
             super::CGContextRelease(context);
         }
-        super::CFRelease(line);
-        super::objc_autoreleasePoolPop(pool);
         let coverage = Coverage {
             left: -(space as i32),
             top: below as i32 - height as i32,
@@ -73,8 +73,13 @@ pub fn draw(text: &str, size: f32, weight: Weight, rtl: bool) -> Option<Drawn> {
     }
 }
 
-/// The caller releases the result.
-unsafe fn create_line(text: &str, size: f32, weight: Weight, rtl: bool) -> Id {
+/// The result releases itself.
+unsafe fn create_line(
+    text: &str,
+    size: f32,
+    weight: Weight,
+    rtl: bool,
+) -> DropGuard<Id, impl FnOnce(Id) + use<>> {
     const SYSTEM: u32 = 2;
     const EMPHASIZED_SYSTEM: u32 = 3;
     const BASE_WRITING_DIRECTION: u32 = 13;
@@ -82,28 +87,25 @@ unsafe fn create_line(text: &str, size: f32, weight: Weight, rtl: bool) -> Id {
     let kind = if weight == Weight::Bold { EMPHASIZED_SYSTEM } else { SYSTEM };
     let direction = i8::from(rtl);
     // SAFETY: called by `draw` inside its pool; the setting points to a live
-    // value of the stated size and is copied.
+    // value of the stated size and is copied; each guard owns what it releases.
     unsafe {
-        let font = CTFontCreateUIFontForLanguage(kind, size.into(), null_mut());
+        let owned = |object: Id| DropGuard::new(object, |object| super::CFRelease(object));
+        let font = owned(CTFontCreateUIFontForLanguage(kind, size.into(), null_mut()));
         let setting = Setting { kind: BASE_WRITING_DIRECTION, size: 1, value: (&raw const direction).cast() };
-        let style = CTParagraphStyleCreate(&setting, 1);
+        let style = owned(CTParagraphStyleCreate(&setting, 1));
         let yes = send!(class(c"NSNumber"), c"numberWithBool:", 1 => i8; Id);
         let attributes = send!(class(DICTIONARY), c"dictionary"; Id);
         for (name, value) in [
-            (kCTFontAttributeName, font),
-            (kCTParagraphStyleAttributeName, style),
+            (kCTFontAttributeName, *font),
+            (kCTParagraphStyleAttributeName, *style),
             (kCTForegroundColorFromContextAttributeName, yes),
         ] {
             send!(attributes, c"setObject:forKey:", value => Id, name => Id; ());
         }
         let styled = send!(class(c"NSAttributedString"), c"alloc"; Id);
-        let styled = send!(styled, c"initWithString:attributes:",
-            string(text) => Id, attributes => Id; Id);
-        let line = CTLineCreateWithAttributedString(styled);
-        super::CFRelease(styled);
-        super::CFRelease(style);
-        super::CFRelease(font);
-        line
+        let styled = owned(send!(styled, c"initWithString:attributes:",
+            string(text) => Id, attributes => Id; Id));
+        owned(CTLineCreateWithAttributedString(*styled))
     }
 }
 

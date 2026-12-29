@@ -151,7 +151,7 @@ impl Font {
         let d = &self.data;
         let ends: Vec<usize> =
             (0..contours).map(|i| u16_at(d, at + i * 2).map(usize::from)).collect::<Option<_>>()?;
-        let count = ends.last().map_or(0, |e| e + 1);
+        let count = ends.last().map_or_default(|e| e + 1);
         let mut at = at + contours * 2;
         at += 2 + usize::from(u16_at(d, at)?); // Skip hinting instructions.
 

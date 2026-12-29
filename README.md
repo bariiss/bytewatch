@@ -13,12 +13,16 @@
 - What started it: not just `curl`, but `curl via install.sh, Terminal`
 - Click an app to see where it is connected: site, country, network (ASN) and address
 - **Quality** view: latency, how much it varies and how much data was lost
+- **Ports** view: which programs wait for connections, and whether your network can
+  reach them
+- **VPN, Wi-Fi or cable**: see which apps go around your VPN
 - Search by app, network, country, address or port
 - **Why is it slow?** One sentence that names the app which fills your connection
 - **Alerts** when a new app uses the internet, when an app uploads for a long time or
   when it reaches its own daily limit
 - A **small window** that stays on top of all others
-- **Data limit**: how much of your monthly or daily data is used, and by which app
+- **Data limit**: how much of your monthly or daily data is used, and by which app.
+  It can count only on metered networks, such as the hotspot of your phone
 - 16 languages, and settings for how often to measure, how it looks and more
 - The current speed in the macOS menu bar or the Windows notification area
 - `bytewatch run` tells you how much of the network one command used, and can fail
@@ -50,7 +54,7 @@ Then run `bytewatch`.
 it and open `bytewatch.exe`. Keep `bytewatch.com` next to it: it is the same
 program for the terminal.
 
-**From source**, with Rust 1.88 or newer:
+**From source**, with Rust 1.101 or newer:
 
 ```sh
 cargo install --git https://github.com/bariiss/bytewatch
@@ -62,7 +66,7 @@ cargo install --git https://github.com/bariiss/bytewatch
 | --- | --- |
 | Click an app | Show its chart and connections; press `Esc` to go back |
 | Click a column title | Sort by it; click again to reverse |
-| `Tab` | Switch between **Traffic** and **Quality** |
+| `Tab` | Switch between **Traffic**, **Quality** and **Ports** |
 | Start typing | Search; `Enter` opens the first result, `Esc` clears |
 | Point at the chart | Read the values for that second |
 | `Space` | Pause the display (measuring continues) |
@@ -94,6 +98,7 @@ narrow the result, and accents do not matter. You can search for:
 - a network by name or number: `cloudflare`, `AS13335`
 - a country by name or code: `germany`, `de`
 - an address or port: `192.168`, `443`
+- the way to the network: `vpn`, `wi-fi`, `cable`
 
 ### Site names
 
@@ -111,6 +116,35 @@ knows one:
 Many sites share the servers of a large provider, so a name can be that of the
 provider.
 
+### VPN, Wi-Fi or cable
+
+Click an app to see which way each of its connections takes. While a VPN is in
+use, the list of apps shows it too:
+
+![Labels behind the apps: Safari uses the VPN and Wi-Fi, all others only Wi-Fi (sample data)](docs/vpn.png)
+
+An app with a **VPN** label sends its traffic through the VPN. **Wi-Fi**, **Cable** or
+**Mobile data** means that it reaches the internet directly, around the VPN. That can
+be intended: many company VPNs only carry the traffic to the company. An app that
+does both has two labels. Your local network never counts as going around the VPN.
+
+When the way is not clear, Bytewatch shows none instead of guessing. This happens with
+bridges, virtual machines and some connections that are dialed, and on Windows with
+VPN programs whose network adapter does not say what it is.
+
+### Open ports
+
+![The Ports view: each program with its port and who can reach it (sample data)](docs/ports.png)
+
+A program that waits for connections keeps a port open. **Your network** means that it
+accepts connections from other devices, **This computer** that only programs on this
+computer can connect. Click a program to see its traffic.
+
+Bytewatch reads this from the system and does not try the ports. A firewall may still
+block one that is listed as open to your network. The list covers TCP. macOS does not
+show the ports of most system services, such as printing or file sharing, to other
+programs, so they are missing there.
+
 ### Data limit
 
 Turn on **Watch a data limit** in the settings, for example for a mobile
@@ -123,6 +157,18 @@ The limit counts everything except your local network. What was used while
 Bytewatch was closed is added when it starts again, from the counters of the
 operating system. Those do not tell apps apart, and after a restart of the
 computer they begin at zero, so let Bytewatch open at login for exact numbers.
+
+**Count on: Metered only** pauses the limit on networks where data costs nothing, for
+example at home. Your system decides which networks are metered:
+
+- **macOS**: the hotspot of an iPhone or iPad, and every network with **Low Data Mode**
+  turned on in the Wi-Fi settings
+- **Windows**: mobile data, and every network marked as a **metered connection**
+- **Linux**: what NetworkManager says. It recognizes the hotspots of many phones, and you
+  can set it for each network
+
+What was used while Bytewatch was closed does not count then, because nobody knows on
+which network that was.
 
 ### Alerts
 
@@ -226,12 +272,13 @@ container, add `--cap-add NET_RAW --cap-add SYS_PTRACE`.
 
 | System | Source of per-app numbers | Rights needed |
 | --- | --- | --- |
-| macOS 12+ | NetworkStatistics, also used by `nettop` | None |
+| macOS 12+ | NetworkStatistics, also used by `nettop` | None, but most system services are missing |
 | Windows 10+ | Kernel network events (ETW) | Administrator; Bytewatch offers to restart |
 | Linux | Packet headers | `CAP_NET_RAW`, see below |
 | Linux, no rights | TCP socket statistics | None, but limited |
 
-Without the rights, the total speed is still correct. On Linux, traffic that
+Without the rights, and for the system services of macOS, the total speed is still
+correct. On Linux, traffic that
 cannot be matched to an app is listed as **Unattributed** instead of being
 hidden.
 

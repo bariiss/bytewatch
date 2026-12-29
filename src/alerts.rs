@@ -299,12 +299,11 @@ impl Watcher {
                     }
                 }
                 "day" => this.day.date = Date::read(value).unwrap_or_default(),
-                "used" => {
+                "used"
                     if let Some((bytes, app)) = value.split_once(' ')
-                        && let Ok(bytes) = bytes.parse()
-                    {
-                        this.day.used.insert(app.to_owned(), bytes);
-                    }
+                        && let Ok(bytes) = bytes.parse() =>
+                {
+                    this.day.used.insert(app.to_owned(), bytes);
                 }
                 "reported" => {
                     this.day.reported.insert(value.to_owned());

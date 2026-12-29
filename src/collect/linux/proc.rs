@@ -2,9 +2,14 @@
 
 use super::{Inode, Port, TCP, UDP};
 use crate::collect::owners::{Owners, Process};
-use crate::model::{Owner, Traffic};
+use crate::collect::routes::Addresses;
+use crate::model::{Owner, Route, Traffic};
 use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs;
+use std::mem::DropGuard;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::ptr::null_mut;
 use std::sync::Arc;
 
 /// Whether this thread may see which sockets belong to processes of others.
@@ -48,9 +53,8 @@ pub fn socket_owners(owners: &mut Owners) -> HashMap<Inode, Arc<Owner>> {
         let mut owner = None;
         for descriptor in fs::read_dir(entry.path().join("fd")).into_iter().flatten().flatten() {
             let Ok(target) = fs::read_link(descriptor.path()) else { continue };
-            let inode = target
-                .to_str()
-                .and_then(|t| t.strip_prefix("socket:[")?.strip_suffix(']')?.parse::<Inode>().ok());
+            let inode = target.to_str().and_then(|target| target.strip_circumfix("socket:[", ']'));
+            let inode = inode.and_then(|inode| inode.parse::<Inode>().ok());
             if let Some(inode) = inode {
                 owner = owner.or_else(|| owners.find(pid, process, arguments));
                 found.extend(owner.clone().map(|owner| (inode, owner)));
@@ -82,16 +86,16 @@ pub fn arguments(pid: u32) -> Vec<String> {
     line.split(|b| *b == 0).map(|argument| String::from_utf8_lossy(argument).into_owned()).collect()
 }
 
+fn all_interfaces() -> Vec<String> {
+    let entries = fs::read_dir("/sys/class/net").into_iter().flatten().flatten();
+    let names = entries.filter_map(|entry| entry.file_name().into_string().ok());
+    names.filter(|name| name != "lo").collect()
+}
+
 /// Names of the interfaces that carry traffic off this machine. Bridges and
 /// tunnels are skipped because their traffic also crosses a physical one.
 fn interface_names() -> Vec<String> {
-    let all: Vec<String> = fs::read_dir("/sys/class/net")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name != "lo")
-        .collect();
+    let all = all_interfaces();
     let physical: HashSet<&String> = all
         .iter()
         .filter(|name| fs::exists(format!("/sys/class/net/{name}/device")).unwrap_or(false))
@@ -122,13 +126,82 @@ pub fn interfaces() -> Vec<(String, Traffic)> {
         .collect()
 }
 
-pub fn interface_indexes() -> HashSet<i32> {
-    interface_names()
-        .iter()
-        .filter_map(|name| {
-            fs::read_to_string(format!("/sys/class/net/{name}/ifindex")).ok()?.trim().parse().ok()
-        })
-        .collect()
+/// Interfaces whose packets belong to apps, by index: those that lead off this
+/// machine, and the tunnels, where the packets of apps can still be told apart.
+pub fn watched_interfaces() -> HashMap<i32, Option<Route>> {
+    let index =
+        |name: &str| fs::read_to_string(format!("/sys/class/net/{name}/ifindex")).ok()?.trim().parse().ok();
+    let tunnels = all_interfaces().into_iter().filter(|name| route(name) == Some(Route::Vpn));
+    let watched = interface_names().into_iter().chain(tunnels);
+    watched.filter_map(|name| Some((index(&name)?, route(&name)))).collect()
+}
+
+/// How an interface leads to the network. What is not clear, such as a bridge or a
+/// connection dialed with PPP, gets no answer.
+fn route(name: &str) -> Option<Route> {
+    let has = |file: &str| fs::exists(format!("/sys/class/net/{name}/{file}")).unwrap_or(false);
+    let facts = fs::read_to_string(format!("/sys/class/net/{name}/uevent")).unwrap_or_default();
+    match facts.lines().find_map(|line| line.strip_prefix("DEVTYPE=")) {
+        Some("wireguard") => Some(Route::Vpn),
+        Some("wlan") => Some(Route::WiFi),
+        Some("wwan") => Some(Route::Mobile),
+        // Virtual machines are attached to a bridge.
+        _ if has("tun_flags") => (!has("master")).then_some(Route::Vpn),
+        _ => has("device").then_some(Route::Cable),
+    }
+}
+
+/// `struct ifaddrs`
+#[repr(C)]
+struct InterfaceAddress {
+    next: *mut InterfaceAddress,
+    name: *const c_char,
+    flags: u32,
+    address: *const u8,
+    mask: *const u8,
+    other_end: *const u8,
+    data: *const c_void,
+}
+
+unsafe extern "C" {
+    fn getifaddrs(list: *mut *mut InterfaceAddress) -> c_int;
+    fn freeifaddrs(list: *mut InterfaceAddress);
+}
+
+/// Every address of this computer.
+pub fn addresses() -> Addresses {
+    const AF_INET: u16 = 2;
+    const AF_INET6: u16 = 10;
+    let mut found = Addresses::new();
+    let mut routes = HashMap::new();
+    let mut list = null_mut();
+    // SAFETY: on success the system allocates the list, freed below.
+    if unsafe { getifaddrs(&mut list) } != 0 {
+        return found;
+    }
+    // SAFETY: allocated by `getifaddrs` and not used afterwards.
+    let list = DropGuard::new(list, |list| unsafe { freeifaddrs(list) });
+    let mut next = *list;
+    // SAFETY: the list ends with null, and its names end with zero.
+    while let Some(entry) = unsafe { next.as_ref() } {
+        next = entry.next;
+        if entry.address.is_null() {
+            continue;
+        }
+        // SAFETY: an address starts with its family, which says how long it is.
+        let address = unsafe {
+            match entry.address.cast::<u16>().read_unaligned() {
+                AF_INET => Ipv4Addr::from(entry.address.add(4).cast::<[u8; 4]>().read()).into(),
+                AF_INET6 => Ipv6Addr::from(entry.address.add(8).cast::<[u8; 16]>().read()).to_canonical(),
+                _ => continue,
+            }
+        };
+        // SAFETY: as above.
+        let name = unsafe { CStr::from_ptr(entry.name) }.display().to_string();
+        let route = *routes.entry(name).or_insert_with_key(|name| route(name));
+        found.insert(address, route);
+    }
+    found
 }
 
 #[cfg(test)]
@@ -139,6 +212,13 @@ mod tests {
     fn containers_lack_a_right() {
         assert!(has_ptrace("Name:\tx\nCapEff:\t000001ffffffffff\n"));
         assert!(!has_ptrace("CapEff:\t00000000a80405fb\n") && !has_ptrace(""));
+    }
+
+    #[test]
+    fn lists_our_addresses() {
+        assert_eq!(addresses().get(&Ipv4Addr::LOCALHOST.into()), Some(&None));
+        assert_eq!(route("not there"), None);
+        assert!(!watched_interfaces().is_empty());
     }
 
     #[test]

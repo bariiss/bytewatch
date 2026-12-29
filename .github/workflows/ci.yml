@@ -14,7 +14,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
+  CARGO_BUILD_WARNINGS: deny
 
 jobs:
   test:
@@ -56,6 +56,8 @@ jobs:
           light alert bn
           dark slow ru
           light small ar
+          dark ports de
+          light vpn fr
           EOF
       - uses: actions/upload-artifact@v7
         with:

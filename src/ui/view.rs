@@ -1,16 +1,16 @@
 //! Draws one frame.
 
 use super::layout::{CONNECTION_ROW, Layout, MARGIN, ROW};
-use super::search::Match;
+use super::search::{Match, route_name};
 use super::theme::Theme;
 use super::{AUTHOR, Icons, Link, TITLE, View, WEBSITE, icon};
 use crate::collect::Notice;
 use crate::geo::{self, Country};
-use crate::gfx::{Align, Canvas, Color, Rect, Style, Weight, smooth};
+use crate::gfx::{Align, Canvas, Color, Rect, Style, Weight};
 use crate::i18n::{Language, Texts, fill, isolate};
 use crate::model::{
-    AppId, AppTraffic, Connection, Quality, Rate, Rating, Remote, Sample, Series, SortBy, Traffic,
-    UNATTRIBUTED,
+    AppId, AppTraffic, Connection, OpenPort, Quality, Rate, Rating, Reach, Remote, Route, Sample, Series,
+    SortBy, Traffic, UNATTRIBUTED,
 };
 use crate::quota::Level;
 use crate::units::Format;
@@ -64,6 +64,8 @@ pub struct Usage<'a> {
     pub limit: u64,
     pub level: Level,
     pub top_app: Option<&'a str>,
+    /// Whether traffic on the current network counts.
+    pub counting: bool,
 }
 
 impl Frame<'_> {
@@ -94,7 +96,7 @@ impl Frame<'_> {
         self.label(label, center, 12.0, self.theme.text, Align::Center);
     }
 
-    /// Switch between the two views. A dot leads to a problem with the quality.
+    /// Switch between the views. A dot leads to a problem with the quality.
     pub fn tabs(&mut self, problem: bool) {
         let t = self.theme;
         let (first, last) = (self.layout.tab(0), self.layout.tab(View::ALL.len() - 1));
@@ -156,6 +158,13 @@ impl Frame<'_> {
         self.figure(next.max(MARGIN + 340.0), &resent, texts.lost_and_resent);
     }
 
+    /// How many ports are open, and to whom.
+    pub fn port_counts(&mut self, ports: &[OpenPort]) {
+        let count = |reach| ports.iter().filter(|open| open.reach == reach).count().to_string();
+        let next = self.figure(MARGIN, &count(Reach::Network), self.texts.open_to_network);
+        self.figure(next, &count(Reach::ThisComputer), self.texts.open_to_computer);
+    }
+
     /// Current speeds, with the session totals below them.
     pub fn rates(&mut self, series: &Series) {
         let t = self.theme;
@@ -184,6 +193,7 @@ impl Frame<'_> {
             return;
         }
         let color = match usage.level {
+            _ if !usage.counting => t.neutral,
             Level::Fine => t.accent,
             Level::Near => t.fair,
             Level::Reached => t.poor,
@@ -201,6 +211,7 @@ impl Frame<'_> {
         let filled = Rect { w: (bar.w * part.min(1.0) as f32).max(6.0), ..bar };
         self.canvas.rounded_rect(filled, 3.0, color, 1.0);
         let caption = match (usage.level, usage.top_app) {
+            _ if !usage.counting => texts.not_counting.to_owned(),
             (Level::Reached, _) => texts.limit_reached.to_owned(),
             (_, Some(app)) => fill(texts.mostly, &[self.app_name(app)]),
             (_, None) => texts.data_limit.to_owned(),
@@ -343,6 +354,7 @@ impl Frame<'_> {
         self.left_to_right(plot, |frame, _| match frame.view {
             View::Traffic => frame.rate_chart(series, paused),
             View::Quality => frame.latency_chart(series, paused),
+            View::Ports => {}
         });
     }
 
@@ -367,12 +379,12 @@ impl Frame<'_> {
                 let points: Vec<_> = oldest_first
                     .map(|(age, sample)| self.point(*age, sign * value(&sample.rate), step))
                     .collect();
-                let curve = smooth(&points);
+                // Straight lines, because a rounded curve shows speeds nobody measured.
                 let (first, last) = (points[0].0, points[points.len() - 1].0);
-                let mut area = curve.clone();
+                let mut area = points.clone();
                 area.extend([(last, zero), (first, zero)]);
                 self.canvas.gradient(area, color, (zero, 0.08), (end, 0.5));
-                self.canvas.polyline(&curve, 2.0, color);
+                self.canvas.polyline(&points, 1.6, color);
             }
         }
         for steps in lines.into_iter().filter(|steps| *steps != 0.0) {
@@ -427,12 +439,11 @@ impl Frame<'_> {
         for run in runs(&history) {
             let points: Vec<_> =
                 run.into_iter().map(|(age, value)| self.latency_point(age, value, step)).collect();
-            let curve = smooth(&points);
             let (first, last) = (points[0].0, points[points.len() - 1].0);
-            let mut area = curve.clone();
+            let mut area = points.clone();
             area.extend([(last, plot.bottom()), (first, plot.bottom())]);
             self.canvas.gradient(area, t.latency, (plot.bottom(), 0.05), (plot.y, 0.5));
-            self.canvas.polyline(&curve, 2.0, t.latency);
+            self.canvas.polyline(&points, 1.6, t.latency);
             drawn = true;
         }
         if !drawn {
@@ -516,8 +527,31 @@ impl Frame<'_> {
         self.canvas.rounded_rect(area, radius, self.theme.sheet, 1.0);
     }
 
-    /// The list of apps. Those found through a connection say which one.
-    pub fn apps(&mut self, rows: &[(&AppId, &AppTraffic, Match)], sort: (SortBy, bool), scroll: f32) {
+    /// Small labels for the ways an app uses. Returns where they end.
+    fn route_labels(&mut self, (mut x, y): (f32, f32), routes: &[Route]) -> f32 {
+        for route in routes {
+            let name = route_name(*route, self.texts);
+            let area = Rect::new(x, y - 8.5, self.canvas.text_width(name, 10.5) + 14.0, 17.0);
+            let (fill, color) = match route {
+                Route::Vpn => (self.theme.accent, self.theme.on_accent),
+                _ => (self.theme.raised, self.theme.muted),
+            };
+            self.canvas.rounded_rect(area, 8.5, fill, 1.0);
+            self.label(name, (x + area.w / 2.0, y), 10.5, color, Align::Center);
+            x = area.right() + 5.0;
+        }
+        x
+    }
+
+    /// The list of apps. Those found through a connection say which one. While a
+    /// VPN is used, each app says whether it goes through it.
+    pub fn apps(
+        &mut self,
+        rows: &[(&AppId, &AppTraffic, Match)],
+        sort: (SortBy, bool),
+        scroll: f32,
+        uses_vpn: bool,
+    ) {
         let (t, texts, layout) = (self.theme, self.texts, self.layout);
         let minutes = fill(texts.last_minutes, &[&(self.span / 60.0).to_string()]);
         self.table_header(texts.app, layout.middle.map(|column| (column, minutes.as_str())), sort);
@@ -530,8 +564,14 @@ impl Frame<'_> {
             }
             self.app_icon(Rect::new(row.x + 9.0, y - 11.0, 22.0, 22.0), &id.name, &app.path);
             let x = row.x + 41.0;
-            let name = self.canvas.elide(self.app_name(&id.name), 13.0, layout.name_width());
+            let routes = if uses_vpn { app.routes() } else { Vec::new() };
+            let labels =
+                routes.iter().map(|route| self.canvas.text_width(route_name(*route, texts), 10.5) + 19.0);
+            let labels = labels.sum::<f32>();
+            let name = self.canvas.elide(self.app_name(&id.name), 13.0, layout.name_width() - labels);
             self.label(&name, (x, y), 13.0, t.text, Align::Left);
+            let end = x + self.canvas.text_width(&name, 13.0) + 8.0;
+            let end = self.route_labels((end, y), &routes);
             let detail = match found {
                 Match::Name => id.starters().map(|starters| fill(texts.via, &[&starters])),
                 Match::Connection(remote, _) => {
@@ -540,11 +580,10 @@ impl Frame<'_> {
                 }
             };
             if let Some(detail) = detail {
-                let used = self.canvas.text_width(&name, 13.0) + 8.0;
-                let room = layout.name_width() - used;
+                let room = layout.name_width() - (end - x);
                 if room > 40.0 {
                     let detail = self.canvas.elide(&detail, 12.0, room);
-                    self.label(&detail, (x + used, y), 12.0, t.muted, Align::Left);
+                    self.label(&detail, (end, y), 12.0, t.muted, Align::Left);
                 }
             }
             if let Some(column) = layout.middle {
@@ -552,6 +591,43 @@ impl Frame<'_> {
                 self.left_to_right(area, |frame, area| frame.small_chart(area, &app.series));
             }
             self.numbers(y, app.series.rate, app.series.total, &app.series.quality);
+        }
+        self.canvas.clip_none();
+        self.scrollbar(layout.rows, layout.max_scroll(rows.len(), ROW), scroll);
+    }
+
+    /// Programs that wait for connections. Those with traffic lead to it.
+    pub fn ports(&mut self, rows: &[(&OpenPort, bool)], sort: (SortBy, bool), scroll: f32) {
+        let (t, texts, layout) = (self.theme, self.texts, self.layout);
+        self.table_header(texts.app, None, sort);
+        self.canvas.clip(layout.rows);
+        let ends = [SortBy::Port, SortBy::Reach].map(|column| layout.column(column).right() - 8.0);
+        let room = layout.column(SortBy::Port).x - layout.rows.x - 54.0;
+        for (index, (open, leads)) in visible(rows, ROW, scroll, layout.rows) {
+            let row = layout.row(index, ROW, scroll);
+            let y = row.y + row.h / 2.0;
+            if *leads && self.hovers(row) && self.hovers(layout.rows) {
+                self.canvas.rounded_rect(row, 10.0, t.raised, 0.7);
+            }
+            self.app_icon(Rect::new(row.x + 9.0, y - 11.0, 22.0, 22.0), &open.app.name, &open.path);
+            let x = row.x + 41.0;
+            let name = self.canvas.elide(self.app_name(&open.app.name), 13.0, room);
+            self.label(&name, (x, y), 13.0, t.text, Align::Left);
+            let used = self.canvas.text_width(&name, 13.0) + 8.0;
+            if let Some(starters) = open.app.starters().filter(|_| room - used > 40.0) {
+                let detail = self.canvas.elide(&fill(texts.via, &[&starters]), 12.0, room - used);
+                self.label(&detail, (x + used, y), 12.0, t.muted, Align::Left);
+            }
+            self.label(&open.port.to_string(), (ends[0], y), 13.0, t.text, Align::Right);
+            let (reach, color) = match open.reach {
+                Reach::Network => (texts.your_network, t.text),
+                Reach::ThisComputer => (texts.this_computer, t.muted),
+            };
+            self.label(reach, (ends[1], y), 13.0, color, Align::Right);
+            if open.reach == Reach::Network {
+                let x = ends[1] - self.canvas.text_width(reach, 13.0) - 11.0;
+                self.canvas.circle((x, y), 3.5, t.fair);
+            }
         }
         self.canvas.clip_none();
         self.scrollbar(layout.rows, layout.max_scroll(rows.len(), ROW), scroll);
@@ -619,15 +695,20 @@ impl Frame<'_> {
             let (first, second) = (row.y + 15.0, row.y + 32.0);
             let mut lines = vec![(x, width, title, detail)];
             if let Some(remote) = remote {
+                let route = connection.route.map(|route| route_name(route, texts));
                 match addresses {
                     Some(column) => {
                         let (protocol, port) = (remote.protocol.to_string(), remote.port.to_string());
                         let port = fill(texts.port, &[&protocol, &port]);
+                        let port = route.map_or_else(|| port.clone(), |route| format!("{port}, {route}"));
                         lines.push((column.x, column.w, remote.address.to_string(), port));
                     }
                     None if lines[0].3.is_empty() => lines[0].3 = remote.to_string(),
                     // The end may not fit, and the address matters more.
                     None => lines[0].3 = format!("{remote}, {}", lines[0].3),
+                }
+                if let (None, Some(route)) = (addresses, route) {
+                    lines[0].3 = format!("{route}, {}", lines[0].3);
                 }
             }
             for (x, width, title, detail) in lines {
@@ -715,6 +796,7 @@ impl Frame<'_> {
                 optional(SortBy::Variation, quality.variation(), Format::time),
                 optional(SortBy::Resent, quality.resent(), Format::share),
             ],
+            View::Ports => return,
         };
         for (column, text, quiet) in cells {
             let color = if quiet { self.theme.muted } else { self.theme.text };
@@ -856,7 +938,7 @@ pub fn button_width(canvas: &Canvas, label: &str) -> f32 {
 
 /// The website's address without the part nobody reads.
 pub fn website_label() -> &'static str {
-    WEBSITE.trim_start_matches("https://")
+    WEBSITE.trim_prefix("https://")
 }
 
 /// Rows that are on screen, with their index.

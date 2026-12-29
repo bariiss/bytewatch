@@ -212,12 +212,63 @@ impl fmt::Display for Remote {
     }
 }
 
+/// How a connection leaves this computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Route {
+    Vpn,
+    WiFi,
+    Cable,
+    Mobile,
+}
+
+/// A program that waits for others to connect to it.
+#[derive(Clone, Debug)]
+pub struct Listener {
+    pub owner: Arc<Owner>,
+    /// Where it listens. Unspecified means on every address of this computer.
+    pub address: IpAddr,
+    pub port: u16,
+}
+
+/// Who can connect to an open port, as far as the program decides that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reach {
+    ThisComputer,
+    Network,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenPort {
+    pub app: AppId,
+    pub path: String,
+    pub port: u16,
+    pub reach: Reach,
+}
+
+/// One row per app and port. Most programs listen twice, for IPv4 and for IPv6.
+fn open_ports(listeners: Vec<Listener>) -> Vec<OpenPort> {
+    let mut found: HashMap<(AppId, u16), OpenPort> = HashMap::new();
+    for Listener { owner, address, port } in listeners {
+        let reach = if address.is_loopback() { Reach::ThisComputer } else { Reach::Network };
+        let open = found.entry((owner.app.clone(), port)).or_insert_with(|| OpenPort {
+            app: owner.app.clone(),
+            path: owner.path.clone(),
+            port,
+            reach,
+        });
+        open.reach = open.reach.max(reach);
+    }
+    found.into_values().collect()
+}
+
 /// Traffic of one process with one remote address.
 #[derive(Clone, Debug, Default)]
 pub struct Usage {
     pub owner: Arc<Owner>,
     /// `None` when the system does not tell.
     pub remote: Option<Remote>,
+    /// `None` when that is not clear.
+    pub route: Option<Route>,
     pub traffic: Traffic,
     pub quality: Quality,
 }
@@ -227,12 +278,14 @@ pub struct Usage {
 struct Delta {
     traffic: Traffic,
     quality: Quality,
+    route: Option<Route>,
 }
 
 impl AddAssign for Delta {
     fn add_assign(&mut self, other: Self) {
         self.traffic += other.traffic;
         self.quality += other.quality;
+        self.route = other.route.or(self.route);
     }
 }
 
@@ -249,6 +302,10 @@ pub struct Reading {
     pub interfaces: Vec<(String, Traffic)>,
     /// Names that programs looked up, with one of the addresses they got.
     pub sites: Vec<(IpAddr, String)>,
+    pub listeners: Vec<Listener>,
+    /// Whether the system says that data costs money on the current network, such
+    /// as on the hotspot of a phone.
+    pub metered: bool,
 }
 
 /// One point of a chart.
@@ -386,6 +443,8 @@ pub struct Connection {
     /// Name of the site, if known. One address can serve many sites, so the
     /// first name stays.
     pub site: Option<Arc<str>>,
+    /// The way it took last.
+    pub route: Option<Route>,
     /// Readings since the last traffic.
     idle: u32,
     /// The lowest latency so far, and how often it was measured.
@@ -434,6 +493,7 @@ impl AppTraffic {
                 connection.total += delta.traffic;
                 connection.quality.advance(delta.quality);
                 connection.idle = 0;
+                connection.route = delta.route.or(connection.route);
                 if remote.is_some_and(|remote| !geo::is_local(remote.address)) {
                     connection.strain(&delta.quality, strain);
                 }
@@ -452,6 +512,26 @@ impl AppTraffic {
         }
     }
 
+    /// The ways this app used lately, in a fixed order.
+    pub fn routes(&self) -> Vec<Route> {
+        const LATELY: u32 = 60;
+        let recent = self.connections.iter().filter(|(_, connection)| connection.idle < LATELY);
+        let routes = recent.filter_map(|(remote, connection)| {
+            let (address, route) = (remote.as_ref()?.address, connection.route?);
+            // Devices nearby are never reached through a VPN, and looking for them
+            // happens on every interface.
+            let nearby = match address {
+                IpAddr::V4(v4) => v4.is_multicast() || v4.is_link_local() || v4.is_broadcast(),
+                IpAddr::V6(v6) => v6.is_multicast() || v6.is_unicast_link_local(),
+            };
+            (!nearby && (route == Route::Vpn || !geo::is_local(address))).then_some(route)
+        });
+        let mut routes: Vec<_> = routes.collect();
+        routes.sort_unstable();
+        routes.dedup();
+        routes
+    }
+
     pub fn sorted_connections(&self, by: SortBy, descending: bool) -> Vec<(Option<Remote>, &Connection)> {
         let mut rows: Vec<_> = self.connections.iter().map(|(remote, c)| (*remote, c)).collect();
         sort(&mut rows, by, descending, |remote| *remote, |c| (c.rate, c.total, c.quality));
@@ -468,6 +548,8 @@ pub enum SortBy {
     Latency,
     Variation,
     Resent,
+    Port,
+    Reach,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -475,6 +557,7 @@ pub struct Model {
     pub overall: Series,
     pub apps: HashMap<AppId, AppTraffic>,
     pub diagnosis: Diagnosis,
+    pub ports: Vec<OpenPort>,
     sites: Sites,
 }
 
@@ -486,6 +569,7 @@ impl Model {
         let mut attributed = Traffic::default();
         let mut quality = Quality::default();
         self.name_sites(&reading.sites);
+        self.ports = open_ports(reading.listeners);
         for usage in reading.apps {
             attributed += usage.traffic;
             let app = match deltas.get_mut(&usage.owner.app) {
@@ -497,7 +581,8 @@ impl Model {
                     deltas.entry(usage.owner.app.clone()).or_default()
                 }
             };
-            *app.entry(usage.remote).or_default() += Delta { traffic: usage.traffic, quality: usage.quality };
+            let Usage { traffic, quality: measured, route, .. } = usage;
+            *app.entry(usage.remote).or_default() += Delta { traffic, quality: measured, route };
             // Devices at home answer at once and would hide a slow internet connection.
             if usage.remote.is_some_and(|remote| !geo::is_local(remote.address)) {
                 quality += usage.quality;
@@ -509,7 +594,7 @@ impl Model {
                 Delta { traffic: rest, ..Delta::default() };
         }
 
-        self.overall.push(Delta { traffic: reading.total, quality }, seconds);
+        self.overall.push(Delta { traffic: reading.total, quality, route: None }, seconds);
         let mut strain = Strain::new(quality.sent, quality.resent);
         for (id, app) in &mut self.apps {
             app.push(deltas.remove(id).unwrap_or_default(), &self.sites, seconds, &mut strain);
@@ -544,6 +629,25 @@ impl Model {
         *self = Self { sites: std::mem::take(&mut self.sites), ..Self::default() };
     }
 
+    /// Whether a VPN carries traffic of any app.
+    pub fn uses_vpn(&self) -> bool {
+        self.apps.values().any(|app| app.routes().contains(&Route::Vpn))
+    }
+
+    /// Open ports in display order.
+    pub fn sorted_ports(&self, by: SortBy, descending: bool) -> Vec<&OpenPort> {
+        let mut rows: Vec<_> = self.ports.iter().collect();
+        rows.sort_by_cached_key(|open| (open.app.name.to_lowercase(), open.app.clone(), open.port));
+        // Sorting keeps the order of equal rows.
+        let compare = |a: &OpenPort, b: &OpenPort| match by {
+            SortBy::Port => a.port.cmp(&b.port),
+            SortBy::Reach => a.reach.cmp(&b.reach),
+            _ => a.app.name.to_lowercase().cmp(&b.app.name.to_lowercase()),
+        };
+        rows.sort_by(|a, b| if descending { compare(b, a) } else { compare(a, b) });
+        rows
+    }
+
     /// Apps in display order.
     pub fn sorted(&self, by: SortBy, descending: bool) -> Vec<(&AppId, &AppTraffic)> {
         let mut rows: Vec<_> = self.apps.iter().collect();
@@ -574,7 +678,7 @@ fn sort<K, V, N: Ord>(
         let ((a_rate, a_total, a_quality), (b_rate, b_total, b_quality)) = (numbers(a), numbers(b));
         let names = || name(a_key).cmp(&name(b_key));
         let primary = match by {
-            SortBy::Name => names(),
+            SortBy::Name | SortBy::Port | SortBy::Reach => names(),
             SortBy::Download => a_rate.rx.total_cmp(&b_rate.rx),
             SortBy::Upload => a_rate.tx.total_cmp(&b_rate.tx),
             SortBy::Total => a_total.sum().cmp(&b_total.sum()),
@@ -604,6 +708,59 @@ mod tests {
         };
         let apps = apps.iter().map(usage).collect();
         Reading { total, apps, complete, ..Reading::default() }
+    }
+
+    #[test]
+    fn knows_the_way_of_each_app() {
+        let usage = |name: &str, address: &str, route| Usage {
+            owner: Arc::new(Owner::from(name)),
+            remote: Some(Remote { address: address.parse().unwrap(), port: 1, protocol: Protocol::Udp }),
+            route,
+            traffic: t(5, 5),
+            ..Usage::default()
+        };
+        let mut model = Model::default();
+        let apps = vec![
+            usage("browser", "1.1.1.1", Some(Route::WiFi)),
+            usage("browser", "9.9.9.9", None),
+            // Asking every interface for printers does not mean that a VPN is used.
+            usage("browser", "224.0.0.251", Some(Route::Vpn)),
+            usage("browser", "192.168.1.9", Some(Route::Cable)),
+        ];
+        model.apply(Reading { apps, complete: true, ..Reading::default() }, 1.0);
+        assert_eq!(model.apps[&AppId::from("browser")].routes(), [Route::WiFi]);
+        assert!(!model.uses_vpn());
+        // Company addresses look local, but are far away.
+        let apps = vec![usage("browser", "10.1.2.3", Some(Route::Vpn))];
+        model.apply(Reading { apps, complete: true, ..Reading::default() }, 1.0);
+        assert_eq!(model.apps[&AppId::from("browser")].routes(), [Route::Vpn, Route::WiFi]);
+        assert!(model.uses_vpn());
+    }
+
+    #[test]
+    fn ports_are_listed_once_with_the_widest_reach() {
+        let listener = |name: &str, address: &str, port| Listener {
+            owner: Arc::new(Owner::from(name)),
+            address: address.parse().unwrap(),
+            port,
+        };
+        let listeners = vec![
+            listener("web", "127.0.0.1", 80),
+            listener("web", "::", 80),
+            listener("db", "::1", 5432),
+            listener("Db", "10.0.0.2", 99),
+        ];
+        let mut model = Model::default();
+        model.apply(Reading { listeners, complete: true, ..Reading::default() }, 1.0);
+        let ports = |by, descending| -> Vec<u16> {
+            model.sorted_ports(by, descending).iter().map(|open| open.port).collect()
+        };
+        assert_eq!(ports(SortBy::Reach, true), [99, 80, 5432]);
+        assert_eq!(ports(SortBy::Reach, false), [5432, 99, 80]);
+        assert_eq!(ports(SortBy::Port, false), [80, 99, 5432]);
+        assert_eq!(ports(SortBy::Name, true)[0], 80);
+        model.apply(Reading { complete: true, ..Reading::default() }, 1.0);
+        assert!(model.ports.is_empty());
     }
 
     #[test]

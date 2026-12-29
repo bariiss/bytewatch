@@ -40,6 +40,7 @@ pub fn host() -> Host {
         open_at_login: os::open_at_login,
         notifications_off: os::notifications_off,
         has_status_item: cfg!(any(target_os = "macos", windows)),
+        hides_system_ports: cfg!(target_os = "macos"),
     }
 }
 
@@ -119,12 +120,12 @@ impl OpenFiles {
 
 /// Icon of the app that a program belongs to, if it has one of its own.
 pub fn app_icon(path: &str) -> Option<crate::gfx::Image> {
-    #[cfg(any(target_os = "macos", windows))]
-    return os::app_icon(path);
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        let _ = path;
-        None
+    cfg_select! {
+        any(target_os = "macos", windows) => os::app_icon(path),
+        _ => {
+            let _ = path;
+            None
+        }
     }
 }
 

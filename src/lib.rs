@@ -2,6 +2,8 @@
 
 pub mod alerts;
 pub mod collect;
+#[cfg(target_os = "linux")]
+mod dbus;
 pub mod diagnosis;
 pub mod geo;
 pub mod gfx;

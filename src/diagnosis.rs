@@ -205,6 +205,7 @@ fn main_app(apps: &HashMap<AppId, AppTraffic>, upload: bool) -> Option<AppId> {
 mod tests {
     use super::*;
     use crate::model::{Model, Owner, Protocol, Quality, Reading, Remote, Traffic, Usage};
+    use std::assert_matches;
     use std::sync::Arc;
 
     /// Name, address, bytes received, bytes sent, latency, bytes sent again.
@@ -221,6 +222,7 @@ mod tests {
                 apps.push(Usage {
                     owner: Arc::new(Owner::from(*name)),
                     remote: Some(Remote { address, port: 443, protocol: Protocol::Tcp }),
+                    route: None,
                     traffic,
                     quality: Quality::new(*latency, 0.0, *resent, traffic),
                 });
@@ -251,12 +253,12 @@ mod tests {
         let mut model = Model::default();
         feed(&mut model, 5, &[("game", 1, 1_000, 1_000, 0.03, 0)]);
         let finding = feed(&mut model, 10, &[("game", 1, 9_000_000, 250_000, 0.3, 0)]);
-        assert!(matches!(finding, Finding::Full { upload: false, app: Some(_), .. }), "{finding:?}");
+        assert_matches!(finding, Finding::Full { upload: false, app: Some(_), .. });
         let mut model = Model::default();
         let quiet = [("a", 1, 9, 9, 0.02, 0), ("b", 2, 9, 9, 0.02, 0), ("c", 3, 9, 9, 0.02, 0)];
         feed(&mut model, 5, &quiet);
         let busy = quiet.map(|(name, address, ..)| (name, address, 900_000, 9, 0.2, 0));
-        assert!(matches!(feed(&mut model, 10, &busy), Finding::Full { app: None, .. }));
+        assert_matches!(feed(&mut model, 10, &busy), Finding::Full { app: None, .. });
     }
 
     #[test]
@@ -275,7 +277,7 @@ mod tests {
         let mut model = Model::default();
         let two = |latency| [("a", 1, 2_000, 2_000, latency, 0), ("b", 2, 2_000, 2_000, latency, 0)];
         assert_eq!(feed(&mut model, 5, &two(0.02)), Finding::Fine);
-        assert!(matches!(feed(&mut model, 10, &two(0.3)), Finding::Elsewhere { .. }));
+        assert_matches!(feed(&mut model, 10, &two(0.3)), Finding::Elsewhere { .. });
     }
 
     #[test]

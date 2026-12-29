@@ -356,6 +356,34 @@ texts! {
     download_full,
     slow_elsewhere,
     data_lost,
+
+    // Programs that wait for connections.
+    ports,
+    port_number,
+    reachable_from,
+    this_computer,
+    your_network,
+    /// Below the number of such ports.
+    open_to_network,
+    open_to_computer,
+    help_ports,
+    help_ports_mac,
+    search_ports,
+    port_count,
+    no_ports,
+    no_ports_help,
+
+    // The ways to the network.
+    vpn,
+    wifi,
+    cable,
+    mobile_data,
+
+    count_on,
+    all_networks,
+    metered_networks,
+    metered_help,
+    not_counting,
 }
 
 #[cfg(test)]

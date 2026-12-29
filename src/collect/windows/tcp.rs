@@ -154,11 +154,7 @@ fn connections() -> Vec<(Row, u32, Remote)> {
     // MIB_TCP6ROW_OWNER_PID: local address (4), scope and port, the same for the
     // remote end, state, process
     for row in table(AF_INET6).as_chunks::<14>().0 {
-        let mut bytes = [0u8; 16];
-        for (to, from) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&row[6..10]) {
-            *to = from.to_ne_bytes();
-        }
-        let address = Ipv6Addr::from(bytes);
+        let address = v6([row[6], row[7], row[8], row[9]]);
         if row[12] == ESTABLISHED && !address.is_loopback() {
             let mut key = Row::default();
             key[0] = row[12];
@@ -169,9 +165,40 @@ fn connections() -> Vec<(Row, u32, Remote)> {
     found
 }
 
-fn remote(address: IpAddr, port: u32) -> Remote {
-    let port = port.to_ne_bytes();
-    Remote { address, port: u16::from_be_bytes([port[0], port[1]]), protocol: Protocol::Tcp }
+/// Process, address and port of everything that waits for connections. Works
+/// without special rights.
+pub fn listening() -> Vec<(u32, IpAddr, u16)> {
+    const LISTEN: u32 = 2;
+    let mut found = Vec::new();
+    for row in table(AF_INET).as_chunks::<6>().0 {
+        if row[0] == LISTEN {
+            found.push((row[5], Ipv4Addr::from(row[1].to_ne_bytes()).into(), port(row[2])));
+        }
+    }
+    for row in table(AF_INET6).as_chunks::<14>().0 {
+        if row[12] == LISTEN {
+            found.push((row[13], v6([row[0], row[1], row[2], row[3]]).to_canonical(), port(row[5])));
+        }
+    }
+    found
+}
+
+fn v6(words: [u32; 4]) -> Ipv6Addr {
+    let mut bytes = [0u8; 16];
+    for (to, from) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *to = from.to_ne_bytes();
+    }
+    Ipv6Addr::from(bytes)
+}
+
+/// Ports are in network order, in the first half of the number.
+fn port(number: u32) -> u16 {
+    let bytes = number.to_ne_bytes();
+    u16::from_be_bytes([bytes[0], bytes[1]])
+}
+
+fn remote(address: IpAddr, number: u32) -> Remote {
+    Remote { address, port: port(number), protocol: Protocol::Tcp }
 }
 
 /// The rows of a connection table, without the count in front.
@@ -206,7 +233,9 @@ mod tests {
 
     #[test]
     fn tables_have_whole_rows() {
-        let _open = TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ours = (std::process::id(), Ipv4Addr::LOCALHOST.into(), open.local_addr().unwrap().port());
+        assert!(listening().contains(&ours));
         let rows = table(AF_INET);
         assert!(!rows.is_empty() && rows.len().is_multiple_of(6));
         assert!(rows.as_chunks::<6>().0.iter().any(|row| row[5] == std::process::id()));

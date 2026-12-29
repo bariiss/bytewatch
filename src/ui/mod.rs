@@ -22,7 +22,7 @@ use crate::collect::{Notice, Pace, Update};
 use crate::geo;
 use crate::gfx::{Canvas, Color, Font, Image, Rect};
 use crate::i18n::{Language, Texts, fill};
-use crate::model::{AppId, AppTraffic, Connection, Model, Rate, Remote, SortBy, UNATTRIBUTED};
+use crate::model::{AppId, AppTraffic, Connection, Model, OpenPort, Rate, Remote, SortBy, UNATTRIBUTED};
 use crate::quota::{Level, Limit, Meter, Renewal};
 use crate::settings::{Appearance, Folder, Settings};
 use crate::units::Format;
@@ -50,35 +50,49 @@ const MOST_ALERTS: usize = 20;
 /// Seconds between two times that the used data is stored.
 const SAVE_EVERY: f64 = 30.0;
 /// A common size of small data plans, as a start.
-const FIRST_LIMIT: Limit = Limit { bytes: 5_000_000_000, renewal: Renewal::Monthly(1) };
+const FIRST_LIMIT: Limit = Limit { bytes: 5_000_000_000, renewal: Renewal::Monthly(1), metered_only: false };
 
 /// What the window shows about the network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
     Traffic,
     Quality,
+    /// Programs that wait for connections.
+    Ports,
 }
 
 impl View {
-    const ALL: [Self; 2] = [Self::Traffic, Self::Quality];
+    const ALL: [Self; 3] = [Self::Traffic, Self::Quality, Self::Ports];
+
+    fn next(self) -> Self {
+        match self {
+            Self::Traffic => Self::Quality,
+            Self::Quality => Self::Ports,
+            Self::Ports => Self::Traffic,
+        }
+    }
 
     fn name(self, texts: &Texts) -> &'static str {
         match self {
             Self::Traffic => texts.traffic,
             Self::Quality => texts.quality,
+            Self::Ports => texts.ports,
         }
     }
 
-    fn columns(self, texts: &Texts) -> [(SortBy, &'static str); 4] {
+    fn columns(self, texts: &Texts) -> Vec<(SortBy, &'static str)> {
         let name = (SortBy::Name, texts.app);
         match self {
-            Self::Traffic => [
+            Self::Traffic => vec![
                 name,
                 (SortBy::Download, texts.download),
                 (SortBy::Upload, texts.upload),
                 (SortBy::Total, texts.session_total),
             ],
-            Self::Quality => [
+            Self::Ports => {
+                vec![name, (SortBy::Port, texts.port_number), (SortBy::Reach, texts.reachable_from)]
+            }
+            Self::Quality => vec![
                 name,
                 (SortBy::Latency, texts.latency),
                 (SortBy::Variation, texts.varies_by),
@@ -92,6 +106,7 @@ impl View {
         match self {
             Self::Traffic => SortBy::Download,
             Self::Quality => SortBy::Latency,
+            Self::Ports => SortBy::Reach,
         }
     }
 }
@@ -206,6 +221,8 @@ pub struct App {
     /// Snapshot shown while paused; measuring continues in `live`.
     frozen: Option<Model>,
     notice: Option<Notice>,
+    /// Whether data costs money on the current network.
+    metered: bool,
     view: View,
     sort: SortBy,
     descending: bool,
@@ -261,6 +278,7 @@ impl App {
             live: Model::default(),
             frozen: None,
             notice: None,
+            metered: false,
             view: View::Traffic,
             sort: SortBy::Download,
             descending: true,
@@ -283,6 +301,7 @@ impl App {
         let mut messages = Vec::new();
         let now = (self.host.now)();
         self.unsaved += update.seconds;
+        self.metered = update.reading.metered;
         if let (Some(meter), Some(limit)) = (&mut self.meter, self.settings.limit) {
             let news = meter.record(&update.reading, limit, now, &self.host.boot);
             messages.extend(news.and_then(|level| self.limit_text(level)));
@@ -444,10 +463,9 @@ impl App {
 
     fn layout(&self) -> Layout {
         let texts = self.texts();
-        let widths = View::ALL.map(|view| self.canvas.text_width(view.name(texts), 12.5) + 28.0);
-        let tab_width = widths.into_iter().fold(78.0, f32::max);
+        let tabs = View::ALL.map(|view| self.canvas.text_width(view.name(texts), 12.5) + 28.0);
         let finding = notes::finding_height(self.finding_lines().len());
-        Layout::new(self.size, tab_width, finding, self.is_rtl(), self.zoom)
+        Layout::new(self.size, tabs, self.view != View::Ports, finding, self.is_rtl(), self.zoom)
     }
 
     /// Why the connection is slow, for the quality view.
@@ -534,10 +552,7 @@ impl App {
             Event::Key(Key::Escape) if self.about => self.about = false,
             Event::Key(Key::Escape) if self.searching || !self.query().is_empty() => self.clear_search(),
             Event::Key(Key::Escape) => self.select(None),
-            Event::Key(Key::Tab) => self.show(match self.view {
-                View::Traffic => View::Quality,
-                View::Quality => View::Traffic,
-            }),
+            Event::Key(Key::Tab) => self.show(self.view.next()),
             Event::Key(Key::Backspace) => {
                 self.query_mut().pop();
                 self.scroll = 0.0;
@@ -642,6 +657,9 @@ impl App {
 
     /// Starts each view with the most interesting rows on top.
     fn show(&mut self, view: View) {
+        if view == View::Ports {
+            self.select(None); // The ports are those of all apps.
+        }
         self.view = view;
         self.sort = view.first_sort();
         self.descending = true;
@@ -720,10 +738,10 @@ impl App {
             self.view.columns(self.texts()).iter().find(|(c, _)| layout.column(*c).contains(at))
         {
             if self.sort == column {
-                self.descending = !self.descending;
+                self.descending.toggle();
             } else {
                 self.sort = column;
-                self.descending = column != SortBy::Name;
+                self.descending = !matches!(column, SortBy::Name | SortBy::Port);
             }
             self.scroll = 0.0;
         } else if self.selected.is_none()
@@ -742,6 +760,16 @@ impl App {
     /// connection, the search continues there.
     fn open_row(&mut self, index: usize) -> Response {
         let sort = (self.sort, self.descending);
+        if self.view == View::Ports {
+            let rows = found_ports(self.model(), &self.search(), sort);
+            let Some(id) = rows.get(index).filter(|(_, leads)| *leads).map(|(open, _)| open.app.clone())
+            else {
+                return Response::Nothing;
+            };
+            self.show(View::Traffic);
+            self.select(Some(id));
+            return Response::Redraw;
+        }
         let mut rows = found_apps(self.model(), &self.search(), sort);
         if index >= rows.len() {
             return Response::Nothing;
@@ -772,6 +800,7 @@ impl App {
         let (selected, search) = (self.selected.as_ref(), self.search());
         let count = match selected.and_then(|id| self.model().apps.get(id)) {
             Some(app) => found_connections(app, &search, sort).len(),
+            None if self.view == View::Ports => found_ports(self.model(), &search, sort).len(),
             None => found_apps(self.model(), &search, sort).len(),
         };
         let end = self.layout().max_scroll(count, self.row_height());
@@ -808,7 +837,7 @@ impl App {
             editing: open.editing.as_ref().map(|(amount, text)| (*amount, text.as_str())),
             open_at_login: (self.host.open_at_login)(None),
             has_status_item: self.host.has_status_item,
-            used: self.meter.as_ref().map_or(0, Meter::used),
+            used: self.meter.as_ref().map_or_default(Meter::used),
             renews_on: self.settings.limit.and_then(|limit| limit.renewal.next(today)),
             notifications_off: (self.host.notifications_off)(),
         };
@@ -853,7 +882,7 @@ impl App {
 
     fn scroll_page(&mut self, by: f32) {
         let visible = self.layout().page().h;
-        let end = self.page().map_or(0.0, |page| (page.height - visible).max(0.0));
+        let end = self.page().map_or_default(|page| (page.height - visible).max(0.0));
         if let Some(open) = &mut self.page {
             open.scroll = (open.scroll + by).clamp(0.0, end);
         }
@@ -861,7 +890,7 @@ impl App {
 
     fn click_page(&mut self, at: (f32, f32)) -> Response {
         let layout = self.layout();
-        let scroll = self.page.as_ref().map_or(0.0, |open| open.scroll);
+        let scroll = self.page.as_ref().map_or_default(|open| open.scroll);
         let done = layout.done_button(self.button_width(self.texts().done)).contains(at);
         let page = self.page().filter(|_| layout.page().contains(at));
         let action = page.and_then(|page| page.action_at(at, scroll));
@@ -908,14 +937,14 @@ impl App {
         match action {
             Action::ListLanguages => {
                 if let Some(open) = &mut self.page {
-                    open.listing_languages = !open.listing_languages;
+                    open.listing_languages.toggle();
                 }
                 return Response::Redraw;
             }
             Action::Edit(amount) => {
                 let bytes = match amount {
-                    Amount::Limit => settings.limit.map_or(0, |limit| limit.bytes),
-                    Amount::Used => self.meter.as_ref().map_or(0, Meter::used),
+                    Amount::Limit => settings.limit.map_or_default(|limit| limit.bytes),
+                    Amount::Used => self.meter.as_ref().map_or_default(Meter::used),
                     Amount::App(index) => {
                         settings.alerts.app_limits.values().nth(index).copied().unwrap_or(0)
                     }
@@ -954,6 +983,11 @@ impl App {
             Action::Renewal(renewal) => {
                 if let Some(limit) = &mut settings.limit {
                     limit.renewal = renewal;
+                }
+            }
+            Action::MeteredOnly(on) => {
+                if let Some(limit) = &mut settings.limit {
+                    limit.metered_only = on;
                 }
             }
             Action::AlertNewApps(on) => settings.alerts.new_apps = on,
@@ -1013,7 +1047,7 @@ impl App {
     /// Both speeds, or the logo, in black for a menu bar.
     pub fn status_image(&mut self, scale: f32) -> Image {
         let part = match (&self.meter, self.settings.limit) {
-            (Some(meter), Some(limit)) if meter.level(limit) > Level::Fine => {
+            (Some(meter), Some(limit)) if limit.counts(self.metered) && meter.level(limit) > Level::Fine => {
                 Some(meter.used() as f64 / limit.bytes.max(1) as f64)
             }
             _ => None,
@@ -1101,6 +1135,7 @@ impl App {
                 frame.quality(&series.quality);
                 frame.finding(model.diagnosis.finding(), &finding);
             }
+            View::Ports => frame.port_counts(&model.ports),
         }
         frame.chart(series, paused);
         if let Some((id, app)) = selected {
@@ -1131,28 +1166,42 @@ impl App {
             frame.footer(self.notice, &count, geo::CREDIT, offer);
         } else {
             let text = self.app_query.as_str();
-            let rows = found_apps(model, &search, sort);
             if let Some((meter, limit)) = limit {
                 frame.limit(&Usage {
                     used: meter.used(),
                     limit: limit.bytes,
                     level: meter.level(limit),
                     top_app: meter.top_app(),
+                    counting: limit.counts(self.metered),
                 });
             }
-            frame.search(&Field { text, hint: texts.search_apps, active: self.searching });
-            frame.apps(&rows, sort, self.scroll);
-            if model.apps.is_empty() {
+            let is_ports = self.view == View::Ports;
+            let hint = if is_ports { texts.search_ports } else { texts.search_apps };
+            frame.search(&Field { text, hint, active: self.searching });
+            let (help, counted, shown, all) = match self.view {
+                View::Ports => {
+                    let rows = found_ports(model, &search, sort);
+                    frame.ports(&rows, sort, self.scroll);
+                    let hides_some = self.host.hides_system_ports;
+                    let help = if hides_some { texts.help_ports_mac } else { texts.help_ports };
+                    (help, texts.port_count, rows.len(), model.ports.len())
+                }
+                View::Traffic | View::Quality => {
+                    let rows = found_apps(model, &search, sort);
+                    frame.apps(&rows, sort, self.scroll, model.uses_vpn());
+                    let is_traffic = self.view == View::Traffic;
+                    let help = if is_traffic { texts.help_traffic } else { texts.help_quality };
+                    (help, texts.app_count, rows.len(), model.apps.len())
+                }
+            };
+            if all == 0 && is_ports {
+                frame.empty_list(texts.no_ports, texts.no_ports_help);
+            } else if all == 0 {
                 frame.empty_list(texts.no_traffic_yet, texts.no_traffic_help);
-            } else if rows.is_empty() {
+            } else if shown == 0 {
                 nothing_found(&mut frame, text);
             }
-            let help = match self.view {
-                View::Traffic => texts.help_traffic,
-                View::Quality => texts.help_quality,
-            };
-            let count = count(texts, texts.app_count, rows.len(), model.apps.len());
-            frame.footer(self.notice, &count, help, None);
+            frame.footer(self.notice, &count(texts, counted, shown, all), help, None);
         }
         frame.chart_tooltip(series);
         if let Some(alert) = self.alerts.last() {
@@ -1182,6 +1231,16 @@ fn found_apps<'a>(
     rows.filter_map(|(id, app)| Some((id, app, search.app(id, app)?))).collect()
 }
 
+/// Open ports, and whether their app has traffic to show.
+fn found_ports<'a>(
+    model: &'a Model,
+    search: &Search,
+    (by, descending): (SortBy, bool),
+) -> Vec<(&'a OpenPort, bool)> {
+    let rows = model.sorted_ports(by, descending).into_iter().filter(|open| search.port(open));
+    rows.map(|open| (open, model.apps.contains_key(&open.app))).collect()
+}
+
 fn found_connections<'a>(
     app: &'a AppTraffic,
     search: &Search,
@@ -1209,7 +1268,7 @@ mod tests {
     use super::*;
     use crate::gfx::{Coverage, Drawn};
     use crate::i18n::ENGLISH;
-    use crate::model::{Owner, Protocol, Quality, Reading, Remote, Traffic, Usage};
+    use crate::model::{Listener, Owner, Protocol, Quality, Reading, Remote, Traffic, Usage};
     use crate::quota::{Date, Moment};
     use crate::settings::HEAVY_USE;
     use std::sync::Arc;
@@ -1219,7 +1278,7 @@ mod tests {
         let owner = Arc::new(Owner::from(name));
         let traffic = Traffic { rx, tx };
         let quality = Quality::new(rx as f64 / 1e6, 0.001, 0, traffic);
-        Usage { owner, remote: Some(remote), traffic, quality }
+        Usage { owner, remote: Some(remote), route: None, traffic, quality }
     }
 
     fn app(names: &[&str]) -> App {
@@ -1315,7 +1374,37 @@ mod tests {
         assert_eq!(app.selected, Some("slow".into()));
         app.render(560, 460, 2.0, false);
         app.handle(Event::Key(Key::Tab));
+        assert_eq!((app.view, app.sort), (View::Ports, SortBy::Reach));
+        app.handle(Event::Key(Key::Tab));
         assert_eq!((app.view, app.sort), (View::Traffic, SortBy::Download));
+    }
+
+    #[test]
+    fn a_port_leads_to_the_traffic_of_its_app() {
+        let mut app = app(&["server"]);
+        let listener = |name: &str, address: [u8; 4], port| Listener {
+            owner: Arc::new(Owner::from(name)),
+            address: address.into(),
+            port,
+        };
+        let listeners = vec![listener("quiet", [0; 4], 22), listener("server", [127, 0, 0, 1], 80)];
+        let reading = Reading { listeners, complete: true, ..Reading::default() };
+        app.update(Update { reading, seconds: 1.0, notice: None });
+        app.select(Some("server".into()));
+        let tab = app.layout().tab(2);
+        click(&mut app, tab);
+        assert_eq!((app.view, &app.selected), (View::Ports, &None));
+        for (width, height) in [(560, 460), (880, 720)] {
+            app.render(width, height, 1.0, true);
+        }
+        // What the network can reach comes first. It has no traffic to show.
+        let row = |app: &App, index| app.layout().row(index, layout::ROW, 0.0);
+        let first = row(&app, 0);
+        click(&mut app, first);
+        assert_eq!(app.view, View::Ports);
+        let second = row(&app, 1);
+        click(&mut app, second);
+        assert_eq!((app.view, &app.selected), (View::Traffic, &Some("server".into())));
     }
 
     #[test]
@@ -1510,7 +1599,7 @@ mod tests {
     #[test]
     fn a_limit_warns_and_is_shown() {
         let mut app = app(&["a"]);
-        app.settings.limit = Some(Limit { bytes: 1000, renewal: Renewal::Never });
+        app.settings.limit = Some(Limit { bytes: 1000, renewal: Renewal::Never, metered_only: false });
         app.apply_settings();
         let apps = vec![usage("a", 850, 0)];
         let reading = Reading { total: Traffic { rx: 850, tx: 0 }, apps, ..Reading::default() };

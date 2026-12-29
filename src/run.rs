@@ -426,7 +426,7 @@ mod tests {
             let remote = Remote { address: [1, 1, 1, 1].into(), port: 443, protocol: Protocol::Tcp };
             let traffic = Traffic { rx, tx: 0 };
             let quality = Quality::new(0.0204, 0.001, 0, traffic);
-            Usage { owner, remote: Some(remote), traffic, quality }
+            Usage { owner, remote: Some(remote), route: None, traffic, quality }
         };
         let apps =
             vec![usage("npm", &[50, 9], 4_000), usage("git", &[51, 50, 9], 1_000), usage("x", &[9], 7)];

@@ -1,7 +1,7 @@
 //! Linux window: speaks X11 directly, which also covers Wayland desktops
 //! through XWayland.
 
-mod dbus;
+mod notifier;
 mod protocol;
 #[cfg(target_env = "gnu")]
 mod text;
@@ -10,7 +10,7 @@ use super::autostart;
 use crate::collect::{self, Update};
 use crate::gfx::DrawText;
 use crate::ui::{App, DEFAULT_SIZE, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
-use dbus::Notifier;
+use notifier::Notifier;
 use protocol::{Connection, Message, read_message, u16_at, u32_at};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,10 +24,10 @@ enum Input {
 
 /// A fully static program cannot load the libraries that draw other scripts.
 pub fn draw_text() -> Option<DrawText> {
-    #[cfg(target_env = "gnu")]
-    return text::is_available().then_some(text::draw);
-    #[cfg(not(target_env = "gnu"))]
-    None
+    cfg_select! {
+        target_env = "gnu" => text::is_available().then_some(text::draw),
+        _ => None,
+    }
 }
 
 /// Where programs store their settings, by the XDG rules.

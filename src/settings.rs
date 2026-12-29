@@ -88,7 +88,7 @@ impl Settings {
         let one_of = |choices: &[u32], value: &str, before: u32| {
             value.parse().ok().filter(|value| choices.contains(value)).unwrap_or(before)
         };
-        let mut limit = Limit { bytes: 0, renewal: Renewal::Monthly(1) };
+        let mut limit = Limit { bytes: 0, renewal: Renewal::Monthly(1), metered_only: false };
         for (name, value) in pairs(text) {
             match name {
                 "language" => this.language = Language::by_code(value),
@@ -105,17 +105,17 @@ impl Settings {
                 "look_up_site_names" => this.site_names = value == "yes",
                 "limit_bytes" => limit.bytes = value.parse().unwrap_or(0),
                 "limit_renews" => limit.renewal = Renewal::read(value).unwrap_or(limit.renewal),
+                "limit_metered_only" => limit.metered_only = value == "yes",
                 "alert_new_apps" => this.alerts.new_apps = value == "yes",
                 "alert_long_uploads" => this.alerts.long_uploads = value == "yes",
                 "alert_heavy_use" => {
                     this.alerts.heavy_use = value.parse().ok().filter(|bytes| HEAVY_USE.contains(bytes));
                 }
-                "app_limit" => {
+                "app_limit"
                     if let Some((bytes, app)) = value.split_once(' ')
-                        && let Some(bytes) = bytes.parse().ok().filter(|bytes| *bytes > 0)
-                    {
-                        this.alerts.app_limits.insert(app.to_owned(), bytes);
-                    }
+                        && let Some(bytes) = bytes.parse().ok().filter(|bytes| *bytes > 0) =>
+                {
+                    this.alerts.app_limits.insert(app.to_owned(), bytes);
                 }
                 "small_window" => this.small_window = value == "yes",
                 _ => {}
@@ -145,6 +145,7 @@ impl Settings {
         if let Some(limit) = self.limit {
             add("limit_bytes", &limit.bytes.to_string());
             add("limit_renews", &limit.renewal.write());
+            add("limit_metered_only", yes(limit.metered_only));
         }
         add("alert_new_apps", yes(self.alerts.new_apps));
         add("alert_long_uploads", yes(self.alerts.long_uploads));
@@ -223,7 +224,7 @@ mod tests {
             span: 10,
             bits: true,
             site_names: true,
-            limit: Some(Limit { bytes: 5_000_000_000, renewal: Renewal::Monthly(31) }),
+            limit: Some(Limit { bytes: 5_000_000_000, renewal: Renewal::Monthly(31), metered_only: true }),
             alerts: Rules {
                 new_apps: true,
                 long_uploads: true,

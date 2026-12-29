@@ -265,8 +265,7 @@ impl Canvas {
         };
         let mut parts: Vec<Vec<Point>> =
             (0..points.len()).filter(|&i| is_corner(i)).map(|i| circle(points[i], half)).collect();
-        for pair in points.windows(2) {
-            let ((ax, ay), (bx, by)) = (pair[0], pair[1]);
+        for &[(ax, ay), (bx, by)] in points.array_windows() {
             let length = (bx - ax).hypot(by - ay);
             if length > 0.0 {
                 let (nx, ny) = ((ay - by) / length * half, (bx - ax) / length * half);
@@ -457,37 +456,6 @@ pub fn rounded(area: Rect, radius: f32) -> Vec<Point> {
         .collect()
 }
 
-/// A smooth curve through all points that never rises above or falls below its
-/// neighbors, so it shows no value that was not measured.
-pub fn smooth(points: &[Point]) -> Vec<Point> {
-    const STEPS: u8 = 5;
-    let slope = |i: usize| (points[i + 1].1 - points[i].1) / (points[i + 1].0 - points[i].0);
-    let tangent = |i: usize| {
-        if i == 0 || i + 1 >= points.len() {
-            return 0.0;
-        }
-        let (before, after) = (slope(i - 1), slope(i));
-        // Flat at peaks and valleys; the harmonic mean elsewhere.
-        if before * after <= 0.0 { 0.0 } else { 2.0 * before * after / (before + after) }
-    };
-    let mut curve = Vec::with_capacity(points.len() * usize::from(STEPS));
-    for i in 1..points.len() {
-        let ((x0, y0), (x1, y1)) = (points[i - 1], points[i]);
-        let (width, start, end) = (x1 - x0, tangent(i - 1), tangent(i));
-        curve.extend((0..STEPS).map(|step| {
-            let t = f32::from(step) / f32::from(STEPS);
-            let (t2, t3) = (t * t, t * t * t);
-            let y = (2.0 * t3 - 3.0 * t2 + 1.0) * y0
-                + (t3 - 2.0 * t2 + t) * width * start
-                + (3.0 * t2 - 2.0 * t3) * y1
-                + (t3 - t2) * width * end;
-            (x0 + t * width, y)
-        }));
-    }
-    curve.extend(points.last());
-    curve
-}
-
 fn circle((cx, cy): Point, radius: f32) -> Vec<Point> {
     let steps = (radius.sqrt() * 8.0).clamp(12.0, 160.0) as usize;
     (0..steps)
@@ -540,18 +508,6 @@ fn blend(under: u32, over: u32, alpha: f32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn smooth_curves_stay_between_their_points() {
-        let points = [(0.0, 0.0), (1.0, 5.0), (2.0, 5.0), (3.0, 1.0), (4.0, 9.0)];
-        let curve = smooth(&points);
-        for (i, pair) in points.windows(2).enumerate() {
-            let (low, high) = (pair[0].1.min(pair[1].1), pair[0].1.max(pair[1].1));
-            assert!(curve[i * 5..=i * 5 + 5].iter().all(|p| (low..=high).contains(&p.1)), "{curve:?}");
-        }
-        assert_eq!(curve.last(), points.last());
-        assert!(smooth(&[]).is_empty());
-    }
 
     #[test]
     fn bold_text_has_more_ink() {

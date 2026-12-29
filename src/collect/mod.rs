@@ -2,9 +2,13 @@
 
 #[cfg(any(target_os = "linux", test))]
 mod dns;
+#[cfg(not(target_os = "macos"))]
+mod metered;
 mod names;
 mod owners;
 mod reverse;
+#[cfg(not(target_os = "macos"))]
+mod routes;
 
 #[cfg(target_os = "linux")]
 #[path = "linux/mod.rs"]
@@ -239,7 +243,7 @@ mod tests {
     #[test]
     fn a_new_pace_ends_a_long_wait() {
         let pace = Pace::default();
-        pace.set(Duration::from_secs(60));
+        pace.set(Duration::from_mins(1));
         let waiting = pace.clone();
         let started = Instant::now();
         let waiter = std::thread::spawn(move || waiting.wait(started));

@@ -13,6 +13,7 @@ use crate::i18n::{Texts, fill};
 use crate::platform::HIDDEN;
 use crate::ui::{App, DEFAULT_SIZE, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::mem::DropGuard;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -180,19 +181,18 @@ pub fn languages() -> Vec<String> {
     // SAFETY: the array holds NSString objects, whose text is copied before the
     // array is released.
     unsafe {
-        let pool = objc_autoreleasePoolPush();
+        let _pool = DropGuard::new(objc_autoreleasePoolPush(), |pool| objc_autoreleasePoolPop(pool));
         let list = CFLocaleCopyPreferredLanguages();
-        let count = send!(list, c"count"; usize);
-        let names = (0..count).map(|index| {
-            let name = send!(list, c"objectAtIndex:", index => usize; Id);
-            CStr::from_ptr(send!(name, c"UTF8String"; *const c_char)).to_string_lossy().into_owned()
-        });
-        let names = names.collect();
-        if !list.is_null() {
-            CFRelease(list);
+        if list.is_null() {
+            return Vec::new();
         }
-        objc_autoreleasePoolPop(pool);
-        names
+        let list = DropGuard::new(list, |list| CFRelease(list));
+        let count = send!(*list, c"count"; usize);
+        let names = (0..count).map(|index| {
+            let name = send!(*list, c"objectAtIndex:", index => usize; Id);
+            CStr::from_ptr(send!(name, c"UTF8String"; *const c_char)).display().to_string()
+        });
+        names.collect()
     }
 }
 
@@ -436,16 +436,16 @@ fn ns_image(image: &Image, width: f64) -> Id {
     // object is released after the image has retained it.
     unsafe {
         let data = CFDataCreate(null_mut(), bytes.as_ptr(), bytes.len().cast_signed());
-        let provider = CGDataProviderCreateWithCFData(data);
+        let data = DropGuard::new(data, |data| CFRelease(data));
+        let provider = CGDataProviderCreateWithCFData(*data);
+        let provider = DropGuard::new(provider, |provider| CGDataProviderRelease(provider));
         let space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        let space = DropGuard::new(space, |space| CGColorSpaceRelease(space));
         let (w, h) = (image.width, image.height);
-        let picture = CGImageCreate(w, h, 8, 32, w * 4, space, ALPHA_LAST, provider, null(), true, 0);
+        let picture = CGImageCreate(w, h, 8, 32, w * 4, *space, ALPHA_LAST, *provider, null(), true, 0);
+        let picture = DropGuard::new(picture, |picture| CGImageRelease(picture));
         let result = send!(class(c"NSImage"), c"alloc"; Id);
-        let result = send!(result, c"initWithCGImage:size:", picture => Id, size => Point; Id);
-        CGImageRelease(picture);
-        CGColorSpaceRelease(space);
-        CGDataProviderRelease(provider);
-        CFRelease(data);
+        let result = send!(result, c"initWithCGImage:size:", *picture => Id, size => Point; Id);
         send!(result, c"autorelease"; Id)
     }
 }
@@ -914,7 +914,7 @@ fn type_text(view: Id, text: Id) {
         if bytes.is_null() {
             return;
         }
-        CStr::from_ptr(bytes).to_string_lossy().into_owned()
+        CStr::from_ptr(bytes).display().to_string()
     };
     // AppKit gives keys without a character, such as F1, a code in this range.
     for c in text.trim().chars().filter(|c| !('\u{f700}'..='\u{f8ff}').contains(c)) {
@@ -944,19 +944,19 @@ unsafe fn rect_of(object: Id, selector: &CStr) -> RectF {
     // structs of this size through a hidden pointer, which needs the `_stret`
     // entry point.
     unsafe {
-        #[cfg(target_arch = "x86_64")]
-        {
-            let function: unsafe extern "C" fn(*mut RectF, Id, Sel) =
-                std::mem::transmute(objc_msgSend_stret as unsafe extern "C" fn());
-            let mut out = RectF::default();
-            function(&mut out, object, sel_registerName(selector.as_ptr()));
-            out
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let function: unsafe extern "C" fn(Id, Sel) -> RectF =
-                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-            function(object, sel_registerName(selector.as_ptr()))
+        cfg_select! {
+            target_arch = "x86_64" => {
+                let function: unsafe extern "C" fn(*mut RectF, Id, Sel) =
+                    std::mem::transmute(objc_msgSend_stret as unsafe extern "C" fn());
+                let mut out = RectF::default();
+                function(&mut out, object, sel_registerName(selector.as_ptr()));
+                out
+            }
+            _ => {
+                let function: unsafe extern "C" fn(Id, Sel) -> RectF =
+                    std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+                function(object, sel_registerName(selector.as_ptr()))
+            }
         }
     }
 }

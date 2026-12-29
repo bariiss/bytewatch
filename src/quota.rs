@@ -2,7 +2,7 @@
 
 use crate::collect::counted_since;
 use crate::geo;
-use crate::model::{Reading, Traffic};
+use crate::model::{Reading, Route, Traffic};
 use crate::settings::pairs;
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -163,6 +163,14 @@ impl Renewal {
 pub struct Limit {
     pub bytes: u64,
     pub renewal: Renewal,
+    /// Counts only on networks where the system says that data costs money.
+    pub metered_only: bool,
+}
+
+impl Limit {
+    pub fn counts(self, metered: bool) -> bool {
+        metered || !self.metered_only
+    }
 }
 
 /// How serious the use of a limit is.
@@ -224,7 +232,13 @@ impl Meter {
     /// Adds a reading. Returns a level when the user should hear about it, which
     /// happens once per period. `boot` changes with every start of the system.
     pub fn record(&mut self, reading: &Reading, limit: Limit, now: Moment, boot: &str) -> Option<Level> {
-        let mut used = if self.caught_up { internet(reading) } else { self.missed(reading, boot) };
+        let counts = limit.counts(reading.metered);
+        let mut used = match () {
+            () if !counts => 0,
+            // Nobody knows which network was used while we were not running.
+            () if self.caught_up || limit.metered_only => internet(reading),
+            () => self.missed(reading, boot),
+        };
         if let Some(start) = limit.renewal.start(now.date).filter(|start| *start > self.start) {
             // Part of what we missed may belong to the period before.
             let since_start = now.number() - start.number() * DAY;
@@ -236,7 +250,7 @@ impl Meter {
             self.apps.clear();
         }
         self.used += used;
-        for usage in &reading.apps {
+        for usage in reading.apps.iter().filter(|_| counts) {
             if !usage.remote.is_some_and(|remote| geo::is_local(remote.address)) {
                 *self.apps.entry(usage.owner.app.name.clone()).or_default() += usage.traffic.sum();
             }
@@ -321,12 +335,13 @@ impl Meter {
 ///
 /// The interfaces count everything. Subtracting what went to local addresses is
 /// right, except in a VPN: there, company addresses are reached over the
-/// internet. The VPN's own connection shows that, so its traffic is the least
-/// that counts.
+/// internet. If it is not clear which connections are in the VPN, its own
+/// connection shows that, so public traffic is the least that counts.
 fn internet(reading: &Reading) -> u64 {
     let (mut local, mut public) = (0, 0);
     for usage in &reading.apps {
         match usage.remote {
+            _ if usage.route == Some(Route::Vpn) => {}
             Some(remote) if geo::is_local(remote.address) => local += usage.traffic.sum(),
             Some(_) => public += usage.traffic.sum(),
             None => {}
@@ -367,7 +382,7 @@ mod tests {
     const HOME: [u8; 4] = [192, 168, 1, 9];
 
     fn limit(bytes: u64, renewal: Renewal) -> Limit {
-        Limit { bytes, renewal }
+        Limit { bytes, renewal, metered_only: false }
     }
 
     #[test]
@@ -399,6 +414,11 @@ mod tests {
         // The VPN carries 100 for "a", which seems to talk to a local address.
         let mut vpn = reading(&[("a", HOME, 100), ("vpn", PUBLIC, 104)], 0);
         vpn.total = Traffic { rx: 104, tx: 0 };
+        assert_eq!(internet(&vpn), 104);
+        // Knowing the way helps when the VPN's own connection cannot be seen.
+        vpn.apps.pop();
+        assert_eq!(internet(&vpn), 4);
+        vpn.apps[0].route = Some(Route::Vpn);
         assert_eq!(internet(&vpn), 104);
         // Without attribution everything counts.
         assert_eq!(internet(&Reading { total: Traffic { rx: 5, tx: 5 }, ..Reading::default() }), 10);
@@ -444,6 +464,25 @@ mod tests {
         next_month.seen = at("2026-12-31", 0).number();
         next_month.record(&reading(&[], 1_200), limit, at("2027-01-02", 0), "boot 1");
         assert_eq!((next_month.used(), next_month.start), (100, date("2027-01-01")));
+    }
+
+    #[test]
+    fn can_count_only_where_data_costs_money() {
+        let limit = Limit { metered_only: true, ..limit(100, Renewal::Never) };
+        let mut meter = Meter::new(at("2026-12-10", 0));
+        let mut use_bytes = |bytes, metered| {
+            let reading = Reading { metered, ..reading(&[("app", PUBLIC, bytes)], 1_000) };
+            let news = meter.record(&reading, limit, at("2026-12-10", 1), "boot 1");
+            (news, meter.used(), meter.top_app().is_some())
+        };
+        assert_eq!(use_bytes(500, false), (None, 0, false));
+        assert_eq!(use_bytes(85, true), (Some(Level::Near), 85, true));
+        assert_eq!(use_bytes(500, false), (None, 85, true));
+        // What happened in the meantime may have been on another network.
+        let mut later = Meter::read(&meter.write()).unwrap();
+        let reading = Reading { metered: true, ..reading(&[("app", PUBLIC, 5)], 9_000) };
+        later.record(&reading, limit, at("2026-12-10", 2), "boot 1");
+        assert_eq!(later.used(), 90);
     }
 
     #[test]

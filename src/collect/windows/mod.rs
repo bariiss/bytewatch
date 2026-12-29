@@ -4,11 +4,14 @@
 //! Windows only lets administrators listen to these events. Without that right
 //! Bytewatch shows totals and offers to restart as administrator.
 
+use super::metered::Metered;
 use super::owners::{Owners, Process};
+use super::routes::Routes;
 use super::{Counters, Notice};
-use crate::model::{Owner, Protocol, Quality, Reading, Remote, Traffic, Usage};
+use crate::model::{Listener, Owner, Protocol, Quality, Reading, Remote, Traffic, Usage};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::mem::DropGuard;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,7 +88,8 @@ unsafe extern "system" {
 /// What the event thread hands to the collector.
 #[derive(Default)]
 struct Events {
-    traffic: HashMap<(u32, Remote), Traffic>,
+    /// With the address that was used on this computer.
+    traffic: HashMap<(u32, Remote), (Traffic, IpAddr)>,
     /// Programs started while we are running. Events arrive late, so a short
     /// program may be gone before anyone could ask Windows about it.
     started: HashMap<u32, Process>,
@@ -100,6 +104,7 @@ fn events() -> MutexGuard<'static, Events> {
     EVENTS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+mod network;
 mod tcp;
 
 pub struct Collector {
@@ -112,6 +117,8 @@ pub struct Collector {
     /// Processes that ended before the previous sample.
     ended: Vec<u32>,
     paths: tcp::Paths,
+    routes: Routes,
+    metered: Metered,
 }
 
 impl Collector {
@@ -123,6 +130,8 @@ impl Collector {
             owners: Owners::default(),
             ended: Vec::new(),
             paths: tcp::Paths::default(),
+            routes: Routes::new(network::addresses),
+            metered: Metered::watch(network::is_metered),
         };
         this.sample(); // Sets the baseline.
         this
@@ -140,18 +149,25 @@ impl Collector {
             )
         };
         let paths = if self.sees_apps() { self.paths.sample() } else { HashMap::new() };
+        self.routes.refresh();
+        let mut owner = |pid: u32, unknown: &str| {
+            const SYSTEM: u32 = 4;
+            let process = |pid: u32| self.started.get(&pid).cloned().or_else(|| process(pid));
+            let found = self.owners.find(pid, process, arguments);
+            found.unwrap_or_else(|| Arc::new(Owner::from(if pid <= SYSTEM { "System" } else { unknown })))
+        };
+        let listeners = tcp::listening().into_iter();
+        let listeners = listeners
+            .map(|(pid, address, port)| Listener { owner: owner(pid, "System"), address, port })
+            .collect();
         let apps = traffic
             .into_iter()
-            .map(|((pid, remote), traffic)| {
-                let process = |pid: u32| self.started.get(&pid).cloned().or_else(|| process(pid));
-                let owner = self.owners.find(pid, process, arguments).unwrap_or_else(|| {
-                    const SYSTEM: u32 = 4;
-                    Arc::new(Owner::from(if pid <= SYSTEM { "System" } else { "Ended processes" }))
-                });
+            .map(|((pid, remote), (traffic, local))| {
+                let owner = owner(pid, "Ended processes");
                 let quality = paths.get(&(pid, remote)).map_or_else(Quality::default, |path| {
                     Quality::new(path.latency, path.variation, path.resent, traffic)
                 });
-                Usage { owner, remote: Some(remote), traffic, quality }
+                Usage { owner, remote: Some(remote), route: self.routes.find(local), traffic, quality }
             })
             .collect();
         // Processes stay for one more sample, for events that arrive late.
@@ -165,7 +181,8 @@ impl Collector {
         let total = self.interfaces.total(&interfaces);
         // Events arrive up to a second after the interface counters, so a gap
         // between the two is only meaningful when there are no events at all.
-        Reading { total, apps, complete: self.sees_apps(), interfaces, sites }
+        let (complete, metered) = (self.sees_apps(), self.metered.get());
+        Reading { total, apps, complete, interfaces, sites, listeners, metered }
     }
 
     /// Other programs can end the session, and then no more events arrive.
@@ -261,9 +278,7 @@ impl SessionProperties {
 
     /// The process that a session of ours belongs to.
     fn owner(&self) -> Option<u32> {
-        let (name, _) = self.0[Self::HEADER..][..Self::NAME].as_chunks();
-        let name = name.iter().map(|unit| u16::from_ne_bytes(*unit)).take_while(|unit| *unit != 0);
-        let name = String::from_utf16(&name.collect::<Vec<_>>()).ok()?;
+        let (name, _) = text(&self.0[Self::HEADER..][..Self::NAME]);
         name.strip_prefix(SESSION_PREFIX)?.parse().ok()
     }
 
@@ -357,8 +372,11 @@ unsafe extern "system" fn on_event(record: *const u8) {
         (provider, id, creator, time, std::slice::from_raw_parts(data, usize::from(len)))
     };
     if provider == KERNEL_NETWORK {
-        if let Some((pid, remote, traffic)) = transfer(id, data) {
-            *events().traffic.entry((pid, remote)).or_default() += traffic;
+        if let Some((pid, remote, local, traffic)) = transfer(id, data) {
+            let mut events = events();
+            let entry = events.traffic.entry((pid, remote)).or_insert((Traffic::default(), local));
+            entry.0 += traffic;
+            entry.1 = local;
         }
     } else if provider == DNS_CLIENT {
         const FINISHED: u16 = 3008;
@@ -372,10 +390,8 @@ unsafe extern "system" fn on_event(record: *const u8) {
         const ENDED: u16 = 2;
         let Some(pid) = u32_at(data, 0) else { return };
         match id {
-            STARTED => {
-                if let Some(path) = image_path(data) {
-                    events().started.insert(pid, Process { parent: creator, started: time, path });
-                }
+            STARTED if let Some(path) = image_path(data) => {
+                events().started.insert(pid, Process { parent: creator, started: time, path });
             }
             ENDED => events().ended.push(pid),
             _ => {}
@@ -388,8 +404,14 @@ unsafe extern "system" fn on_event(record: *const u8) {
 fn image_path(data: &[u8]) -> Option<String> {
     let prefix: Vec<u8> = r"\Device\".encode_utf16().flat_map(u16::to_le_bytes).collect();
     let start = data.windows(prefix.len()).position(|window| window == prefix)?;
-    let units = data[start..].as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes(*unit));
-    Some(char::decode_utf16(units.take_while(|unit| *unit != 0)).map(|c| c.unwrap_or('\u{fffd}')).collect())
+    Some(text(&data[start..]).0)
+}
+
+/// Text up to the zero that ends it, and how many bytes both take.
+fn text(data: &[u8]) -> (String, usize) {
+    let units = data.as_chunks::<2>().0.iter().take_while(|unit| **unit != [0, 0]);
+    let len = 2 * units.count();
+    (String::from_utf16le_lossy(&data[..len]), len + 2)
 }
 
 /// Reads the event of a finished DNS lookup: the name, its type (u32), options
@@ -397,11 +419,6 @@ fn image_path(data: &[u8]) -> Option<String> {
 /// "type:  5 www.example.com;93.184.216.34;".
 fn finished_lookup(data: &[u8]) -> Option<(String, Vec<IpAddr>)> {
     const NAME_SERVICES: [u32; 2] = [1, 28]; // IPv4 and IPv6 addresses
-    let text = |data: &[u8]| {
-        let units = data.as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes(*unit));
-        let units: Vec<u16> = units.take_while(|unit| *unit != 0).collect();
-        (String::from_utf16_lossy(&units), units.len() * 2 + 2)
-    };
     let (name, end) = text(data);
     if !NAME_SERVICES.contains(&u32_at(data, end)?) || u32_at(data, end + 12)? != 0 {
         return None;
@@ -416,8 +433,9 @@ fn u32_at(data: &[u8], at: usize) -> Option<u32> {
 }
 
 /// Reads a "data sent" or "data received" event. The payload starts with the
-/// process id, the size, both addresses and both ports.
-fn transfer(id: u16, data: &[u8]) -> Option<(u32, Remote, Traffic)> {
+/// process id, the size, both addresses and both ports. Returns the process, the
+/// other end, our own address and the size.
+fn transfer(id: u16, data: &[u8]) -> Option<(u32, Remote, IpAddr, Traffic)> {
     let (address_len, received) = match id {
         10 | 42 => (4, false),  // TCP and UDP over IPv4, sent
         11 | 43 => (4, true),   // TCP and UDP over IPv4, received
@@ -440,7 +458,7 @@ fn transfer(id: u16, data: &[u8]) -> Option<(u32, Remote, Traffic)> {
     }
     let traffic = if received { Traffic { rx: size, tx: 0 } } else { Traffic { rx: 0, tx: size } };
     let protocol = if matches!(id, 10 | 11 | 26 | 27) { Protocol::Tcp } else { Protocol::Udp };
-    Some((pid, Remote { address: remote, port: u16::from_be_bytes(*port), protocol }, traffic))
+    Some((pid, Remote { address: remote, port: u16::from_be_bytes(*port), protocol }, local, traffic))
 }
 
 /// Runs `query` with a handle that allows basic questions about a process.
@@ -452,9 +470,8 @@ fn with_process<T>(pid: u32, query: impl FnOnce(*mut c_void) -> Option<T>) -> Op
         if process.is_null() {
             return None;
         }
-        let answer = query(process);
-        CloseHandle(process);
-        answer
+        let process = DropGuard::new(process, |process| _ = CloseHandle(process));
+        query(*process)
     }
 }
 
@@ -603,12 +620,12 @@ mod tests {
         let v4 = event(42, 1500, &[1, 1, 1, 1], &[10, 0, 0, 2]);
         let remote = |address: IpAddr, protocol| Remote { address, port: 443, protocol };
         let tcp = remote([1, 1, 1, 1].into(), Protocol::Tcp);
-        assert_eq!(transfer(11, &v4), Some((42, tcp, Traffic { rx: 1500, tx: 0 })));
+        assert_eq!(transfer(11, &v4), Some((42, tcp, [10, 0, 0, 2].into(), Traffic { rx: 1500, tx: 0 })));
         let udp = remote([1, 1, 1, 1].into(), Protocol::Udp);
-        assert_eq!(transfer(42, &v4), Some((42, udp, Traffic { rx: 0, tx: 1500 })));
+        assert_eq!(transfer(42, &v4), Some((42, udp, [10, 0, 0, 2].into(), Traffic { rx: 0, tx: 1500 })));
         let v6 = event(7, 99, &[0x20; 16], &[0xfe; 16]);
         let udp = remote([0x20; 16].into(), Protocol::Udp);
-        assert_eq!(transfer(59, &v6), Some((7, udp, Traffic { rx: 99, tx: 0 })));
+        assert_eq!(transfer(59, &v6), Some((7, udp, [0xfe; 16].into(), Traffic { rx: 99, tx: 0 })));
         assert_eq!(transfer(12, &v4), None);
         assert_eq!(transfer(11, &v4[..10]), None);
         assert_eq!(transfer(11, &v4[..16]), None);

@@ -2,7 +2,7 @@
 //!
 //! Usage: cargo run --example banner -- docs/social-preview.png
 
-use bytewatch::gfx::{Align, Canvas, Font, Style, Weight, png, smooth};
+use bytewatch::gfx::{Align, Canvas, Font, Style, Weight, png};
 use bytewatch::ui::icon;
 
 const SIZE: (usize, usize) = (1280, 640);
@@ -17,18 +17,20 @@ fn main() {
     // The same mirrored chart as in the app.
     let zero = 506.0;
     for (side, color, speed) in [(-1.0, DOWNLOAD, 1.0f32), (0.62, UPLOAD, 1.4)] {
-        let points: Vec<_> = (0..=32u8)
+        let mut level = 0.4;
+        let points: Vec<_> = (0..=128u8)
             .map(|step| {
-                let x = f32::from(step) * 40.0;
-                let wave = (x / 97.0 * speed).sin() + (x / 41.0 + speed).sin() * 0.45 + 1.5;
-                (x, zero + side * (8.0 + wave * 33.0))
+                // Peaks that start at once and fade, as when pages load.
+                let x = f32::from(step);
+                let chance = ((x * 12.9898 * speed).sin() * 43758.547).fract().abs();
+                level = if chance > 0.87 { chance } else { level * 0.7 + chance * 0.13 };
+                (x * 10.0, zero + side * (6.0 + level * 105.0))
             })
             .collect();
-        let curve = smooth(&points);
-        let mut area = curve.clone();
+        let mut area = points.clone();
         area.extend([(1280.0, zero), (0.0, zero)]);
         canvas.gradient(area, color, (zero, 0.08), (zero + side * 110.0, 0.55));
-        canvas.polyline(&curve, 3.0, color);
+        canvas.polyline(&points, 2.5, color);
     }
 
     icon::draw(&mut canvas, (104.0, 88.0), 290.0, 1.0);

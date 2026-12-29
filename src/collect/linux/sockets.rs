@@ -18,7 +18,8 @@ unsafe extern "C" {
 pub struct TcpSocket {
     pub inode: Inode,
     cookie: u64,
-    /// Port on this computer.
+    /// Address and port on this computer.
+    pub local: IpAddr,
     pub port: u16,
     pub remote: Remote,
     pub traffic: Traffic,
@@ -34,17 +35,35 @@ impl TcpSocket {
     }
 }
 
+/// A socket that waits for connections.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Listening {
+    pub inode: Inode,
+    pub address: IpAddr,
+    pub port: u16,
+}
+
+/// Everything the kernel says about TCP at one moment.
+#[derive(Debug, Default)]
+struct Dump {
+    sockets: Vec<TcpSocket>,
+    listening: Vec<Listening>,
+}
+
 /// Byte counters of the sockets seen in the previous sample.
 #[derive(Debug, Default)]
 pub struct SocketCounters {
     last: Option<HashMap<u64, (Traffic, u64)>>,
+    pub listening: Vec<Listening>,
 }
 
 impl SocketCounters {
     /// Bytes per socket since the previous call. After a failed query the old
     /// counters stay, so the next call catches up.
     pub fn sample(&mut self) -> Vec<TcpSocket> {
-        tcp_sockets().map(|sockets| self.deltas(&sockets)).unwrap_or_default()
+        let Ok(dump) = tcp_sockets() else { return Vec::new() };
+        self.listening = dump.listening;
+        self.deltas(&dump.sockets)
     }
 
     /// The first call only sets the baseline. Sockets that appear later are new,
@@ -68,11 +87,11 @@ impl SocketCounters {
 }
 
 /// Asks the kernel for every TCP socket and its byte counters.
-fn tcp_sockets() -> io::Result<Vec<TcpSocket>> {
+fn tcp_sockets() -> io::Result<Dump> {
     const AF_NETLINK: c_int = 16;
     const SOCK_DIAG: c_int = 4;
     let fd = open_socket(AF_NETLINK, SOCK_DGRAM, SOCK_DIAG)?;
-    let mut found = Vec::new();
+    let mut found = Dump::default();
     let mut buffer = vec![0u8; 64 * 1024];
     for family in [2u8, 10] {
         let request = diag_request(family);
@@ -107,7 +126,7 @@ fn diag_request(family: u8) -> [u8; 72] {
 }
 
 /// Collects sockets from one datagram. Returns true at the end of the dump.
-fn parse_diag(mut data: &[u8], found: &mut Vec<TcpSocket>) -> bool {
+fn parse_diag(mut data: &[u8], found: &mut Dump) -> bool {
     const HEADER: usize = 16;
     const DONE: u16 = 3;
     const ERROR: u16 = 2;
@@ -117,10 +136,23 @@ fn parse_diag(mut data: &[u8], found: &mut Vec<TcpSocket>) -> bool {
         if matches!(u16_at(message, 4), Some(DONE | ERROR)) {
             return true;
         }
-        found.extend(tcp_socket(&message[HEADER..]));
+        found.sockets.extend(tcp_socket(&message[HEADER..]));
+        found.listening.extend(listening(&message[HEADER..]));
         data = data.get(len.next_multiple_of(4)..).unwrap_or_default();
     }
     false
+}
+
+/// Reads `inet_diag_msg` of a socket that waits for connections.
+fn listening(message: &[u8]) -> Option<Listening> {
+    const LISTEN: u8 = 10;
+    if *message.get(1)? != LISTEN {
+        return None;
+    }
+    let port = u16::from_be_bytes([*message.get(4)?, *message.get(5)?]);
+    let address = address(message[0], message.get(8..24)?)?;
+    let inode = Inode::from(u32_at(message, 68)?);
+    (inode != 0).then_some(Listening { inode, address, port })
 }
 
 /// Reads `inet_diag_msg` and the `tcp_info` attribute that follows it.
@@ -142,6 +174,7 @@ fn tcp_socket(message: &[u8]) -> Option<TcpSocket> {
         port: u16::from_be_bytes([message[6], message[7]]),
         protocol: Protocol::Tcp,
     };
+    let local = address(message[0], message.get(8..24)?)?;
     let port = u16::from_be_bytes([message[4], message[5]]);
     let cookie = u64_at(message, 44)?;
     let inode = Inode::from(u32_at(message, 68)?);
@@ -160,6 +193,7 @@ fn tcp_socket(message: &[u8]) -> Option<TcpSocket> {
             return (inode != 0).then_some(TcpSocket {
                 inode,
                 cookie,
+                local,
                 port,
                 remote,
                 traffic,
@@ -217,6 +251,7 @@ mod tests {
         let socket = |cookie, rx| TcpSocket {
             inode: cookie + 100,
             cookie,
+            local: Ipv4Addr::LOCALHOST.into(),
             port: 9,
             remote,
             traffic: Traffic { rx, tx: 0 },
@@ -233,14 +268,19 @@ mod tests {
 
     #[test]
     fn socket_dump_works_without_privileges() {
-        tcp_sockets().expect("the kernel answers socket queries");
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = open.local_addr().unwrap().port();
+        let dump = tcp_sockets().expect("the kernel answers socket queries");
+        let ours = dump.listening.iter().find(|socket| socket.port == port);
+        assert_eq!(ours.map(|socket| socket.address), Some(Ipv4Addr::LOCALHOST.into()));
     }
 
     #[test]
     fn truncated_messages_do_not_panic() {
         for len in 0..80 {
             assert!(tcp_socket(&vec![2; len.max(1)]).is_none());
-            parse_diag(&vec![9; len], &mut Vec::new());
+            assert!(listening(&vec![10; len]).is_none_or(|_| len >= 72));
+            parse_diag(&vec![9; len], &mut Dump::default());
         }
     }
 }

@@ -1,13 +1,9 @@
-//! Desktop notifications: the part of the D-Bus protocol that they need.
-//!
-//! The connection stays open, because some desktops remove the messages of a
-//! program that left the bus.
+//! The part of the D-Bus protocol that Bytewatch needs: calling a method and
+//! reading its answer.
 
-use crate::ui::TITLE;
 use std::io::{self, Read, Write};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixStream};
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 /// Nothing on the way takes longer than this when it works.
@@ -15,77 +11,34 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// No answer to our requests is longer.
 const LONGEST: usize = 1 << 20;
 
-/// Shows messages from a thread of its own, so a slow desktop holds up nothing.
-pub struct Notifier(Sender<String>);
-
-impl Notifier {
-    pub fn start() -> Self {
-        let (sender, messages) = channel();
-        std::thread::spawn(move || deliver(&messages));
-        Self(sender)
-    }
-
-    pub fn show(&self, message: String) {
-        let _ = self.0.send(message);
-    }
-}
-
-fn deliver(messages: &Receiver<String>) {
-    let mut bus = None;
-    while let Ok(message) = messages.recv() {
-        // A connection that broke in the meantime gets a second chance.
-        let mut result = Err(io::Error::other("not connected"));
-        for _ in 0..2 {
-            result = match &mut bus {
-                Some(bus) => notify(bus, &message),
-                None => Bus::open().and_then(|new| notify(bus.insert(new), &message)),
-            };
-            if result.is_ok() {
-                break;
-            }
-            bus = None;
-        }
-        if let Err(error) = result {
-            eprintln!("bytewatch: cannot show a notification: {error}");
-        }
-    }
-}
-
-fn notify(bus: &mut Bus, message: &str) -> io::Result<()> {
-    const DEFAULT_TIME: i32 = -1;
-    let mut body = Body::default();
-    body.text(TITLE);
-    body.number(0); // Replaces no other message.
-    body.text("bytewatch");
-    body.text(TITLE);
-    // Many desktops read the text as markup.
-    body.text(&message.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"));
-    body.number(0); // No buttons.
-    body.number(0); // No hints, whose entries would start at a multiple of 8.
-    body.align(8);
-    body.number(DEFAULT_TIME.cast_unsigned());
-    let service = "org.freedesktop.Notifications";
-    bus.call(service, "/org/freedesktop/Notifications", service, "Notify", "susssasa{sv}i", &body.0)
-}
-
-struct Bus {
+pub struct Bus {
     stream: UnixStream,
     serial: u32,
 }
 
 impl Bus {
-    fn open() -> io::Result<Self> {
+    /// The bus of the desktop.
+    pub fn session() -> io::Result<Self> {
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS");
+        Self::open(&address.unwrap_or_else(|_| format!("unix:path=/run/user/{}/bus", geteuid())))
+    }
+
+    /// The bus of the computer.
+    pub fn system() -> io::Result<Self> {
+        let address = std::env::var("DBUS_SYSTEM_BUS_ADDRESS");
+        Self::open(address.as_deref().unwrap_or("unix:path=/var/run/dbus/system_bus_socket"))
+    }
+
+    fn open(address: &str) -> io::Result<Self> {
         let user = geteuid();
-        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")
-            .unwrap_or_else(|_| format!("unix:path=/run/user/{user}/bus"));
-        let stream = connect(&address)?;
+        let stream = connect(address)?;
         stream.set_read_timeout(Some(PATIENCE))?;
         stream.set_write_timeout(Some(PATIENCE))?;
         let mut bus = Self { stream, serial: 0 };
         let id: String = user.to_string().bytes().map(|digit| format!("{digit:02x}")).collect();
         bus.stream.write_all(format!("\0AUTH EXTERNAL {id}\r\n").as_bytes())?;
         if !bus.line()?.starts_with("OK ") {
-            return Err(io::Error::other("the session bus refused us"));
+            return Err(io::Error::other("the message bus refused us"));
         }
         bus.stream.write_all(b"BEGIN\r\n")?;
         let name = "org.freedesktop.DBus";
@@ -101,11 +54,11 @@ impl Bus {
             self.stream.read_exact(&mut byte)?;
             line.push(byte[0]);
         }
-        Ok(String::from_utf8_lossy(&line).into_owned())
+        Ok(String::from_utf8_lossy_owned(line))
     }
 
-    /// Calls a method and waits until it is done.
-    fn call(
+    /// Calls a method and waits for its answer.
+    pub fn call(
         &mut self,
         service: &str,
         path: &str,
@@ -113,17 +66,17 @@ impl Bus {
         method: &str,
         signature: &str,
         body: &[u8],
-    ) -> io::Result<()> {
+    ) -> io::Result<Answer> {
         const RETURN: u8 = 2;
         const ERROR: u8 = 3;
         self.serial += 1;
         let request = request(self.serial, [service, path, interface, method, signature], body);
         self.stream.write_all(&request)?;
         loop {
-            let (kind, answers) = self.read()?;
+            let (kind, serial, answer) = self.read()?;
             match kind {
-                RETURN if answers == Some(self.serial) => return Ok(()),
-                ERROR if answers == Some(self.serial) => {
+                RETURN if serial == Some(self.serial) => return Ok(answer),
+                ERROR if serial == Some(self.serial) => {
                     return Err(io::Error::other(format!("{method} was refused")));
                 }
                 _ => {} // Signals, for example that a message was closed.
@@ -131,19 +84,34 @@ impl Bus {
         }
     }
 
-    /// Kind of the next message, and which request it answers.
-    fn read(&mut self) -> io::Result<(u8, Option<u32>)> {
+    /// Kind of the next message, which request it answers, and its content.
+    fn read(&mut self) -> io::Result<(u8, Option<u32>, Answer)> {
         let mut head = [0u8; 16];
         self.stream.read_exact(&mut head)?;
         let little = head[0] == b'l';
         let number = |at: usize| number(&head[at..], little).unwrap_or(0) as usize;
         let (body, fields) = (number(4), number(12));
         if body > LONGEST || fields > LONGEST {
-            return Err(io::Error::other("unexpected answer from the session bus"));
+            return Err(io::Error::other("unexpected answer from the message bus"));
         }
         let mut rest = vec![0u8; fields.next_multiple_of(8) + body];
         self.stream.read_exact(&mut rest)?;
-        Ok((head[1], reply_serial(&rest[..fields], little)))
+        let body = rest.split_off(fields.next_multiple_of(8));
+        Ok((head[1], reply_serial(&rest[..fields], little), Answer { body, little }))
+    }
+}
+
+/// The values that a method returned.
+pub struct Answer {
+    body: Vec<u8>,
+    little: bool,
+}
+
+impl Answer {
+    /// A number inside a variant, which is how properties arrive.
+    pub fn variant_number(&self) -> Option<u32> {
+        let value = self.body.strip_prefix(b"\x01u\0\0")?;
+        number(value, self.little)
     }
 }
 
@@ -153,7 +121,7 @@ unsafe extern "C" {
 
 /// Tries the addresses in a list such as "unix:path=/run/user/1000/bus,guid=1".
 fn connect(addresses: &str) -> io::Result<UnixStream> {
-    let mut result = Err(io::Error::other("no session bus found"));
+    let mut result = Err(io::Error::other("no message bus found"));
     for address in addresses.split(';') {
         let Some(values) = address.strip_prefix("unix:") else { continue };
         for (key, value) in values.split(',').filter_map(|pair| pair.split_once('=')) {
@@ -186,24 +154,24 @@ fn unescape(text: &str) -> String {
             None => out.extend_from_slice(part.as_bytes()),
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8_lossy_owned(out)
 }
 
 /// Values one after the other, each at a multiple of its size.
 #[derive(Default)]
-struct Body(Vec<u8>);
+pub struct Body(pub Vec<u8>);
 
 impl Body {
-    fn align(&mut self, to: usize) {
+    pub fn align(&mut self, to: usize) {
         self.0.resize(self.0.len().next_multiple_of(to), 0);
     }
 
-    fn number(&mut self, value: u32) {
+    pub fn number(&mut self, value: u32) {
         self.align(4);
         self.0.extend_from_slice(&value.to_le_bytes());
     }
 
-    fn text(&mut self, text: &str) {
+    pub fn text(&mut self, text: &str) {
         self.number(text.len() as u32);
         self.0.extend_from_slice(text.as_bytes());
         self.0.push(0);
@@ -304,6 +272,15 @@ mod tests {
         assert_eq!(reply_serial(&fields.0[..20], true), None);
         assert_eq!(reply_serial(&[6, 1, b's', 0, 255, 255, 255, 255], true), None);
         assert_eq!(reply_serial(&[], true), None);
+    }
+
+    #[test]
+    fn properties_arrive_in_a_variant() {
+        let answer = |body: &[u8], little| Answer { body: body.to_vec(), little }.variant_number();
+        assert_eq!(answer(b"\x01u\0\0\x03\0\0\0", true), Some(3));
+        assert_eq!(answer(b"\x01u\0\0\0\0\0\x04", false), Some(4));
+        assert_eq!(answer(b"\x01s\0\0\x03\0\0\0", true), None);
+        assert_eq!(answer(b"\x01u\0\0\x03", true), None);
     }
 
     #[test]

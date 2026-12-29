@@ -29,7 +29,7 @@ pub struct Layout {
     /// Free space for the window buttons, before the tabs or after the search.
     before: f32,
     after: f32,
-    tab_width: f32,
+    tabs: [f32; 3],
     toolbar_y: f32,
     pub search: Rect,
     /// Middle of the line with the two big numbers.
@@ -47,24 +47,31 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// `tab_width` depends on the language. `finding` is the height of the line
-    /// above the chart.
+    /// The widths of the `tabs` depend on the language. `finding` is the height of
+    /// the line above the chart. Without a chart, the list gets its place.
     /// The window buttons stay where they are when everything else is `zoom`
     /// times larger.
-    pub fn new((width, height): (f32, f32), tab_width: f32, finding: f32, rtl: bool, zoom: f32) -> Self {
+    pub fn new(
+        (width, height): (f32, f32),
+        tabs: [f32; 3],
+        chart: bool,
+        finding: f32,
+        rtl: bool,
+        zoom: f32,
+    ) -> Self {
         let buttons = WINDOW_BUTTONS / zoom;
         let (before, after) = if rtl { (0.0, buttons) } else { (buttons, 0.0) };
         let toolbar_y = if buttons > 0.0 { TOOLBAR_Y / zoom } else { TOOLBAR_Y };
-        let free = width - before - after - 2.0 * tab_width - 36.0;
+        let free = width - before - after - tabs.iter().sum::<f32>() - 36.0;
         let search_width = free.clamp(120.0, 270.0);
         let search = Rect::new(width - 12.0 - after - search_width, toolbar_y - 15.0, search_width, 30.0);
         // The chart makes room, so the list stays where it is.
         let taken = if finding > 0.0 { finding + 6.0 } else { 0.0 };
         let plot_height = (height * 0.29).clamp(110.0, 280.0) - taken;
-        let plot = Rect::new(0.0, HEADER + taken, width, plot_height);
+        let plot = Rect::new(0.0, HEADER + taken, width, if chart { plot_height } else { 0.0 });
         let finding = Rect::new(MARGIN - 6.0, HEADER - 8.0, width - 2.0 * MARGIN + 12.0, finding);
         let footer = Rect::new(0.0, height - FOOTER, width, FOOTER);
-        let sheet_top = plot.bottom() + TIME_AXIS;
+        let sheet_top = if chart { plot.bottom() + TIME_AXIS } else { HEADER - 10.0 };
         let sheet =
             Rect::new(SHEET_MARGIN, sheet_top, width - 2.0 * SHEET_MARGIN, (footer.y - sheet_top).max(0.0));
         let table_header = Rect::new(sheet.x + 6.0, sheet.y + 5.0, sheet.w - 12.0, 30.0);
@@ -79,7 +86,7 @@ impl Layout {
             width,
             before,
             after,
-            tab_width,
+            tabs,
             toolbar_y,
             search,
             rates_y,
@@ -94,8 +101,8 @@ impl Layout {
     }
 
     pub fn tab(&self, index: usize) -> Rect {
-        let x = 12.0 + self.before + index as f32 * self.tab_width;
-        Rect::new(x, self.toolbar_y - TAB_HEIGHT / 2.0, self.tab_width, TAB_HEIGHT)
+        let x = 12.0 + self.before + self.tabs[..index].iter().sum::<f32>();
+        Rect::new(x, self.toolbar_y - TAB_HEIGHT / 2.0, self.tabs[index], TAB_HEIGHT)
     }
 
     /// The first row. On macOS, the invisible title bar lies on top of it.
@@ -138,9 +145,10 @@ impl Layout {
             |from_right: f32| Rect::new(h.right() - NUMBER_COLUMN * from_right, h.y, NUMBER_COLUMN, h.h);
         match column {
             SortBy::Name => Rect::new(h.x, h.y, h.w - NUMBER_COLUMN * 3.0, h.h),
-            SortBy::Download | SortBy::Latency => number(3.0),
+            SortBy::Download | SortBy::Latency | SortBy::Port => number(3.0),
             SortBy::Upload | SortBy::Variation => number(2.0),
             SortBy::Total | SortBy::Resent => number(1.0),
+            SortBy::Reach => Rect { w: 2.0 * NUMBER_COLUMN, ..number(2.0) },
         }
     }
 

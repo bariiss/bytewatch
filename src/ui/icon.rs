@@ -79,7 +79,7 @@ pub fn status(canvas: &mut Canvas, status: Status<'_>, format: &Format, scale: f
     let longest = [1e3, 1e4, 1e5].map(|power| format.rate(8.88 * power));
     let speeds = longest.iter().map(|text| canvas.text_width(text, 9.0)).fold(0.0, f32::max) + 12.0;
     let main = if status.rate.is_some() { speeds.max(58.0) } else { 24.0 };
-    let extra = status.warning.map_or(0.0, |text| canvas.text_width(text, 11.0) + 8.0);
+    let extra = status.warning.map_or_default(|text| canvas.text_width(text, 11.0) + 8.0);
     let width = (main + extra).ceil();
     let size = ((width * scale) as usize, (HEIGHT * scale) as usize);
     canvas.cutout(size, scale, |canvas| {

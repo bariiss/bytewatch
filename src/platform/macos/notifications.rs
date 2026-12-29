@@ -69,7 +69,7 @@ unsafe extern "C" fn added(_: *const c_void, error: Id) {
         // SAFETY: the system passes a valid NSError, whose text is copied.
         let reason = unsafe {
             let text = send!(error, c"localizedDescription"; Id);
-            CStr::from_ptr(send!(text, c"UTF8String"; *const c_char)).to_string_lossy().into_owned()
+            CStr::from_ptr(send!(text, c"UTF8String"; *const c_char)).display().to_string()
         };
         eprintln!("bytewatch: cannot show a notification: {reason}");
     }

@@ -29,6 +29,7 @@ pub enum Action {
     UseLimit(bool),
     Edit(Amount),
     Renewal(Renewal),
+    MeteredOnly(bool),
     AlertNewApps(bool),
     AlertLongUploads(bool),
     AlertHeavyUse(Option<u64>),
@@ -131,7 +132,7 @@ impl Page {
                 .iter()
                 .zip(names)
                 .find(|(other, _)| **other == size)
-                .map_or("", |(_, name)| name)
+                .map_or_default(|(_, name)| name)
                 .into()
         });
         if let Some(on) = state.open_at_login {
@@ -166,7 +167,7 @@ impl Page {
         page.choice(texts.speed_unit, None, [false, true], settings.bits, Action::Bits, |bits| {
             // The unit alone, as it appears next to a speed.
             let example = Format { bits, ..state.units }.rate(5e6);
-            example.split_once(' ').map_or("", |(_, unit)| unit).to_owned()
+            example.split_once(' ').map_or_default(|(_, unit)| unit).to_owned()
         });
         let on = settings.site_names;
         page.toggle(texts.site_names, Some(texts.site_names_help), on, Action::SiteNames(!on));
@@ -329,6 +330,10 @@ impl Builder<'_> {
     fn limit(&mut self, state: &State<'_>, limit: Limit) {
         let texts = state.texts;
         self.amount(state, texts.limit, None, Amount::Limit, limit.bytes);
+        let (choices, help) = ([false, true], Some(texts.metered_help));
+        self.choice(texts.count_on, help, choices, limit.metered_only, Action::MeteredOnly, |metered| {
+            if metered { texts.metered_networks } else { texts.all_networks }.to_owned()
+        });
         let day = if let Renewal::Monthly(day) = limit.renewal { day } else { 1 };
         let choices = [Renewal::Never, Renewal::Daily, Renewal::Monthly(day)];
         self.choice(texts.renews, None, choices, limit.renewal, Action::Renewal, |renewal| {

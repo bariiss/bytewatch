@@ -6,11 +6,13 @@
 
 use super::owners::{Owners, Process};
 use super::{Counters, Notice};
-use crate::model::{Owner, Protocol, Quality, Reading, Remote, Traffic, Usage};
+use crate::model::{Listener, Owner, Protocol, Quality, Reading, Remote, Route, Traffic, Usage};
 use std::collections::HashMap;
-use std::ffi::{CStr, c_char, c_int, c_void};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
+use std::mem::DropGuard;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -46,7 +48,20 @@ unsafe extern "C" {
         new: *mut c_void,
         new_len: usize,
     ) -> c_int;
+    fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
+    fn close(fd: c_int) -> c_int;
+    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     fn if_indextoname(index: u32, name: *mut c_char) -> *mut c_char;
+}
+
+#[link(name = "Network", kind = "framework")]
+unsafe extern "C" {
+    fn nw_path_monitor_create() -> *mut c_void;
+    fn nw_path_monitor_set_queue(monitor: *mut c_void, queue: *mut c_void);
+    fn nw_path_monitor_set_update_handler(monitor: *mut c_void, handler: *const Block);
+    fn nw_path_monitor_start(monitor: *mut c_void);
+    fn nw_path_is_expensive(path: *mut c_void) -> bool;
+    fn nw_path_is_constrained(path: *mut c_void) -> bool;
 }
 
 /// The C "block" object layout. Blocks here only capture a plain integer, so no
@@ -103,6 +118,10 @@ struct Api {
     key_loopback: Ref,
     key_remote: Ref,
     key_provider: Ref,
+    // Without these, only the way of connections and the open ports are missing.
+    key_interface: Option<Ref>,
+    key_local: Option<Ref>,
+    key_state: Option<Ref>,
 }
 
 // SAFETY: function pointers and immortal CFString constants, never mutated.
@@ -164,6 +183,9 @@ impl Api {
                 key_loopback: key(c"kNStatSrcKeyInterfaceTypeLoopback")?,
                 key_remote: key(c"kNStatSrcKeyRemote")?,
                 key_provider: key(c"kNStatSrcKeyProvider")?,
+                key_interface: key(c"kNStatSrcKeyInterface"),
+                key_local: key(c"kNStatSrcKeyLocal"),
+                key_state: key(c"kNStatSrcKeyTCPState"),
             })
         }
     }
@@ -177,6 +199,8 @@ struct Source {
     /// The socket existed before we started, so its first value is a baseline.
     needs_baseline: bool,
     owner: Option<Arc<Owner>>,
+    /// Where it waits for others to connect.
+    listening: Option<(IpAddr, u16)>,
 }
 
 /// Address of a shared `Owner`, which stays valid while the entry holds it.
@@ -190,6 +214,8 @@ struct State {
     sources: HashMap<u64, Source>,
     owners: Owners,
     pending: HashMap<(AppProcess, Option<Remote>), Usage>,
+    /// By interface index.
+    routes: HashMap<u32, Option<Route>>,
     queries_done: u64,
 }
 
@@ -270,6 +296,7 @@ extern "C" fn on_counts(block: *const Block, properties: Ref) {
     };
     let mut state = state();
     let Some(source) = state.sources.get_mut(&id) else { return };
+    source.listening = listening(api, properties);
     let resent = number(properties, api.key_resent).unwrap_or(0).max(0).cast_unsigned();
     let delta = now.saturating_sub(source.last);
     // Both are in seconds, and zero for anything but TCP.
@@ -300,13 +327,25 @@ extern "C" fn on_counts(block: *const Block, properties: Ref) {
         }
     };
     let remote = remote(api, properties);
+    let interface = api.key_interface.and_then(|key| u32::try_from(number(properties, key)?).ok());
+    let route = interface.and_then(|index| *state.routes.entry(index).or_insert_with(|| route(index)));
     let usage = state.pending.entry((Arc::as_ptr(&owner).addr(), remote)).or_insert_with(|| Usage {
         owner,
         remote,
         ..Usage::default()
     });
+    usage.route = route.or(usage.route);
     usage.traffic += delta;
     usage.quality += quality;
+}
+
+/// Address and port of a socket that waits for connections.
+fn listening(api: &Api, properties: Ref) -> Option<(IpAddr, u16)> {
+    if string(properties, api.key_state?)? != "Listen" {
+        return None;
+    }
+    let (address, port) = parse_address(data(properties, api.key_local?)?)?;
+    (port != 0).then_some((address, port))
 }
 
 extern "C" fn on_query_done(_: *const Block) {
@@ -368,23 +407,30 @@ fn string(dict: Ref, key: Ref) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-/// The other end of a socket. Unconnected UDP sockets have none.
-fn remote(api: &Api, properties: Ref) -> Option<Remote> {
+/// Bytes that live as long as the callback that got `properties`.
+fn data<'a>(properties: Ref, key: Ref) -> Option<&'a [u8]> {
     // SAFETY: `properties` is a valid CFDictionary for the duration of the
     // callback, and the value's type is checked before it is read.
-    let socket_address = unsafe {
-        let data = CFDictionaryGetValue(properties, api.key_remote);
+    unsafe {
+        let data = CFDictionaryGetValue(properties, key);
         if data.is_null() || CFGetTypeID(data) != CFDataGetTypeID() {
             return None;
         }
-        std::slice::from_raw_parts(CFDataGetBytePtr(data), usize::try_from(CFDataGetLength(data)).ok()?)
-    };
+        let len = usize::try_from(CFDataGetLength(data)).ok()?;
+        Some(std::slice::from_raw_parts(CFDataGetBytePtr(data), len))
+    }
+}
+
+/// The other end of a socket. Unconnected UDP sockets have none.
+fn remote(api: &Api, properties: Ref) -> Option<Remote> {
+    let (address, port) = parse_address(data(properties, api.key_remote)?)?;
     let tcp = string(properties, api.key_provider).is_some_and(|provider| provider.starts_with("TCP"));
-    parse_address(socket_address, if tcp { Protocol::Tcp } else { Protocol::Udp })
+    let protocol = if tcp { Protocol::Tcp } else { Protocol::Udp };
+    (port != 0 && !address.is_unspecified()).then_some(Remote { address, port, protocol })
 }
 
 /// Reads a `sockaddr_in` or `sockaddr_in6`.
-fn parse_address(data: &[u8], protocol: Protocol) -> Option<Remote> {
+fn parse_address(data: &[u8]) -> Option<(IpAddr, u16)> {
     const AF_INET: u8 = 2;
     const AF_INET6: u8 = 30;
     let address = match *data.get(1)? {
@@ -392,8 +438,7 @@ fn parse_address(data: &[u8], protocol: Protocol) -> Option<Remote> {
         AF_INET6 => Ipv6Addr::from(read::<16>(data, 8)?).to_canonical(),
         _ => return None,
     };
-    let port = u16::from_be_bytes(read(data, 2)?);
-    (port != 0 && !address.is_unspecified()).then_some(Remote { address, port, protocol })
+    Some((address, u16::from_be_bytes(read(data, 2)?)))
 }
 
 /// Reads `struct kinfo_proc`, which is available for every process.
@@ -401,6 +446,7 @@ fn process(pid: u32) -> Option<Process> {
     const CTL_KERN: c_int = 1;
     const KERN_PROC: c_int = 14;
     const KERN_PROC_PID: c_int = 1;
+    const NAME: usize = 243;
     const PARENT: usize = 560;
     let mut info = [0u8; 648];
     let id = c_int::try_from(pid).ok()?;
@@ -413,7 +459,10 @@ fn process(pid: u32) -> Option<Process> {
     let mut buffer = [0u8; 4096];
     // SAFETY: the kernel writes at most `buffer.len()` bytes.
     let len = unsafe { proc_pidpath(id, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-    let path = buffer.get(..usize::try_from(len).ok()?).filter(|path| !path.is_empty())?;
+    let path = buffer.get(..usize::try_from(len).unwrap_or(0)).filter(|path| !path.is_empty());
+    // A program that was replaced by an update while it runs has no path anymore.
+    let name = || Some(info[NAME..][..17].split_once(|byte| *byte == 0)?.0).filter(|name| !name.is_empty());
+    let path = path.or_else(name)?;
     Some(Process {
         parent: u32::from_ne_bytes(read(&info, PARENT)?),
         started: seconds * 1_000_000 + microseconds,
@@ -434,11 +483,11 @@ fn arguments(pid: u32) -> Vec<String> {
 /// The data holds the argument count, the program's path, padding, the
 /// arguments, and then the environment, which is none of our business.
 fn parse_arguments(data: &[u8]) -> Vec<String> {
-    let count = read(data, 0).map_or(0, u32::from_ne_bytes) as usize;
-    let rest = data.get(4..).unwrap_or_default();
-    let path_end = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
-    let padding = rest[path_end..].iter().take_while(|b| **b == 0).count();
-    rest[path_end + padding..]
+    let count = read(data, 0).map_or_default(u32::from_ne_bytes) as usize;
+    let after_path = data.get(4..).and_then(|rest| rest.split_once(|b| *b == 0));
+    let (_, rest) = after_path.unwrap_or_default();
+    let padding = rest.iter().take_while(|b| **b == 0).count();
+    rest[padding..]
         .split(|b| *b == 0)
         .take(count)
         .map(|argument| String::from_utf8_lossy(argument).into_owned())
@@ -515,6 +564,34 @@ impl Manager {
     }
 }
 
+static METERED: AtomicBool = AtomicBool::new(false);
+
+/// The network is the hotspot of a phone, or the user chose "Low Data Mode" for it.
+extern "C" fn on_path(_: *const Block, path: *mut c_void) {
+    // SAFETY: `path` is alive during this callback.
+    let metered = unsafe { nw_path_is_expensive(path) || nw_path_is_constrained(path) };
+    METERED.store(metered, Ordering::Relaxed);
+}
+
+/// Follows the current network for as long as the program runs.
+fn watch_path() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let handler = Block::new(on_path as *const c_void, 0);
+        // SAFETY: valid label; the monitor copies the block, keeps the queue and
+        // is never released.
+        unsafe {
+            let queue = dispatch_queue_create(c"bytewatch.path".as_ptr(), null());
+            let monitor = nw_path_monitor_create();
+            if !monitor.is_null() {
+                nw_path_monitor_set_queue(monitor, queue);
+                nw_path_monitor_set_update_handler(monitor, &handler);
+                nw_path_monitor_start(monitor);
+            }
+        }
+    });
+}
+
 pub struct Collector {
     manager: Option<Manager>,
     interfaces: Counters,
@@ -525,23 +602,30 @@ impl Collector {
     pub fn new() -> Self {
         let mut this = Self { manager: Manager::start(), interfaces: Counters::new(), samples: 0 };
         this.interfaces.total(&physical_interfaces());
+        watch_path();
         this
     }
 
     pub fn sample(&mut self) -> Reading {
-        let mut apps = Vec::new();
+        let (mut apps, mut listeners) = (Vec::new(), Vec::new());
         if let Some(manager) = &self.manager {
             manager.refresh();
             let mut state = state();
             apps.extend(state.pending.drain().map(|(_, usage)| usage));
+            listeners.extend(state.sources.values().filter_map(|source| {
+                let (address, port) = source.listening?;
+                Some(Listener { owner: Arc::clone(source.owner.as_ref()?), address, port })
+            }));
             self.samples += 1;
             if self.samples.is_multiple_of(60) {
+                state.routes.clear(); // The system uses the numbers again.
                 state.owners.forget_ended(process);
             }
         }
         let interfaces = physical_interfaces();
         let total = self.interfaces.total(&interfaces);
-        Reading { total, apps, complete: self.manager.is_some(), interfaces, ..Reading::default() }
+        let (complete, metered) = (self.manager.is_some(), METERED.load(Ordering::Relaxed));
+        Reading { total, apps, complete, interfaces, listeners, metered, ..Reading::default() }
     }
 
     pub fn sees_apps(&self) -> bool {
@@ -602,6 +686,46 @@ fn physical_interfaces() -> Vec<(String, Traffic)> {
     found
 }
 
+/// How an interface leads to the network.
+fn route(index: u32) -> Option<Route> {
+    const TUNNELS: [&str; 6] = ["utun", "ipsec", "ppp", "tun", "tap", "wg"];
+    let name = interface_name(index)?;
+    if TUNNELS.iter().any(|tunnel| name.starts_with(tunnel)) {
+        return Some(Route::Vpn);
+    }
+    match interface_type(&name)? {
+        2 if name.starts_with("en") => Some(Route::Cable), // Not a bridge to a virtual machine.
+        3 => Some(Route::WiFi),
+        5 => Some(Route::Mobile),
+        _ => None,
+    }
+}
+
+/// One of the `IFRTYPE_FUNCTIONAL` numbers of the kernel.
+fn interface_type(name: &str) -> Option<u32> {
+    const AF_INET: c_int = 2;
+    const SOCK_DGRAM: c_int = 2;
+    const SIOCGIFFUNCTIONALTYPE: c_ulong = 0xc020_69ad;
+    // `struct ifreq`: the name and a union.
+    let mut request = [0u32; 8];
+    let mut bytes = [0u8; 16];
+    bytes.get_mut(..name.len()).filter(|_| name.len() < 16)?.copy_from_slice(name.as_bytes());
+    for (word, part) in request.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *word = u32::from_ne_bytes(*part);
+    }
+    // SAFETY: `request` has the size and alignment that the request expects, and
+    // the socket is closed once.
+    let status = unsafe {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0);
+        if fd < 0 {
+            return None;
+        }
+        let fd = DropGuard::new(fd, |fd| _ = close(fd));
+        ioctl(*fd, SIOCGIFFUNCTIONALTYPE, request.as_mut_ptr())
+    };
+    (status == 0).then_some(request[4])
+}
+
 fn read<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
     bytes.get(at..at + N)?.try_into().ok()
 }
@@ -641,14 +765,36 @@ mod tests {
     #[test]
     fn reads_socket_addresses() {
         let v4 = [16, 2, 0x01, 0xbb, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0];
-        let remote = parse_address(&v4, Protocol::Tcp).unwrap();
-        assert_eq!(remote.to_string(), "1.2.3.4:443 TCP");
+        assert_eq!(parse_address(&v4), Some(([1, 2, 3, 4].into(), 443)));
         let mut v6 = [0u8; 28];
         v6[..4].copy_from_slice(&[28, 30, 0, 53]);
-        assert_eq!(parse_address(&v6, Protocol::Udp), None);
-        v6[23] = 1;
-        assert_eq!(parse_address(&v6, Protocol::Udp).unwrap().port, 53);
-        assert_eq!(parse_address(&v6[..9], Protocol::Udp), None);
+        assert_eq!(parse_address(&v6), Some((Ipv6Addr::UNSPECIFIED.into(), 53)));
+        assert_eq!(parse_address(&v6[..9]), None);
+        v6[1] = 1; // Not an internet address.
+        assert_eq!(parse_address(&v6), None);
+    }
+
+    #[test]
+    fn knows_the_kind_of_an_interface() {
+        const LOOPBACK: u32 = 1;
+        assert_eq!(interface_type("lo0"), Some(LOOPBACK));
+        assert_eq!(interface_type("not there"), None);
+        assert_eq!(route(1), None);
+    }
+
+    #[test]
+    fn sees_our_own_open_port() {
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = open.local_addr().unwrap().port();
+        let mut collector = Collector::new();
+        let found = (0..20).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            collector.sample().listeners.iter().any(|listener| {
+                (listener.address, listener.port) == (Ipv4Addr::LOCALHOST.into(), port)
+                    && listener.owner.processes.first() == Some(&std::process::id())
+            })
+        });
+        assert!(found);
     }
 
     #[test]

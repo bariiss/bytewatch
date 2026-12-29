@@ -1,11 +1,12 @@
 //! Finds apps and connections by what the user types.
 //!
 //! Every word has to match somewhere: in the app's name, in what started it, or
-//! in one of its connections (site, network, country, AS number, address or port).
+//! in one of its connections (site, network, country, AS number, address, port or
+//! the way it takes).
 
 use crate::geo;
-use crate::i18n::Language;
-use crate::model::{AppId, AppTraffic, Connection, Remote};
+use crate::i18n::{Language, Texts};
+use crate::model::{AppId, AppTraffic, Connection, OpenPort, Reach, Remote, Route};
 
 /// The words of a query, ready to compare.
 #[derive(Debug)]
@@ -50,15 +51,43 @@ impl Search {
         }
     }
 
+    pub fn port(&self, open: &OpenPort) -> bool {
+        let texts = self.language.texts();
+        let reach = match open.reach {
+            Reach::ThisComputer => texts.this_computer,
+            Reach::Network => texts.your_network,
+        };
+        let text = fold(&format!("{} {} {reach}", open.app, open.port));
+        self.words.iter().all(|word| contains(&text, word))
+    }
+
     fn connection_text(&self, remote: Option<Remote>, connection: &Connection) -> String {
         let texts = self.language.texts();
         let Some(remote) = remote else { return fold(texts.unknown_address) };
         let country = geo::place(remote.address).country;
-        let code = country.map_or("", |country| country.code());
+        let code = country.map_or_default(|country| country.code());
         let local = if geo::is_local(remote.address) { texts.local_network } else { "" };
         let country = country.map_or(local, |country| country.name(self.language));
         let site = connection.site.as_deref().unwrap_or_default();
-        fold(&format!("{site} {} {country} {code} {remote}", geo::describe(remote.address)))
+        let route = match connection.route {
+            Some(Route::Vpn) => "vpn",
+            Some(Route::WiFi) => "wifi wi-fi",
+            Some(Route::Cable) => "cable ethernet",
+            Some(Route::Mobile) => "mobile",
+            None => "",
+        };
+        let route_name = connection.route.map_or_default(|route| route_name(route, texts));
+        let network = geo::describe(remote.address);
+        fold(&format!("{site} {network} {country} {code} {remote} {route} {route_name}"))
+    }
+}
+
+pub fn route_name(route: Route, texts: &Texts) -> &'static str {
+    match route {
+        Route::Vpn => texts.vpn,
+        Route::WiFi => texts.wifi,
+        Route::Cable => texts.cable,
+        Route::Mobile => texts.mobile_data,
     }
 }
 
@@ -101,6 +130,7 @@ fn fold(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::model::{Connection, Protocol};
+    use std::assert_matches;
 
     fn remote(address: &str) -> Option<Remote> {
         Some(Remote { address: address.parse().unwrap(), port: 443, protocol: Protocol::Tcp })
@@ -114,6 +144,7 @@ mod tests {
         }
         let mut named = Connection::default();
         named.site = Some("dns.example".into());
+        named.route = Some(Route::Vpn);
         app.connections.insert(remote("9.9.9.9"), named);
         Search::new(query, Language::Turkish).app(&id, &app)
     }
@@ -135,12 +166,24 @@ mod tests {
         assert_eq!(find("turkiye"), Some(Match::Connection(remote("193.140.0.1"), "turkiye".into())));
         assert_eq!(find("TR"), Some(Match::Connection(remote("193.140.0.1"), "tr".into())));
         for query in ["united", "amerika"] {
-            assert!(matches!(find(query), Some(Match::Connection(..))), "{query}");
+            assert_matches!(find(query), Some(Match::Connection(..)), "{query}");
         }
         assert_eq!(find("local"), Some(Match::Connection(remote("192.168.1.20"), "local".into())));
         assert_eq!(find("dns.example"), Some(Match::Connection(remote("9.9.9.9"), "dns.example".into())));
+        for query in ["vpn", "VPN dns"] {
+            assert_matches!(find(query), Some(Match::Connection(found, _)) if found == remote("9.9.9.9"));
+        }
         // Both words have to fit the same connection.
         assert_eq!(find("cloudflare turkiye"), None);
+    }
+
+    #[test]
+    fn finds_ports() {
+        let open =
+            OpenPort { app: "postgres".into(), path: String::new(), port: 5432, reach: Reach::Network };
+        let finds = |query| Search::new(query, Language::English).port(&open);
+        assert!(finds("") && finds("5432") && finds("Postgres 54") && finds("your network"));
+        assert!(!finds("computer") && !finds("80"));
     }
 
     #[test]

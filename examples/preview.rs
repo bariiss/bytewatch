@@ -3,11 +3,11 @@
 //! Usage: cargo run --example preview -- OUT.png [light|dark] [WIDTHxHEIGHT] [VIEW] [LANGUAGE]
 //!
 //! VIEW is one of: apps app quality app-quality search about settings languages limit
-//! alerts alert slow small
+//! alerts alert slow small ports vpn
 
 use bytewatch::collect::{Notice, Update};
 use bytewatch::gfx::{Font, png};
-use bytewatch::model::{AppId, Owner, Protocol, Quality, Reading, Remote, Traffic, Usage};
+use bytewatch::model::{AppId, Listener, Owner, Protocol, Quality, Reading, Remote, Route, Traffic, Usage};
 use bytewatch::platform;
 use bytewatch::quota::{Date, Moment};
 use bytewatch::settings::Folder;
@@ -54,20 +54,20 @@ fn main() {
         ..platform::host()
     };
     let mut app = App::new(Font::system().expect("no usable TrueType font found"), host);
-    // Name, what started it, download, upload, period of the wave.
-    let profile: [(&str, &[&str], f64, f64, f64); 12] = [
-        ("Safari", &[], 4.2e6, 1.6e5, 9.0),
-        ("FaceTime", &[], 1.4e6, 1.1e6, 31.0),
-        ("Photos", &[], 3.0e4, 2.3e6, 23.0),
-        ("npm (node)", &["Terminal"], 2.6e6, 4.0e4, 47.0),
-        ("Music", &[], 3.2e5, 6.0e3, 7.0),
-        ("git", &["Terminal"], 2.4e5, 3.0e3, 13.0),
-        ("curl", &["install.sh", "Terminal"], 9.0e4, 5.0e3, 5.0),
-        ("Xcode", &[], 1.2e4, 8.0e3, 17.0),
-        ("Mail", &[], 900.0, 300.0, 11.0),
-        ("sshd", &[], 600.0, 1.0e3, 3.0),
-        ("Maps", &[], 90.0, 90.0, 19.0),
-        ("Printer", &[], 1.0, 0.0, 2.0),
+    // Name, what started it, download, upload, and how it uses the network.
+    let profile: [(&str, &[&str], f64, f64, Habit); 12] = [
+        ("Safari", &[], 5.2e6, 1.9e5, Habit::Pages),
+        ("FaceTime", &[], 4.6e5, 4.2e5, Habit::Call),
+        ("Photos", &[], 3.0e4, 1.9e6, Habit::Transfer(18, 125)),
+        ("npm (node)", &["Terminal"], 3.4e6, 5.0e4, Habit::Transfer(52, 71)),
+        ("Music", &[], 1.3e6, 9.0e3, Habit::Stream(17)),
+        ("git", &["Terminal"], 1.6e6, 2.0e4, Habit::Transfer(96, 101)),
+        ("curl", &["install.sh", "Terminal"], 2.2e6, 9.0e3, Habit::Transfer(108, 125)),
+        ("Xcode", &[], 6.0e4, 8.0e3, Habit::Stream(31)),
+        ("Mail", &[], 2.4e4, 3.0e3, Habit::Stream(43)),
+        ("sshd", &[], 600.0, 1.0e3, Habit::Call),
+        ("Maps", &[], 9.0e4, 4.0e3, Habit::Pages),
+        ("Printer", &[], 90.0, 40.0, Habit::Stream(29)),
     ];
     // Well-known public services, for the look of the connection list.
     let remotes =
@@ -81,9 +81,8 @@ fn main() {
     for second in 0..125 {
         let mut total = Traffic::default();
         let mut apps = Vec::new();
-        for (i, (name, via, rx, tx, period)) in profile.iter().enumerate() {
-            let phase = f64::from(second) / period + i as f64;
-            let wave = (phase.sin() * 0.5 + 0.5).powi(2) + 0.1 * (phase * 5.3).cos().abs();
+        for (i, (name, via, rx, tx, habit)) in profile.iter().enumerate() {
+            let wave = habit.level(i as u32, second);
             // At the end, one app uploads as fast as it can.
             let slow = view == "slow" && second > 110;
             let tx = if slow && *name == "Photos" { 6e6 } else { tx * wave };
@@ -95,11 +94,17 @@ fn main() {
             for (nth, remote) in remotes.into_iter().enumerate() {
                 let share = |bytes: u64| bytes * [40, 25, 15, 10, 6, 4][nth] / 100;
                 let traffic = Traffic { rx: share(delta.rx), tx: share(delta.tx) };
-                let latency = [0.012, 0.024, 0.009, 0.041, 0.001, 0.236][nth] * (1.0 + 0.4 * wave);
+                let jitter = 0.5 * chance(nth as u32 + 50, second).powi(3) + 0.2 * wave.min(1.0);
+                let latency = [0.012, 0.024, 0.009, 0.041, 0.001, 0.236][nth] * (1.0 + jitter);
                 let latency = if slow { latency + 0.16 } else { latency };
                 let resent = if nth == 5 { traffic.tx / 60 } else { traffic.tx / 900 };
                 let quality = Quality::new(latency, latency / 7.0, resent, traffic);
-                apps.push(Usage { owner: Arc::clone(&owner), remote: Some(remote), traffic, quality });
+                // The office is reached through the VPN, everything else directly.
+                let in_vpn = view == "vpn" && matches!(*name, "Mail" | "git" | "Safari") && nth != 0;
+                let route =
+                    if in_vpn || (view == "vpn" && *name == "Mail") { Route::Vpn } else { Route::WiFi };
+                let (owner, route) = (Arc::clone(&owner), Some(route));
+                apps.push(Usage { owner, remote: Some(remote), route, traffic, quality });
             }
         }
         let notice = (width < 700).then_some(Notice::WindowsNeedsAdmin);
@@ -107,10 +112,19 @@ fn main() {
             [("1.1.1.1", "one.one.one.one"), ("8.8.8.8", "dns.google"), ("192.168.1.20", "nas.local")]
                 .map(|(address, name)| (address.parse().expect("a valid address"), name.to_owned()));
         let sites = sites.to_vec();
-        let reading = Reading { total, apps, complete: true, sites, ..Reading::default() };
+        let listeners = PORTS.map(|(name, address, port)| Listener {
+            owner: Arc::new(Owner { path: program(name), app: name.into(), ..Owner::default() }),
+            address: address.parse().expect("a valid address"),
+            port,
+        });
+        let listeners = listeners.to_vec();
+        let reading = Reading { total, apps, complete: true, sites, listeners, ..Reading::default() };
         app.update(Update { reading, seconds: 1.0, notice });
     }
-    if view.contains("quality") || view == "slow" {
+    if view.contains("quality") || view == "slow" || view == "ports" {
+        app.handle(Event::Key(Key::Tab));
+    }
+    if view == "ports" {
         app.handle(Event::Key(Key::Tab));
     }
     if view.starts_with("app-") || view == "app" {
@@ -150,6 +164,72 @@ fn main() {
     std::fs::write(&path, png::encode(width as u32 * 2, height as u32 * 2, &rgba)).expect("could not write");
     let _ = std::fs::remove_dir_all(folder);
     println!("wrote {path}");
+}
+
+const PORTS: [(&str, &str, u16); 9] = [
+    ("postgres", "0.0.0.0", 5432),
+    ("node", "::", 3000),
+    ("Music", "0.0.0.0", 3689),
+    ("sshd", "::", 22),
+    ("redis-server", "127.0.0.1", 6379),
+    ("Xcode", "::1", 49_731),
+    ("Mail", "127.0.0.1", 50_112),
+    ("cupsd", "127.0.0.1", 631),
+    ("ollama", "127.0.0.1", 11_434),
+];
+
+/// How an app uses the network over time.
+#[derive(Clone, Copy)]
+enum Habit {
+    /// Short peaks while a page loads, and little in between.
+    Pages,
+    /// The same all the time, with small changes.
+    Call,
+    /// Fills a buffer every few seconds.
+    Stream(u32),
+    /// One large file, between two seconds.
+    Transfer(u32, u32),
+}
+
+impl Habit {
+    /// Share of the highest speed in one second.
+    fn level(self, app: u32, second: u32) -> f64 {
+        let noise = chance(app, second);
+        match self {
+            Self::Pages => {
+                // The peak falls quickly: first the pictures, then the rest.
+                let peak = |ago: u32| {
+                    let start = second.checked_sub(ago)?;
+                    let loads = chance(app + 100, start) > 0.88;
+                    loads.then(|| (0.35 + 0.65 * chance(app + 200, start)) * 0.45f64.powi(ago as i32))
+                };
+                (0..6).filter_map(peak).fold(0.012 * noise, f64::max) * (0.8 + 0.2 * noise)
+            }
+            Self::Call => 0.86 + 0.14 * noise,
+            Self::Stream(period) => match (second + app * 5) % period {
+                0 => 0.75 + 0.25 * noise,
+                1 => 0.5 * noise,
+                _ => 0.004 * noise,
+            },
+            Self::Transfer(start, end) => {
+                if second < start || second >= end {
+                    return 0.0;
+                }
+                // Speeds up at first and slows down when packets get lost.
+                let ramp = (f64::from(second - start + 1) / 4.0).min(1.0);
+                let drop = if chance(app + 300, second / 2) > 0.86 { 0.45 } else { 1.0 };
+                ramp * drop * (0.78 + 0.22 * noise)
+            }
+        }
+    }
+}
+
+/// A number from 0 to 1 that looks random, but is the same every time.
+fn chance(row: u32, column: u32) -> f64 {
+    let mut x = u64::from(row) << 32 | u64::from(column);
+    x = (x ^ (x >> 30)).wrapping_add(0x9e37_79b9_7f4a_7c15).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (x >> 40) as f64 / f64::from(1u32 << 24)
 }
 
 /// Where macOS keeps its own apps. Elsewhere the list shows letters instead.

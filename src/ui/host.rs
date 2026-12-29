@@ -27,6 +27,8 @@ pub struct Host {
     pub notifications_off: fn() -> bool,
     /// Whether the program can go on without a window.
     pub has_status_item: bool,
+    /// The system does not say which ports its own services keep open.
+    pub hides_system_ports: bool,
 }
 
 impl Default for Host {
@@ -42,6 +44,7 @@ impl Default for Host {
             open_at_login: |_| None,
             notifications_off: || false,
             has_status_item: false,
+            hides_system_ports: false,
         }
     }
 }

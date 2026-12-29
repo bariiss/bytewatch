@@ -7,7 +7,7 @@
 use super::sockets::TcpSocket;
 use super::{Inode, Port, SOCK_DGRAM, TCP, UDP, open_socket, proc};
 use crate::collect::owners::Owners;
-use crate::model::{Owner, Protocol, Quality, Remote, Traffic, Usage};
+use crate::model::{Owner, Protocol, Quality, Remote, Route, Traffic, Usage};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_ulong, c_void};
 use std::io;
@@ -43,7 +43,7 @@ struct PollEntry {
 
 #[derive(Default)]
 struct State {
-    traffic: HashMap<(Port, Remote), Traffic>,
+    traffic: HashMap<(Port, Remote), (Traffic, Option<Route>)>,
     owners: HashMap<Port, Arc<Owner>>,
     /// Ports already looked up since the last sample, found or not.
     looked_up: HashSet<Port>,
@@ -88,11 +88,11 @@ impl Capture {
         state.looked_up.clear();
         let apps = traffic
             .iter()
-            .filter_map(|(key, traffic)| {
+            .filter_map(|(key, (traffic, route))| {
                 let (port, remote) = key;
                 let quality = qualities.get(key).copied().unwrap_or_default();
                 let owner = Arc::clone(state.owners.get(port)?);
-                Some(Usage { owner, remote: Some(*remote), traffic: *traffic, quality })
+                Some(Usage { owner, remote: Some(*remote), route: *route, traffic: *traffic, quality })
             })
             .collect();
         let active: HashSet<Port> = traffic.into_keys().map(|(port, _)| port).collect();
@@ -108,19 +108,21 @@ impl Shared {
     }
 
     fn count(&self, mut ring: Ring) {
-        let mut watched = proc::interface_indexes();
+        let mut watched = proc::watched_interfaces();
         let mut checked = Instant::now();
         loop {
             ring.wait();
             if checked.elapsed() > Duration::from_secs(5) {
-                (watched, checked) = (proc::interface_indexes(), Instant::now());
+                (watched, checked) = (proc::watched_interfaces(), Instant::now());
             }
             let mut state = self.state();
             while let Some(packet) = ring.next() {
-                if watched.contains(&packet.interface)
+                if let Some(route) = watched.get(&packet.interface)
                     && let Some((port, remote, bytes)) = packet.traffic
                 {
-                    *state.traffic.entry((port, remote)).or_default() += bytes;
+                    let entry = state.traffic.entry((port, remote)).or_default();
+                    entry.0 += bytes;
+                    entry.1 = *route;
                     if !state.owners.contains_key(&port) && state.looked_up.insert(port) {
                         state.lookup_wanted = true;
                     }

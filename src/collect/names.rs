@@ -148,7 +148,7 @@ fn script_name(path: &str) -> Option<String> {
         .find_map(|part| {
             let stem =
                 [".js", ".cjs", ".mjs", ".ts"].iter().find_map(|end| part.strip_suffix(end)).unwrap_or(part);
-            let stem = stem.strip_suffix("-cli").unwrap_or(stem);
+            let stem = stem.trim_suffix("-cli");
             let generic = stem.split('.').next().is_none_or(|first| GENERIC.contains(&first));
             (!generic).then_some(stem)
         })
@@ -169,7 +169,7 @@ fn from_path(path: &str) -> Option<String> {
     }
     // Self-updating tools live in paths like "tool/versions/1.2.3": skip up to "tool".
     let name = parts.iter().rev().find(|p| !is_version(p) && **p != "versions")?;
-    let name = name.strip_suffix(" (deleted)").unwrap_or(name);
+    let name = name.trim_suffix(" (deleted)");
     let name = match name.len().checked_sub(4) {
         Some(at) if name.is_char_boundary(at) && name[at..].eq_ignore_ascii_case(".exe") => &name[..at],
         _ => name,
@@ -186,7 +186,7 @@ pub fn remove_control_characters(name: &mut String) {
 }
 
 fn is_version(part: &str) -> bool {
-    let part = part.strip_prefix('v').unwrap_or(part);
+    let part = part.trim_prefix('v');
     part.contains('.')
         && part.starts_with(|c: char| c.is_ascii_digit())
         && part.chars().all(|c| c.is_ascii_digit() || c == '.')
