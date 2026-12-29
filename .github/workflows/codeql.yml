@@ -55,6 +55,8 @@ jobs:
       security-events: write
     env:
       CODEQL_EXTRACTOR_RUST_OPTION_CARGO_TARGET: ${{ matrix.target }}
+      CODEQL_EXTRACTOR_RUST_OPTION_LOGGING_VERBOSITY: trace
+      RUST_BACKTRACE: 1
     steps:
       - uses: actions/checkout@v7
       # The Rust of the runner can be too old to read our Cargo.toml.
