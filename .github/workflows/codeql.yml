@@ -55,18 +55,13 @@ jobs:
       security-events: write
     env:
       CODEQL_EXTRACTOR_RUST_OPTION_CARGO_TARGET: ${{ matrix.target }}
-      CODEQL_EXTRACTOR_RUST_OPTION_LOGGING_VERBOSITY: trace
-      RUST_BACKTRACE: 1
     steps:
       - uses: actions/checkout@v7
-      # The Rust of the runner can be too old to read our Cargo.toml.
-      - run: rustup toolchain install stable --profile minimal --component rust-src --target ${{ matrix.target }}
-      - run: rustup default stable && cargo metadata --format-version 1 --no-deps > /dev/null
-      - name: Show what the scanner asks cargo
-        run: |
-          c=$(rustup which cargo); mv "$c" "$c.real"
-          printf '#!/bin/bash\n{ echo "ARGS $*"; pwd; env | grep -E "^(RUST|CARGO)"; } >> /tmp/cargo.log\n%s.real "$@" 2> /tmp/cargo.err; c=$?\ncat /tmp/cargo.err >> /tmp/cargo.log; cat /tmp/cargo.err >&2; echo "EXIT $c" >> /tmp/cargo.log; exit $c\n' "$c" > "$c"
-          chmod +x "$c"; cargo --version
+      # The scanner uses a Rust of its own that is too old for our Cargo.toml, unless
+      # the project uses a nightly one. This is the first with all of Rust 1.101.
+      - run: |
+          rustup toolchain install nightly-2026-11-12 --profile minimal --component rust-src --target ${{ matrix.target }}
+          rustup default nightly-2026-11-12
       - uses: github/codeql-action/init@v4
         with:
           languages: rust
@@ -77,5 +72,3 @@ jobs:
       - uses: github/codeql-action/analyze@v4
         with:
           category: /language:rust/${{ matrix.system }}
-      - if: always()
-        run: cat /tmp/cargo.log
