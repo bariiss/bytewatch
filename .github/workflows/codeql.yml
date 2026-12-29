@@ -64,8 +64,9 @@ jobs:
       - run: rustup default stable && cargo metadata --format-version 1 --no-deps > /dev/null
       - name: Show what the scanner asks cargo
         run: |
-          printf '#!/bin/bash\n{ echo "ARGS $*"; env | grep -E "^(RUST|CARGO)"; } >> /tmp/cargo.log\n%s "$@" 2> >(tee -a /tmp/cargo.log >&2)\nc=$?; sleep 0.2; echo "EXIT $c" >> /tmp/cargo.log; exit $c\n' "$(command -v cargo)" > /tmp/cargo
-          chmod +x /tmp/cargo && echo "CARGO=/tmp/cargo" >> "$GITHUB_ENV"
+          c=$(rustup which cargo); mv "$c" "$c.real"
+          printf '#!/bin/bash\n{ echo "ARGS $*"; pwd; env | grep -E "^(RUST|CARGO)"; } >> /tmp/cargo.log\n%s.real "$@" 2> /tmp/cargo.err; c=$?\ncat /tmp/cargo.err >> /tmp/cargo.log; cat /tmp/cargo.err >&2; echo "EXIT $c" >> /tmp/cargo.log; exit $c\n' "$c" > "$c"
+          chmod +x "$c"; cargo --version
       - uses: github/codeql-action/init@v4
         with:
           languages: rust
