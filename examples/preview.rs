@@ -264,6 +264,10 @@ fn origin(path: &str) -> Option<Origin> {
 
 /// Where macOS keeps its own apps. Elsewhere the list shows letters instead.
 fn program(name: &str) -> String {
+    if name.starts_with(|c: char| c.is_ascii_lowercase()) {
+        let name = if name.ends_with("(node)") { "node" } else { name };
+        return format!("/usr/bin/{name}");
+    }
     ["/System/Applications", "/System/Cryptexes/App/System/Applications", "/Applications"]
         .map(|folder| format!("{folder}/{name}.app/Contents/MacOS/{name}"))
         .into_iter()
