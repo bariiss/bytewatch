@@ -177,4 +177,10 @@ pub const TEXTS: Texts = Texts {
     alert_outside_vpn: "Avisar fuera de la VPN",
     new_port: "{0} abrió el puerto {1} a tu red",
     outside_vpn: "{0} usa internet fuera de la VPN ({1})",
+    assistants: "Asistentes de IA (MCP)",
+    assistants_answer: "Responder a las preguntas de los asistentes",
+    assistants_help: "Un asistente conectado puede leer entonces qué aplicaciones, sitios y puertos se han usado desde que se abrió Bytewatch. Lo que lee llega a la empresa que lo ofrece. No puede cambiar nada.",
+    connect_assistant: "Conectar un asistente",
+    connect_assistant_help: "Muestra qué copiar para Claude, Codex, Cursor, VS Code y otros. Un asistente conectado también puede medir por su cuenta con esto desactivado.",
+    show_steps: "Ver los pasos",
 };

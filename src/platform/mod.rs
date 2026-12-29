@@ -13,6 +13,7 @@ mod os;
 
 #[cfg(unix)]
 mod autostart;
+pub mod channel;
 pub mod terminal;
 
 use crate::collect::site_name;
@@ -37,6 +38,7 @@ pub fn host() -> Host {
         now,
         boot: os::boot_id().unwrap_or_default(),
         folder: Folder(os::settings_folder()),
+        program: program_path().unwrap_or_default(),
         languages: os::languages(),
         open_at_login: os::open_at_login,
         notifications_off: os::notifications_off,
@@ -94,6 +96,22 @@ pub fn fail(message: &str) {
     eprintln!("bytewatch: {message}");
     #[cfg(windows)]
     os::message_box(message);
+}
+
+/// Where other programs find this one, also after an update.
+pub fn program_path() -> std::io::Result<String> {
+    let program = std::env::current_exe()?;
+    #[cfg(windows)]
+    let program = {
+        // The same program for terminals and for those that read what it prints.
+        let console = program.with_extension("com");
+        if console.exists() { console } else { program }
+    };
+    let program = program.to_str().ok_or(std::io::ErrorKind::InvalidFilename)?;
+    Ok(cfg_select! {
+        unix => autostart::without_version(program),
+        _ => program.to_owned(),
+    })
 }
 
 /// Applies process-wide security settings. Call this early in `main`.

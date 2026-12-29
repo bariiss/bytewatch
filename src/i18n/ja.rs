@@ -177,4 +177,10 @@ pub const TEXTS: Texts = Texts {
     alert_outside_vpn: "VPN 外の通信を通知",
     new_port: "{0} がネットワークにポート {1} を開きました",
     outside_vpn: "{0} が VPN を通らずにインターネットを使用しています（{1}）",
+    assistants: "AI アシスタント (MCP)",
+    assistants_answer: "アシスタントの質問に答える",
+    assistants_help: "接続したアシスタントは、Bytewatch を開いてから使われたアプリ、サイト、ポートを読み取れます。読み取った内容は提供元の会社に送られます。変更は一切できません。",
+    connect_assistant: "アシスタントを接続",
+    connect_assistant_help: "Claude、Codex、Cursor、VS Code などでコピーする内容を表示します。オフの間も、接続済みのアシスタントは自分で測定できます。",
+    show_steps: "手順を表示",
 };

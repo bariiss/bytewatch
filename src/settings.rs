@@ -59,6 +59,8 @@ pub struct Settings {
     pub alerts: Rules,
     /// Whether the window is the small one that stays on top.
     pub small_window: bool,
+    /// Whether AI assistants of this user may ask the app.
+    pub assistants: bool,
 }
 
 pub const TEXT_SIZES: [u32; 3] = [100, 115, 130];
@@ -78,6 +80,7 @@ impl Default for Settings {
             limit: None,
             alerts: Rules::default(),
             small_window: false,
+            assistants: false,
         }
     }
 }
@@ -122,6 +125,7 @@ impl Settings {
                     this.alerts.vpn_apps.insert(value.to_owned());
                 }
                 "small_window" => this.small_window = value == "yes",
+                "answer_assistants" => this.assistants = value == "yes",
                 _ => {}
             }
         }
@@ -165,6 +169,7 @@ impl Settings {
             add("vpn_app", &one_line(app));
         }
         add("small_window", yes(self.small_window));
+        add("answer_assistants", yes(self.assistants));
         out
     }
 }
@@ -183,6 +188,8 @@ impl Folder {
     pub const SETTINGS: &str = "settings.txt";
     pub const USAGE: &str = "usage.txt";
     pub const ALERTS: &str = "alerts.txt";
+    /// How to connect an assistant, for the user to read.
+    pub const STEPS: &str = "mcp-setup.txt";
 
     /// Content of a file, empty if there is none.
     pub fn load(&self, name: &str) -> String {
@@ -242,6 +249,7 @@ mod tests {
                 vpn_apps: ["Mail = X".to_owned(), "c".to_owned()].into(),
             },
             small_window: true,
+            assistants: true,
         };
         assert_eq!(Settings::read(&settings.write()), settings);
         assert_eq!(Settings::read(&Settings::default().write()), Settings::default());

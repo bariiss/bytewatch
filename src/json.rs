@@ -1,5 +1,7 @@
 //! Reads and writes the little JSON that Bytewatch needs.
 
+use std::fmt;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Null,
@@ -30,6 +32,84 @@ impl Value {
 
     pub fn list(&self) -> &[Self] {
         if let Self::List(items) = self { items } else { &[] }
+    }
+
+    pub fn number(&self) -> Option<f64> {
+        if let Self::Number(number) = self { Some(*number) } else { None }
+    }
+}
+
+/// Fields in the order in which they are written.
+pub fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(fields.into_iter().map(|(name, value)| (name.to_owned(), value)).collect())
+}
+
+impl From<&str> for Value {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_owned())
+    }
+}
+
+impl From<String> for Value {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<bool> for Value {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
+impl From<f64> for Value {
+    fn from(number: f64) -> Self {
+        Self::Number(number)
+    }
+}
+
+impl From<u64> for Value {
+    fn from(number: u64) -> Self {
+        Self::Number(number as f64)
+    }
+}
+
+impl<T: Into<Self>> From<Option<T>> for Value {
+    fn from(value: Option<T>) -> Self {
+        value.map_or(Self::Null, Into::into)
+    }
+}
+
+impl<T: Into<Self>> From<Vec<T>> for Value {
+    fn from(items: Vec<T>) -> Self {
+        Self::List(items.into_iter().map(Into::into).collect())
+    }
+}
+
+/// Everything in one line, which is how messages are told apart.
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bool(value) => write!(f, "{value}"),
+            Self::Number(number) if number.is_finite() => write!(f, "{number}"),
+            // JSON has no word for numbers that are none.
+            Self::Null | Self::Number(_) => f.write_str("null"),
+            Self::Text(text) => f.write_str(&quoted(text)),
+            Self::List(items) => {
+                f.write_str("[")?;
+                for (index, item) in items.iter().enumerate() {
+                    write!(f, "{}{item}", if index > 0 { "," } else { "" })?;
+                }
+                f.write_str("]")
+            }
+            Self::Object(fields) => {
+                f.write_str("{")?;
+                for (index, (name, value)) in fields.iter().enumerate() {
+                    write!(f, "{}{}:{value}", if index > 0 { "," } else { "" }, quoted(name))?;
+                }
+                f.write_str("}")
+            }
+        }
     }
 }
 
@@ -209,5 +289,18 @@ mod tests {
     fn reads_what_it_writes() {
         let text = "a \"b\" \\ \n\u{1} ş";
         assert_eq!(parse(&quoted(text)), Some(Value::Text(text.into())));
+        let value = object([
+            ("a \"b\"", vec![1u64, 2].into()),
+            ("c", object([])),
+            ("d", Some(-0.5).into()),
+            ("e", None::<bool>.into()),
+            ("f", Vec::<bool>::new().into()),
+            ("g\n", true.into()),
+        ]);
+        let text = value.to_string();
+        assert_eq!(text, r#"{"a \"b\"":[1,2],"c":{},"d":-0.5,"e":null,"f":[],"g\u000a":true}"#);
+        assert_eq!(parse(&text), Some(value));
+        assert_eq!(Value::Number(f64::NAN).to_string(), "null");
+        assert_eq!(Value::from(9_007_199_254_740_992u64).to_string(), "9007199254740992");
     }
 }

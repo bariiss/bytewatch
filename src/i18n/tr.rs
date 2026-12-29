@@ -177,4 +177,10 @@ pub const TEXTS: Texts = Texts {
     alert_outside_vpn: "VPN dışına çıkınca uyar",
     new_port: "{0}, ağınıza {1} numaralı portu açtı",
     outside_vpn: "{0} interneti VPN dışından kullanıyor ({1})",
+    assistants: "Yapay zekâ asistanları (MCP)",
+    assistants_answer: "Asistanların sorularını yanıtla",
+    assistants_help: "Bağladığınız asistan, Bytewatch açıldığından beri hangi uygulama, site ve portların kullanıldığını okuyabilir. Okudukları, asistanın arkasındaki şirkete gider. Hiçbir şeyi değiştiremez.",
+    connect_assistant: "Asistan bağla",
+    connect_assistant_help: "Claude, Codex, Cursor, VS Code ve diğerleri için ne kopyalanacağını gösterir. Bağlı bir asistan, bu ayar kapalıyken de kendi başına ölçüm yapabilir.",
+    show_steps: "Adımları göster",
 };

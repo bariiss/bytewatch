@@ -613,6 +613,8 @@ pub struct Model {
     pub apps: HashMap<AppId, AppTraffic>,
     pub diagnosis: Diagnosis,
     pub ports: Vec<OpenPort>,
+    /// Seconds that the totals cover.
+    pub measured: f64,
     /// Kept apart from the connections, because old ones are forgotten.
     ends: HashMap<End, Flow>,
     sites: Sites,
@@ -621,6 +623,7 @@ pub struct Model {
 impl Model {
     pub fn apply(&mut self, reading: Reading, seconds: f64) {
         let seconds = seconds.max(0.001);
+        self.measured += seconds;
         let mut deltas: HashMap<AppId, HashMap<Option<Remote>, Delta>> = HashMap::new();
         let mut paths = HashMap::new();
         let mut attributed = Traffic::default();

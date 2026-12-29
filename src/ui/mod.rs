@@ -16,12 +16,14 @@ mod view;
 
 pub use host::Host;
 pub use layout::MIN_SIZE;
+pub use notes::finding_text;
 
 use crate::alerts::{Alert, Kind, Rules, Watcher};
 use crate::collect::{Notice, Pace, Update};
 use crate::geo;
 use crate::gfx::{Canvas, Color, Font, Image, Rect};
 use crate::i18n::{Language, Texts, fill};
+use crate::mcp::{self, Desk, Facts, LimitUse};
 use crate::model::{
     AppId, AppTraffic, Connection, Destination, Flow, Grouping, Model, OpenPort, Rate, Remote, SortBy,
     UNATTRIBUTED,
@@ -35,6 +37,7 @@ use lookup::Lookup;
 use page::{Action, Amount, Page, State};
 use search::{Match, Search, destination_name, destination_query};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 use theme::Theme;
 use view::{Field, Frame, Usage, button_width, website_label};
@@ -173,6 +176,8 @@ pub enum Response {
     RequestAccess,
     /// The user wants to see `WEBSITE`.
     OpenWebsite,
+    /// The user wants to read the file at `App::steps`.
+    OpenSteps,
     /// Language, colors, the menu bar item or the kind of window may be
     /// different now.
     SettingsChanged,
@@ -235,6 +240,8 @@ pub struct App {
     unsaved: f64,
     /// Runs only while the user wants site names.
     lookup: Option<Lookup>,
+    /// Takes the questions of AI assistants while the user allows it.
+    desk: Option<Desk>,
     page: Option<OpenPage>,
     /// Areas of the last frame that lead somewhere.
     links: Vec<(Rect, Link)>,
@@ -297,6 +304,7 @@ impl App {
             alerts: Vec::new(),
             unsaved: 0.0,
             lookup: None,
+            desk: None,
             page: None,
             links: Vec::new(),
             zoom: 1.0,
@@ -350,7 +358,27 @@ impl App {
                 frozen.name_sites(&found);
             }
         }
+        if let Some(desk) = &self.desk {
+            desk.answer(|| self.facts());
+        }
         messages
+    }
+
+    /// What assistants can ask about.
+    fn facts(&self) -> Facts<'_> {
+        let limit = self.settings.limit.zip(self.meter.as_ref()).map(|(limit, meter)| LimitUse {
+            limit,
+            used: meter.used(),
+            renews_on: limit.renewal.next((self.host.now)().date),
+        });
+        Facts {
+            model: &self.live,
+            by_app: true,
+            notice: self.notice,
+            metered: self.metered,
+            limit,
+            hides_system: self.host.hides_system_ports,
+        }
     }
 
     fn save_usage(&mut self) {
@@ -372,6 +400,7 @@ impl App {
 
     /// Stores what is not stored yet. Call this before the program ends.
     pub fn close(&mut self) {
+        self.desk = None;
         self.save_usage();
     }
 
@@ -481,6 +510,11 @@ impl App {
         match (&self.lookup, self.settings.site_names) {
             (None, true) => self.lookup = Some(Lookup::start(self.host.site_name)),
             (_, false) => self.lookup = None,
+            _ => {}
+        }
+        match (&self.desk, self.settings.assistants, &self.host.folder.0) {
+            (None, true, Some(folder)) => self.desk = Some(Desk::open(folder)),
+            (_, false, _) => self.desk = None,
             _ => {}
         }
         match (&self.meter, self.settings.limit) {
@@ -1043,6 +1077,14 @@ impl App {
                 }
                 return Response::Redraw;
             }
+            Action::ShowSteps => {
+                let steps = mcp::steps(&self.host.program);
+                if let Err(error) = self.host.folder.save(Folder::STEPS, &steps) {
+                    eprintln!("bytewatch: cannot store the steps: {error}");
+                    return Response::Redraw;
+                }
+                return Response::OpenSteps;
+            }
             Action::ResetTotals => {
                 self.live.reset();
                 self.frozen = None;
@@ -1086,6 +1128,7 @@ impl App {
                 app.and_then(|app| settings.alerts.app_limits.remove(&app));
             }
             Action::AlertNewPorts(on) => settings.alerts.new_ports = on,
+            Action::AnswerAssistants(on) => settings.assistants = on,
             Action::RemoveVpnApp(index) => {
                 let mut place = 0..;
                 settings.alerts.vpn_apps.retain(|_| place.next() != Some(index));
@@ -1098,6 +1141,11 @@ impl App {
             }
         }
         self.change_settings()
+    }
+
+    /// The file that says how to connect an assistant.
+    pub fn steps(&self) -> Option<PathBuf> {
+        self.host.folder.0.as_ref().map(|folder| folder.join(Folder::STEPS))
     }
 
     fn change_settings(&mut self) -> Response {
@@ -1738,6 +1786,26 @@ mod tests {
         assert_eq!((again.language, again.settings.limit), (Language::German, app.settings.limit));
         press(&mut again, Action::UseLimit(false));
         assert!(!path.join(Folder::USAGE).exists());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn assistants_are_answered_only_when_allowed() {
+        let path = std::env::temp_dir().join(format!("bw-app-{}", std::process::id()));
+        let host =
+            Host { folder: Folder(Some(path.clone())), program: "/bin/bytewatch".into(), ..Host::default() };
+        let mut app = app_on(host, &["a"]);
+        assert!(app.desk.is_none());
+        app.show_settings();
+        press(&mut app, Action::AnswerAssistants(true));
+        assert!(app.desk.is_some());
+        press(&mut app, Action::UseLimit(true));
+        let limit = app.facts().limit.unwrap();
+        assert_eq!((limit.limit.bytes, limit.used), (FIRST_LIMIT.bytes, 0));
+        assert_eq!(press(&mut app, Action::ShowSteps), Response::OpenSteps);
+        assert!(std::fs::read_to_string(app.steps().unwrap()).unwrap().contains("/bin/bytewatch mcp"));
+        press(&mut app, Action::RestoreDefaults);
+        assert!(app.desk.is_none() && !app.settings.assistants);
         std::fs::remove_dir_all(path).unwrap();
     }
 

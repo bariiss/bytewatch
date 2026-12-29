@@ -38,6 +38,8 @@ pub enum Action {
     AlertNewPorts(bool),
     /// By the place in the list.
     RemoveVpnApp(usize),
+    AnswerAssistants(bool),
+    ShowSteps,
     ResetTotals,
     RestoreDefaults,
 }
@@ -189,6 +191,13 @@ impl Page {
         page.alerts(state);
         page.close_card();
 
+        page.open_card(texts.assistants);
+        let (on, help) = (settings.assistants, Some(texts.assistants_help));
+        page.toggle(texts.assistants_answer, help, on, Action::AnswerAssistants(!on));
+        let help = Some(texts.connect_assistant_help);
+        page.button(texts.connect_assistant, help, texts.show_steps, Action::ShowSteps);
+        page.close_card();
+
         page.buttons(&[
             (texts.reset_totals, Action::ResetTotals),
             (texts.restore_defaults, Action::RestoreDefaults),
@@ -274,6 +283,11 @@ impl Builder<'_> {
     fn toggle(&mut self, label: &str, help: Option<&str>, on: bool, action: Action) {
         let area = self.row(label, help, 42.0);
         self.add(Rect::new(area.x, area.y + 2.0, area.w, 24.0), Shape::Toggle(on), Some(action));
+    }
+
+    fn button(&mut self, label: &str, help: Option<&str>, text: &str, action: Action) {
+        let area = self.row(label, help, self.canvas.text_width(text, 12.0) + 28.0);
+        self.add(area, Shape::Button(text.to_owned()), Some(action));
     }
 
     fn choice<T: Copy + PartialEq, const N: usize>(

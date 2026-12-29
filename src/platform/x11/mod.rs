@@ -470,8 +470,14 @@ impl Window {
             }
             Response::Redraw | Response::RequestAccess => Next::Redraw,
             Response::OpenWebsite => {
-                open_website();
+                open(WEBSITE);
                 Next::Wait
+            }
+            Response::OpenSteps => {
+                if let Some(steps) = self.app.steps() {
+                    open(steps);
+                }
+                Next::Redraw
             }
         })
     }
@@ -481,7 +487,7 @@ impl Window {
         match choice {
             Choice::Quit => return Ok(Next::Quit),
             Choice::Website => {
-                open_website();
+                open(WEBSITE);
                 return Ok(Next::Wait);
             }
             // A click on the icon also brings back the small window.
@@ -522,9 +528,10 @@ fn character(symbol: u32) -> Option<char> {
     }
 }
 
-/// `xdg-open` is how Linux desktops open an address in the user's browser.
-fn open_website() {
-    if let Ok(mut opener) = std::process::Command::new("xdg-open").arg(WEBSITE).spawn() {
+/// `xdg-open` is how Linux desktops open an address in the user's browser, and a
+/// file in the program for it.
+fn open(target: impl AsRef<std::ffi::OsStr>) {
+    if let Ok(mut opener) = std::process::Command::new("xdg-open").arg(target).spawn() {
         // Collect its exit status, or it would stay around as a zombie.
         std::thread::spawn(move || opener.wait());
     }

@@ -177,4 +177,10 @@ pub const TEXTS: Texts = Texts {
     alert_outside_vpn: "تنبيه عند الخروج عن VPN",
     new_port: "فتح {0} المنفذ {1} لشبكتك",
     outside_vpn: "يستخدم {0} الإنترنت خارج VPN ({1})",
+    assistants: "مساعدو الذكاء الاصطناعي (MCP)",
+    assistants_answer: "الرد على أسئلة المساعدين",
+    assistants_help: "يمكن للمساعد الذي تربطه أن يقرأ التطبيقات والمواقع والمنافذ المستخدمة منذ فتح Bytewatch. ما يقرؤه يصل إلى الشركة التي تقف وراءه. ولا يمكنه تغيير أي شيء.",
+    connect_assistant: "ربط مساعد",
+    connect_assistant_help: "يعرض ما يجب نسخه من أجل Claude وCodex وCursor وVS Code وغيرها. ويمكن للمساعد المرتبط أن يقيس بنفسه أيضًا عند إيقاف هذا الخيار.",
+    show_steps: "عرض الخطوات",
 };

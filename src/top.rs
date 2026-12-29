@@ -385,7 +385,8 @@ impl Screen {
     }
 }
 
-fn destination(to: &Destination) -> String {
+/// What a country or network is called.
+pub fn destination(to: &Destination) -> String {
     match to {
         Destination::Unknown => ENGLISH.unknown_address.into(),
         Destination::LocalNetwork => ENGLISH.local_network.into(),

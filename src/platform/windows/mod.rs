@@ -884,7 +884,7 @@ fn show_menu(window: Handle) {
             show_window(window);
             redraw(window);
         }
-        WEBSITE => open_website(window),
+        WEBSITE => open(window, crate::ui::WEBSITE),
         // SAFETY: called on the thread that owns the window.
         QUIT => unsafe {
             DestroyWindow(window);
@@ -893,20 +893,21 @@ fn show_menu(window: Handle) {
     }
 }
 
-fn open_website(window: Handle) {
+/// Shows a website or a file in the program that the user has for it.
+fn open(window: Handle, target: &str) {
     // SAFETY: no arguments.
     if unsafe { IsUserAnAdmin() } != 0 {
-        // Never start a browser with administrator rights. If this fails, the
+        // Never start other programs with administrator rights. If this fails, the
         // address can still be read in the window.
-        let _ = open_as_desktop_user(WEBSITE);
+        let _ = open_as_desktop_user(target);
         return;
     }
-    let (verb, address) = (wide("open"), wide(WEBSITE));
+    let (verb, target) = (wide("open"), wide(target));
     // SAFETY: all strings are NUL-terminated and outlive the call.
-    unsafe { ShellExecuteW(window, verb.as_ptr(), address.as_ptr(), null(), null(), SHOW_NORMAL) };
+    unsafe { ShellExecuteW(window, verb.as_ptr(), target.as_ptr(), null(), null(), SHOW_NORMAL) };
 }
 
-/// Opens an address with the rights of the desktop instead of our own.
+/// Opens an address or a file with the rights of the desktop instead of our own.
 fn open_as_desktop_user(address: &str) -> Option<()> {
     const QUERY_INFORMATION: u32 = 0x400;
     const DUPLICATE: u32 = 0x2;
@@ -1108,7 +1109,14 @@ fn dispatch(window: Handle, event: Event) {
         Response::MoveWindow => move_window(window),
         Response::Redraw => redraw(window),
         Response::RequestAccess => restart_as_administrator(window),
-        Response::OpenWebsite => open_website(window),
+        Response::OpenWebsite => open(window, WEBSITE),
+        Response::OpenSteps => {
+            let steps = app().as_ref().and_then(App::steps);
+            if let Some(steps) = steps.as_ref().and_then(|steps| steps.to_str()) {
+                open(window, steps);
+            }
+            redraw(window);
+        }
         Response::SettingsChanged => {
             apply_title_bar_theme(window);
             update_notification_icon(window);

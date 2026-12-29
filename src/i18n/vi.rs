@@ -177,4 +177,10 @@ pub const TEXTS: Texts = Texts {
     alert_outside_vpn: "Cảnh báo khi ngoài VPN",
     new_port: "{0} đã mở cổng {1} ra mạng của bạn",
     outside_vpn: "{0} dùng internet ngoài VPN ({1})",
+    assistants: "Trợ lý AI (MCP)",
+    assistants_answer: "Trả lời câu hỏi của trợ lý",
+    assistants_help: "Trợ lý mà bạn kết nối có thể đọc những ứng dụng, trang web và cổng nào đã được dùng từ khi mở Bytewatch. Những gì trợ lý đọc sẽ được gửi đến công ty đứng sau. Trợ lý không thể thay đổi gì.",
+    connect_assistant: "Kết nối trợ lý",
+    connect_assistant_help: "Cho biết cần sao chép gì cho Claude, Codex, Cursor, VS Code và các trợ lý khác. Trợ lý đã kết nối cũng có thể tự đo khi mục này tắt.",
+    show_steps: "Xem các bước",
 };

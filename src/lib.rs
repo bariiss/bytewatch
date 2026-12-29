@@ -9,6 +9,7 @@ pub mod geo;
 pub mod gfx;
 pub mod i18n;
 mod json;
+pub mod mcp;
 pub mod model;
 pub mod platform;
 pub mod quota;

@@ -19,17 +19,16 @@ pub fn switch(file: &Path, on: Option<bool>, content: fn(&str) -> String) -> boo
 }
 
 fn create(file: &Path, content: fn(&str) -> String) -> io::Result<()> {
-    let program = std::env::current_exe()?;
-    let program = program.to_str().ok_or(io::ErrorKind::InvalidFilename)?;
+    let program = super::program_path()?;
     if let Some(folder) = file.parent() {
         fs::create_dir_all(folder)?;
     }
-    fs::write(file, content(&without_version(program)))
+    fs::write(file, content(&program))
 }
 
 /// Homebrew keeps each version in a folder of its own and deletes old ones, but
 /// has a link that always leads to the current version.
-fn without_version(program: &str) -> String {
+pub fn without_version(program: &str) -> String {
     let link = program.split_once("/Cellar/").and_then(|(prefix, rest)| {
         let mut parts = rest.splitn(3, '/');
         let (name, _version, inside) = (parts.next()?, parts.next()?, parts.next()?);

@@ -398,6 +398,14 @@ texts! {
     alert_outside_vpn,
     new_port,
     outside_vpn,
+
+    // Programs that can ask Bytewatch.
+    assistants,
+    assistants_answer,
+    assistants_help,
+    connect_assistant,
+    connect_assistant_help,
+    show_steps,
 }
 
 #[cfg(test)]

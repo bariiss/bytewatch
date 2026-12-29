@@ -765,6 +765,16 @@ extern "C" fn open_website(_: Id, _: Sel, _: Id) {
     }
 }
 
+/// Shows a file in the app that the user reads such files with.
+fn open_file(path: &str) {
+    // SAFETY: called on the main thread; every path makes a valid address.
+    unsafe {
+        let url = send!(class(c"NSURL"), c"fileURLWithPath:", string(path) => Id; Id);
+        let workspace = send!(class(c"NSWorkspace"), c"sharedWorkspace"; Id);
+        send!(workspace, c"openURL:", url => Id; i8);
+    }
+}
+
 /// Builds the menu of the menu bar item each time it opens.
 extern "C" fn fill_status_menu(view: Id, _: Sel, menu: Id) {
     const LISTED: usize = 5;
@@ -813,6 +823,13 @@ fn dispatch(view: Id, event: Event) {
             move_window();
         }
         Response::OpenWebsite => open_website(view, null(), null_mut()),
+        Response::OpenSteps => {
+            let steps = app().as_ref().and_then(App::steps);
+            if let Some(steps) = steps.as_ref().and_then(|steps| steps.to_str()) {
+                open_file(steps);
+            }
+            redraw(view);
+        }
         Response::Redraw | Response::RequestAccess => redraw(view),
         Response::SettingsChanged => apply_settings(),
     }

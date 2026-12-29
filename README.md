@@ -31,6 +31,8 @@
 - **Docker, Podman and Kubernetes**: on Linux, the name of the container behind each app
 - `bytewatch run` tells you how much of the network one command used, what changed since
   the last time, and can fail if it was too much
+- **Ask your AI assistant**: with [`bytewatch mcp`](#ai-assistants), Claude, Codex, Cursor
+  and others can tell you what is using your network
 - A [GitHub Action](#in-pull-requests) that tells you when a pull request makes your build
   download more
 - Runs on macOS, Linux and Windows
@@ -43,7 +45,8 @@ Bytewatch only counts bytes. It does not read, store or send what your apps
 transfer. It makes no network connections itself: countries and networks come
 from a database inside the app, so no address leaves your computer. The only
 exception is [looking up site names](#site-names), which is off until you turn it
-on.
+on. An [AI assistant](#ai-assistants) that you connect yourself sends what it reads to
+the company behind it.
 
 ## Install
 
@@ -280,6 +283,7 @@ and only while an alert needs them.
 - **Update every** 0.5, 1, 2 or 5 seconds. Longer intervals use less power.
 - **Chart shows** 1, 2, 5 or 10 minutes
 - **Speed** in bytes (MB/s) or bits (Mbps) per second
+- **AI assistants**: whether they may [ask the app](#ai-assistants)
 
 The translations have not been checked by native speakers yet. Corrections are
 welcome: each language is one file in [`src/i18n`](src/i18n).
@@ -319,6 +323,52 @@ which would hide a slow internet connection. UDP, and with it HTTP/3 (QUIC), doe
 not report its quality. On Linux and Windows, connections that last less
 than a second can be missing. Windows only measures the latency when an app sends
 something, so it can be missing for a single download.
+
+### AI assistants
+
+Connect your AI assistant, and ask it in your own words:
+
+> What is using my internet right now?\
+> Why is my connection slow?\
+> Who does this app talk to?\
+> Which programs can others in my network reach?
+
+`bytewatch mcp --setup` shows what to copy for Claude, Codex, Cursor, VS Code and others.
+**Show steps** in the settings opens the same text. For Claude Code, it is one line:
+
+```sh
+claude mcp add --scope user bytewatch -- bytewatch mcp
+```
+
+The assistant starts `bytewatch mcp` itself and talks to it through the
+[Model Context Protocol](https://modelcontextprotocol.io). There are six tools:
+
+| Tool | Answers |
+| --- | --- |
+| `network_overview` | Speed, busiest apps, why the connection is slow, data limit |
+| `list_apps` | Apps with speed, totals, latency, countries and the way to the network |
+| `list_app_connections` | Sites, addresses and networks that one app is connected to |
+| `list_destinations` | Countries or networks, with their share |
+| `list_open_ports` | Programs that wait for connections, and who can reach them |
+| `measure_usage` | What is used in the next seconds, up to a minute |
+
+Normally, measuring begins with the first question, and needs the same
+[rights](#what-each-system-allows) as the window. Turn on **Answer the questions of
+assistants** in the settings, and the open Bytewatch app answers instead: with everything
+since it was opened, with your data limit, and without asking for more rights.
+
+Before you connect one, you should know:
+
+- **What the assistant reads goes to the company behind it**, unless its model runs on your
+  own computer: the names of your apps, where their programs are, the sites and addresses
+  they are connected to, and open ports. Your user name is left out of the paths of programs.
+- The tools only read. None of them can block, change or start anything.
+- Names of apps, sites and networks come from outside, so someone could choose a name that
+  reads like an order. Bytewatch tells the assistant to treat all names as data. Still, be
+  careful with assistants that may run commands without asking you.
+- Nothing listens on the network. The app and `bytewatch mcp` use a channel that only your
+  own user can open, and only while the setting is on. The setting is off at first. It does
+  not disconnect an assistant: for that, remove `bytewatch` from its list of servers.
 
 ### Measure one command
 
@@ -465,10 +515,11 @@ src/
   i18n/       the texts in each language
   run/        the "run" command
   top.rs      the live screen in the terminal
+  mcp/        answers for AI assistants
   json.rs     reads and writes JSON
   gfx/        shapes, TrueType text, PNG
   ui/         layout, input and drawing, independent of the system
-  platform/   native windows: AppKit, Win32, X11
+  platform/   native windows: AppKit, Win32, X11; terminals, and a private channel
 ```
 
 All `unsafe` code is in `collect/` and `platform/`, and every block states why

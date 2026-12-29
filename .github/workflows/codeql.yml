@@ -41,13 +41,13 @@ jobs:
         include:
           - system: Linux
             target: x86_64-unknown-linux-gnu
-            others: "[src/collect/macos.rs, src/collect/windows, src/platform/macos, src/platform/windows, src/platform/terminal/windows.rs]"
+            others: "[src/collect/macos.rs, src/collect/windows, src/platform/macos, src/platform/windows, src/platform/terminal/windows.rs, src/platform/channel/windows.rs]"
           - system: macOS
             target: aarch64-apple-darwin
-            others: "[src/collect/linux, src/collect/windows, src/platform/x11, src/platform/windows, src/platform/terminal/windows.rs, src/dbus.rs]"
+            others: "[src/collect/linux, src/collect/windows, src/platform/x11, src/platform/windows, src/platform/terminal/windows.rs, src/platform/channel/windows.rs, src/dbus.rs]"
           - system: Windows
             target: x86_64-pc-windows-msvc
-            others: "[src/collect/linux, src/collect/macos.rs, src/platform/macos, src/platform/x11, src/platform/terminal/unix.rs, src/dbus.rs]"
+            others: "[src/collect/linux, src/collect/macos.rs, src/platform/macos, src/platform/x11, src/platform/terminal/unix.rs, src/platform/channel/unix.rs, src/dbus.rs]"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

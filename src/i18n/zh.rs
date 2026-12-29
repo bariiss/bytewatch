@@ -177,4 +177,10 @@ pub const TEXTS: Texts = Texts {
     alert_outside_vpn: "绕过 VPN 时提醒",
     new_port: "{0} 向你的网络开放了端口 {1}",
     outside_vpn: "{0} 正在绕过 VPN 使用互联网（{1}）",
+    assistants: "AI 助手 (MCP)",
+    assistants_answer: "回答助手的提问",
+    assistants_help: "您连接的助手可以读取自 Bytewatch 打开以来使用过的应用、网站和端口。它读取的内容会发送给提供该助手的公司。它无法更改任何内容。",
+    connect_assistant: "连接助手",
+    connect_assistant_help: "显示 Claude、Codex、Cursor、VS Code 等需要复制的内容。关闭此项时，已连接的助手仍可自行测量。",
+    show_steps: "显示步骤",
 };

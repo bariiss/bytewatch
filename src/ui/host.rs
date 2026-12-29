@@ -18,6 +18,8 @@ pub struct Host {
     pub boot: String,
     /// Where settings are stored.
     pub folder: Folder,
+    /// Path of this program, for others that start it.
+    pub program: String,
     /// Codes of the languages the user prefers, best first.
     pub languages: Vec<String>,
     /// Turns opening at login on or off, or only tells whether it is on.
@@ -42,6 +44,7 @@ impl Default for Host {
             now: Moment::default,
             boot: String::new(),
             folder: Folder::default(),
+            program: String::new(),
             languages: Vec::new(),
             open_at_login: |_| None,
             notifications_off: || false,

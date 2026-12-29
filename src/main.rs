@@ -4,7 +4,7 @@ use bytewatch::gfx::Font;
 use bytewatch::i18n::ENGLISH;
 use bytewatch::model::{Model, SortBy};
 use bytewatch::units::PLAIN;
-use bytewatch::{collect, platform, run, top, ui};
+use bytewatch::{collect, mcp, platform, run, top, ui};
 use std::cell::RefCell;
 use std::process::ExitCode;
 
@@ -14,10 +14,13 @@ Bytewatch: see which apps are using your network, live.
 Usage: bytewatch [OPTION]
        bytewatch top
        bytewatch run [OPTION...] [--] COMMAND [ARGUMENT...]
+       bytewatch mcp [--setup]
 
   (no option)    Open the window
   top            Show live usage in the terminal, also without a desktop
   run            Run a command, then print how much of the network it used
+  mcp            Answer the questions of an AI assistant, which starts this itself
+  mcp --setup    Show how to connect an assistant
   --hidden       Start in the menu bar or notification area
   --text         Print live usage to the terminal
   --version      Print the version
@@ -73,6 +76,10 @@ fn main() -> ExitCode {
         Some("run") => {
             let arguments: Vec<_> = std::env::args_os().skip(2).collect();
             std::process::exit(run::run(&arguments))
+        }
+        Some("mcp") => {
+            let arguments: Vec<_> = std::env::args_os().skip(2).collect();
+            std::process::exit(mcp::run(&arguments))
         }
         Some("--version" | "-V") => {
             println!("bytewatch {}", env!("CARGO_PKG_VERSION"));
