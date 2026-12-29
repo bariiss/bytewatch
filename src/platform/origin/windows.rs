@@ -1,9 +1,10 @@
 //! Windows checks signatures. They are in the program itself or, for most parts of
 //! Windows, in a catalog that lists many files.
 
-use crate::origin::{Origin, signer};
+use crate::origin::{Origin, Stamp, signer};
 use std::ffi::c_void;
-use std::fs::File;
+use std::fs::{self, File};
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::AsRawHandle;
 use std::ptr::{null, null_mut};
 
@@ -127,6 +128,17 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
+/// Paths from kernel events start with a device instead of a drive letter.
+fn openable(path: &str) -> String {
+    if path.starts_with(r"\Device\") { format!(r"\\?\GLOBALROOT{path}") } else { path.to_owned() }
+}
+
+pub fn stamp(path: &str) -> Stamp {
+    let file = fs::metadata(openable(path)).ok()?;
+    let numbers = [file.creation_time(), file.last_write_time(), file.file_size(), 0];
+    Some(numbers.map(u64::cast_signed))
+}
+
 pub fn of(path: &str) -> Option<Origin> {
     if !path.contains('\\') {
         return None;
@@ -134,8 +146,7 @@ pub fn of(path: &str) -> Option<Origin> {
     if let Some(name) = store_package(path) {
         return Some(Origin::Package(name));
     }
-    // Paths from kernel events start with a device instead of a drive letter.
-    let path = if path.starts_with(r"\Device\") { format!(r"\\?\GLOBALROOT{path}") } else { path.to_owned() };
+    let path = openable(path);
     // The file stays open, so nobody can replace it in the meantime.
     let file = File::open(&path).ok()?;
     let path = wide(&path);

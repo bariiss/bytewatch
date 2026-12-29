@@ -163,6 +163,10 @@ fn plain_name(name: &str) -> Option<String> {
     (!name.is_empty() && name.chars().count() <= 40 && name.chars().all(plain)).then(|| name.to_owned())
 }
 
+/// Behind the path of a program that sees other files than we do. The same path leads to
+/// another program here, or to none.
+pub const NOT_OURS: &str = " (in a container or sandbox)";
+
 /// Helpers inside a macOS bundle are reported as the outermost app, so every
 /// "Google Chrome Helper" counts towards "Google Chrome".
 pub fn from_path(path: &str) -> Option<String> {
@@ -172,7 +176,7 @@ pub fn from_path(path: &str) -> Option<String> {
     }
     // Self-updating tools live in paths like "tool/versions/1.2.3": skip up to "tool".
     let name = parts.iter().rev().find(|p| !is_version(p) && **p != "versions")?;
-    let name = name.trim_suffix(" (deleted)");
+    let name = name.trim_suffix(" (deleted)").trim_suffix(NOT_OURS);
     let name = match name.len().checked_sub(4) {
         Some(at) if name.is_char_boundary(at) && name[at..].eq_ignore_ascii_case(".exe") => &name[..at],
         _ => name,
@@ -216,6 +220,7 @@ mod tests {
         assert_eq!(name(r"C:\Program Files\Mozilla Firefox\firefox.exe"), "firefox");
         assert_eq!(name(r"C:\Windows\explorer.EXE"), "explorer");
         assert_eq!(name("/usr/lib/firefox/firefox (deleted)"), "firefox");
+        assert_eq!(name("/usr/bin/curl (in a container or sandbox)"), "curl");
         assert_eq!(name("/opt/çığ/ığü"), "ığü");
     }
 

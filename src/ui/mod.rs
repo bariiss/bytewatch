@@ -28,7 +28,7 @@ use crate::model::{
     AppId, AppTraffic, Connection, Destination, Flow, Grouping, Model, OpenPort, Rate, Remote, SortBy,
     UNATTRIBUTED,
 };
-use crate::origin::{self, Origin};
+use crate::origin::{self, Origins};
 use crate::quota::{Level, Limit, Meter, Renewal};
 use crate::settings::{Appearance, Folder, Settings};
 use crate::units::Format;
@@ -241,10 +241,8 @@ pub struct App {
     unsaved: f64,
     /// Runs only while the user wants site names.
     lookup: Option<Lookup<IpAddr, String>>,
-    /// Finds out who made the programs, one after the other.
-    origins: Lookup<String, Origin>,
-    /// By path. Those that are not known are missing.
-    known_origins: HashMap<String, Origin>,
+    /// Who made the programs.
+    origins: Origins,
     /// Takes the questions of AI assistants while the user allows it.
     desk: Option<Desk>,
     page: Option<OpenPage>,
@@ -297,8 +295,7 @@ impl App {
         let watcher = Watcher::read(&host.folder.load(Folder::ALERTS));
         let mut this = Self {
             canvas,
-            origins: Lookup::start(1, host.origin),
-            known_origins: HashMap::new(),
+            origins: Origins::new(host.origins),
             icons: Icons { load: host.icon, known: HashMap::new() },
             host,
             settings,
@@ -357,7 +354,7 @@ impl App {
             self.save_usage();
         }
         self.live.apply(update.reading, update.seconds);
-        self.find_origins();
+        self.origins.update(self.live.programs());
         if let Some(alert) = self.watcher.call(&self.live, update.seconds, &self.settings.alerts) {
             messages.push(notes::alert_text(&alert, self.language, &self.units()));
             self.alerts.push(alert);
@@ -376,11 +373,6 @@ impl App {
         messages
     }
 
-    fn find_origins(&mut self) {
-        self.live.programs().for_each(|path| self.origins.ask(path));
-        self.known_origins.extend(self.origins.found());
-    }
-
     /// What assistants can ask about.
     fn facts(&self) -> Facts<'_> {
         let limit = self.settings.limit.zip(self.meter.as_ref()).map(|(limit, meter)| LimitUse {
@@ -395,7 +387,7 @@ impl App {
             metered: self.metered,
             limit,
             hides_system: self.host.hides_system_ports,
-            origin: &self.known_origins,
+            origin: self.origins.known(),
         }
     }
 
@@ -1263,7 +1255,7 @@ impl App {
             _ => None,
         };
 
-        let (model, origins) = (self.frozen.as_ref().unwrap_or(&self.live), &self.known_origins);
+        let (model, origins) = (self.frozen.as_ref().unwrap_or(&self.live), self.origins.known());
         let sort = (self.sort, self.descending);
         let pointer = self.pointer.filter(|_| !self.about);
         let mut frame = Frame {
@@ -1312,7 +1304,7 @@ impl App {
             let text = self.connection_query.as_str();
             let rows = found_connections(app, &search, sort);
             frame.app_title(id, app.path());
-            let origin = origin::of_app(id, app, |path| origins.get(path).cloned());
+            let origin = origin::of_app(id, app, origins);
             if id.name != UNATTRIBUTED {
                 let limit = self.settings.alerts.app_limits.get(&id.name);
                 let limit = limit.map(|limit| (self.watcher.used_today(&id.name), *limit));
@@ -1388,9 +1380,7 @@ impl App {
                 }
                 View::Traffic | View::Quality => {
                     let rows = found_apps(model, &search, sort);
-                    let origin = |id: &AppId, app: &AppTraffic| {
-                        origin::of_app(id, app, |path| origins.get(path).cloned())
-                    };
+                    let origin = |id: &AppId, app: &AppTraffic| origin::of_app(id, app, origins);
                     frame.apps(&rows, sort, self.scroll, model.uses_vpn(), origin);
                     let is_traffic = self.view == View::Traffic;
                     let help = if is_traffic { texts.help_traffic } else { texts.help_quality };
@@ -1490,6 +1480,7 @@ mod tests {
     use crate::gfx::{Coverage, Drawn};
     use crate::i18n::ENGLISH;
     use crate::model::{Listener, Owner, Protocol, Quality, Reading, Remote, Route, Traffic, Usage};
+    use crate::origin::{Origin, Source};
     use crate::quota::{Date, Moment};
     use crate::settings::HEAVY_USE;
     use std::sync::Arc;
@@ -2089,25 +2080,22 @@ mod tests {
 
     #[test]
     fn the_maker_of_a_program_is_shown() {
-        let origin = |path: &String| {
+        let origin = |path: &str| {
             Some(if path.ends_with("good") { Origin::Signed("Good Ltd".into()) } else { Origin::Unsigned })
         };
-        let mut app = app_on(Host { origin, ..Host::default() }, &[]);
+        let mut app = app_on(Host { origins: Source { stamp: |_| None, origin }, ..Host::default() }, &[]);
         let owner = |name: &str| Owner { path: format!("/bin/{name}"), ..name.into() };
         for _ in 0..1000 {
             let apps =
                 ["good", "bad"].map(|name| Usage { owner: Arc::new(owner(name)), ..usage(name, 9, 9) });
             let reading = Reading { apps: apps.into(), ..Reading::default() };
             app.update(Update { reading, seconds: 1.0, notice: None });
-            if app.known_origins.len() == 2 {
+            if app.origins.known().len() == 2 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        let of = |name: &str| {
-            let find = |path: &str| app.known_origins.get(path).cloned();
-            origin::of_app(&name.into(), &app.live.apps[&name.into()], find)
-        };
+        let of = |name: &str| origin::of_app(&name.into(), &app.live.apps[&name.into()], app.origins.known());
         assert_eq!(of("good"), Some(Origin::Signed("Good Ltd".into())));
         assert_eq!(of("bad"), Some(Origin::Unsigned));
         for size in [(860, 640), (560, 460)] {

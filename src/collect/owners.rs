@@ -34,7 +34,8 @@ impl Owners {
     ) -> Option<Arc<Owner>> {
         let running = process(pid);
         if let Some((started, owner)) = self.known.get(&pid)
-            && running.as_ref().is_none_or(|p| p.started == *started)
+            // A process can turn into another program, such as "runc" into what it starts.
+            && running.as_ref().is_none_or(|p| p.started == *started && p.path == owner.path)
         {
             return Some(Arc::clone(owner));
         }
@@ -145,6 +146,8 @@ mod tests {
         assert_eq!(first, ended);
         let reused = |_| Some(Process { parent: 1, started: 99, path: "/usr/bin/git".into() });
         assert_eq!(owners.find(15, reused, arguments, no_container).unwrap().app, AppId::from("git"));
+        let turned = |_| Some(Process { parent: 1, started: 99, path: "/usr/bin/ssh".into() });
+        assert_eq!(owners.find(15, turned, arguments, no_container).unwrap().app, AppId::from("ssh"));
         owners.forget_ended(|_| None);
         assert!(owners.find(15, |_| None, arguments, no_container).is_none());
     }

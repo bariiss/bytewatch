@@ -1,15 +1,25 @@
 //! Linux programs are not signed, but package managers know their files.
 
-use crate::origin::Origin;
+use crate::origin::{Origin, Stamp};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+pub fn stamp(path: &str) -> Stamp {
+    let file = fs::metadata(path).ok()?;
+    Some([file.dev().cast_signed(), file.ino().cast_signed(), file.ctime(), file.ctime_nsec()])
+}
+
 pub fn of(path: &str) -> Option<Origin> {
-    // Also false for programs that were deleted or replaced while they run.
+    // Also false for programs that were deleted or replaced while they run, and for those
+    // in containers and sandboxes, because their paths say so.
     if !path.starts_with('/') || !Path::new(path).is_file() {
         return None;
     }
+    // Package managers know the files, not the links to them.
+    let path = fs::canonicalize(path).ok()?;
+    let path = path.to_str()?;
     if let Some(name) = by_folder(path) {
         return Some(Origin::Package(name.to_owned()));
     }

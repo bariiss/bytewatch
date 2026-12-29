@@ -11,7 +11,12 @@ mod os;
 #[path = "windows.rs"]
 mod os;
 
-use crate::origin::Origin;
+use crate::origin::{Origin, Stamp};
+
+/// Changes when another file takes the place of a program, even if that has the same date.
+pub fn stamp(path: &str) -> Stamp {
+    os::stamp(path)
+}
 
 /// `None` when that is not known. Reads the whole program, which can take a moment.
 pub fn of(path: &str) -> Option<Origin> {

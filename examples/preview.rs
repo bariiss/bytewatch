@@ -8,7 +8,7 @@
 use bytewatch::collect::{Notice, Update};
 use bytewatch::gfx::{Font, png};
 use bytewatch::model::{AppId, Listener, Owner, Protocol, Quality, Reading, Remote, Route, Traffic, Usage};
-use bytewatch::origin::Origin;
+use bytewatch::origin::{Origin, Source};
 use bytewatch::platform;
 use bytewatch::quota::{Date, Moment};
 use bytewatch::settings::Folder;
@@ -49,7 +49,7 @@ fn main() {
     let host = Host {
         folder: Folder(Some(folder.clone())),
         languages: vec![language],
-        origin,
+        origins: Source { stamp: |_| None, origin },
         now: || Moment { date: Date { year: 2026, month: 12, day: 26 }, seconds: 0 },
         open_at_login: |_| Some(true),
         has_status_item: true,
@@ -255,7 +255,7 @@ fn chance(row: u32, column: u32) -> f64 {
 }
 
 /// Made-up makers of the programs.
-fn origin(path: &String) -> Option<Origin> {
+fn origin(path: &str) -> Option<Origin> {
     Some(match path {
         path if path.contains("node") => Origin::Unsigned,
         _ => Origin::Signed("Apple".to_owned()),

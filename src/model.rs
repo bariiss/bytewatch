@@ -3,7 +3,6 @@
 use crate::calls::{self, Calls};
 use crate::diagnosis::{Diagnosis, Strain};
 use crate::geo::{self, Country, Network, Place};
-use crate::origin;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -739,10 +738,9 @@ impl Model {
         *self = Self { sites: std::mem::take(&mut self.sites), ..Self::default() };
     }
 
-    /// Files of all programs that can be looked at.
+    /// Files of all programs.
     pub fn programs(&self) -> impl Iterator<Item = &String> {
-        let apps = self.apps.iter();
-        apps.flat_map(|(id, app)| app.paths.iter().filter(|path| origin::is_file(id, path)))
+        self.apps.values().flat_map(|app| &app.paths).filter(|path| !path.is_empty())
     }
 
     /// Whether a VPN carries traffic of any app.

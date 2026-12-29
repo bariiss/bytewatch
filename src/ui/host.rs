@@ -1,7 +1,7 @@
 //! What the window needs from the system it runs on.
 
 use crate::gfx::{DrawText, Image};
-use crate::origin::Origin;
+use crate::origin::Source;
 use crate::quota::Moment;
 use crate::settings::Folder;
 use std::net::IpAddr;
@@ -14,8 +14,8 @@ pub struct Host {
     pub draw_text: Option<DrawText>,
     /// Asks the DNS server for the name of an address, which can take seconds.
     pub site_name: fn(&IpAddr) -> Option<String>,
-    /// Finds out who made the program at a path, which can take a moment.
-    pub origin: fn(&String) -> Option<Origin>,
+    /// Finds out who made a program.
+    pub origins: Source,
     pub now: fn() -> Moment,
     /// Changes with every start of the system. Empty if unknown.
     pub boot: String,
@@ -44,7 +44,7 @@ impl Default for Host {
             icon: |_| None,
             draw_text: None,
             site_name: |_| None,
-            origin: |_| None,
+            origins: Source { stamp: |_| None, origin: |_| None },
             now: Moment::default,
             boot: String::new(),
             folder: Folder::default(),

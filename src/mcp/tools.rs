@@ -580,7 +580,7 @@ fn connections(facts: &Facts<'_>, name: &str, limit: usize) -> Result<Value, Str
         .collect();
     rows.sort_by_key(|(id, remote, connection)| (std::cmp::Reverse(connection.total.sum()), *id, *remote));
     let programs = apps.iter().map(|(id, app)| {
-        let origin = origin::of_app(id, app, |path| facts.origin.get(path).cloned());
+        let origin = origin::of_app(id, app, facts.origin);
         let made_by = origin.as_ref().map(|origin| clean(&origin_text(origin, &ENGLISH)));
         object([
             ("app", clean(&id.to_string()).into()),

@@ -1,14 +1,19 @@
 //! What `/proc` and `/sys` say about sockets, processes and interfaces.
 
 use super::{Inode, Port, Side, TCP, UDP, containers};
+use crate::collect::names::NOT_OURS;
 use crate::collect::owners::{Owners, Process};
 use crate::collect::routes::Addresses;
 use crate::model::{Owner, Route, Traffic};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs;
+use std::io::ErrorKind;
 use std::mem::DropGuard;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::Arc;
 
@@ -73,10 +78,27 @@ pub fn process(pid: u32) -> Option<Process> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (parent, started) = parent_and_start(&stat)?;
     let path = match fs::read_link(format!("/proc/{pid}/exe")) {
-        Ok(path) => path.to_string_lossy().into_owned(),
+        Ok(path) => {
+            let ours = is_ours(pid, &path);
+            path.to_string_lossy().into_owned() + if ours { "" } else { NOT_OURS }
+        }
         Err(_) => fs::read_to_string(format!("/proc/{pid}/comm")).ok()?.trim().to_owned(),
     };
     Some(Process { parent, started, path })
+}
+
+/// Whether a process runs the program that this path leads to here. In a container or a
+/// sandbox, anybody can put their own program at the path of a well-known one.
+fn is_ours(pid: u32, path: &Path) -> bool {
+    let place = |path: &Path| fs::metadata(path).map(|file| (file.dev(), file.ino()));
+    match place(path) {
+        Ok(here) => place(Path::new(&format!("/proc/{pid}/exe"))).is_ok_and(|runs| runs == here),
+        // Deleted ones say so already, and nothing is known about files off limits.
+        Err(error) => {
+            error.kind() == ErrorKind::PermissionDenied
+                || path.as_os_str().as_bytes().ends_with(b" (deleted)")
+        }
+    }
 }
 
 /// Fields 4 and 22 of `/proc/PID/stat`. The program name before them is in
@@ -241,6 +263,17 @@ pub fn addresses() -> Addresses {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_are_told_apart_from_others_at_the_same_path() {
+        let this = std::env::current_exe().unwrap();
+        assert!(is_ours(std::process::id(), &this));
+        assert_eq!(process(std::process::id()).unwrap().path, this.to_str().unwrap());
+        for other in ["/proc/self/status", "/nowhere/curl"] {
+            assert!(!is_ours(std::process::id(), Path::new(other)));
+        }
+        assert!(is_ours(std::process::id(), Path::new("/usr/bin/curl (deleted)")));
+    }
 
     #[test]
     fn containers_lack_a_right() {

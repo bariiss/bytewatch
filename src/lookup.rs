@@ -29,7 +29,7 @@ where
 {
     /// With more than one thread, a slow answer does not hold up all others. The
     /// threads end when this value is dropped, without asking what still waits.
-    pub fn start(threads: usize, ask: fn(&Q) -> Option<A>) -> Self {
+    pub fn start(threads: usize, ask: impl Fn(&Q) -> Option<A> + Copy + Send + 'static) -> Self {
         let (questions, next) = channel::<Q>();
         let (found, answers) = channel();
         let next = Arc::new(Mutex::new(next));

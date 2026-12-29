@@ -1,7 +1,9 @@
 //! macOS checks code signatures.
 
-use crate::origin::{Origin, signer};
+use crate::origin::{Origin, Stamp, signer};
 use std::ffi::{CStr, c_char, c_void};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::ptr::null;
 
 type Ref = *const c_void;
@@ -49,6 +51,11 @@ impl Drop for Owned {
         // SAFETY: the object is alive and this was the only owner we know of.
         unsafe { CFRelease(self.0.cast_mut()) }
     }
+}
+
+pub fn stamp(path: &str) -> Stamp {
+    let file = fs::metadata(path).ok()?;
+    Some([file.dev().cast_signed(), file.ino().cast_signed(), file.ctime(), file.ctime_nsec()])
 }
 
 pub fn of(path: &str) -> Option<Origin> {
