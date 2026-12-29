@@ -19,13 +19,29 @@ permissions:
   contents: read
 
 jobs:
+  # The ARM computers of GitHub have no winget, so there the package is only started.
+  arm:
+    name: Start the package for ARM
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ inputs.version }}
+      PACKAGE: bytewatch-aarch64-pc-windows-msvc.zip
+    steps:
+      - run: |
+          for file in SHA256SUMS "$PACKAGE"; do
+            curl -fsSLO "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/$file"
+          done
+          grep "$PACKAGE" SHA256SUMS | sha256sum --check
+          7z x -opackage "$PACKAGE" > /dev/null
+          ./package/bytewatch.com --version | grep -F "$VERSION"
+
   try:
-    name: Install with winget (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, windows-11-arm]
-    runs-on: ${{ matrix.os }}
+    name: Install with winget
+    runs-on: windows-latest
     timeout-minutes: 10
     defaults:
       run:
@@ -51,7 +67,6 @@ jobs:
           bytewatch --version
           if ($LASTEXITCODE) { exit 1 }
       - uses: actions/upload-artifact@v7
-        if: matrix.os == 'windows-latest'
         with:
           name: winget-${{ inputs.version }}
           path: manifests
