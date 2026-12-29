@@ -1,0 +1,72 @@
+name: Code scanning
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workflows:
+    name: Scan the workflows
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: actions
+          queries: security-extended
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:actions
+
+  # Each system has code that the others never compile, so each gets its own scan.
+  rust:
+    name: Scan the code for ${{ matrix.system }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: Linux
+            target: x86_64-unknown-linux-gnu
+            others: "[src/collect/macos.rs, src/collect/windows, src/platform/macos, src/platform/windows]"
+          - system: macOS
+            target: aarch64-apple-darwin
+            others: "[src/collect/linux, src/collect/windows, src/platform/x11, src/platform/windows, src/dbus.rs]"
+          - system: Windows
+            target: x86_64-pc-windows-msvc
+            others: "[src/collect/linux, src/collect/macos.rs, src/platform/macos, src/platform/x11, src/dbus.rs]"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      CODEQL_EXTRACTOR_RUST_OPTION_CARGO_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      # The Rust of the runner can be too old to read our Cargo.toml.
+      - run: rustup toolchain install stable --profile minimal --component rust-src --target ${{ matrix.target }}
+      - run: rustup default stable && cargo metadata --format-version 1 --no-deps > /dev/null
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: rust
+          build-mode: none
+          queries: security-extended
+          config: |
+            paths-ignore: ${{ matrix.others }}
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:rust/${{ matrix.system }}
