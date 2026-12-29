@@ -117,6 +117,10 @@ impl Settings {
                 {
                     this.alerts.app_limits.insert(app.to_owned(), bytes);
                 }
+                "alert_new_ports" => this.alerts.new_ports = value == "yes",
+                "vpn_app" if !value.is_empty() => {
+                    this.alerts.vpn_apps.insert(value.to_owned());
+                }
                 "small_window" => this.small_window = value == "yes",
                 _ => {}
             }
@@ -152,9 +156,13 @@ impl Settings {
         if let Some(bytes) = self.alerts.heavy_use {
             add("alert_heavy_use", &bytes.to_string());
         }
+        let one_line = |app: &str| app.chars().filter(|c| !c.is_control()).collect::<String>();
         for (app, bytes) in &self.alerts.app_limits {
-            let app: String = app.chars().filter(|c| !c.is_control()).collect();
-            add("app_limit", &format!("{bytes} {app}"));
+            add("app_limit", &format!("{bytes} {}", one_line(app)));
+        }
+        add("alert_new_ports", yes(self.alerts.new_ports));
+        for app in &self.alerts.vpn_apps {
+            add("vpn_app", &one_line(app));
         }
         add("small_window", yes(self.small_window));
         out
@@ -230,6 +238,8 @@ mod tests {
                 long_uploads: true,
                 heavy_use: Some(HEAVY_USE[1]),
                 app_limits: [("Some = App".to_owned(), 5), ("b".to_owned(), 6)].into(),
+                new_ports: true,
+                vpn_apps: ["Mail = X".to_owned(), "c".to_owned()].into(),
             },
             small_window: true,
         };

@@ -3,7 +3,7 @@
 //! Usage: cargo run --example preview -- OUT.png [light|dark] [WIDTHxHEIGHT] [VIEW] [LANGUAGE]
 //!
 //! VIEW is one of: apps app quality app-quality search about settings languages limit
-//! alerts alert slow small ports vpn
+//! alerts alert slow small ports vpn vpn-app countries networks
 
 use bytewatch::collect::{Notice, Update};
 use bytewatch::gfx::{Font, png};
@@ -11,7 +11,7 @@ use bytewatch::model::{AppId, Listener, Owner, Protocol, Quality, Reading, Remot
 use bytewatch::platform;
 use bytewatch::quota::{Date, Moment};
 use bytewatch::settings::Folder;
-use bytewatch::ui::{App, Event, Host, Key};
+use bytewatch::ui::{App, Event, Group, Host, Key};
 use std::sync::Arc;
 
 fn main() {
@@ -100,9 +100,13 @@ fn main() {
                 let resent = if nth == 5 { traffic.tx / 60 } else { traffic.tx / 900 };
                 let quality = Quality::new(latency, latency / 7.0, resent, traffic);
                 // The office is reached through the VPN, everything else directly.
-                let in_vpn = view == "vpn" && matches!(*name, "Mail" | "git" | "Safari") && nth != 0;
-                let route =
-                    if in_vpn || (view == "vpn" && *name == "Mail") { Route::Vpn } else { Route::WiFi };
+                let in_vpn =
+                    view.starts_with("vpn") && matches!(*name, "Mail" | "git" | "Safari") && nth != 0;
+                let route = if in_vpn || (view.starts_with("vpn") && *name == "Mail") {
+                    Route::Vpn
+                } else {
+                    Route::WiFi
+                };
                 let (owner, route) = (Arc::clone(&owner), Some(route));
                 apps.push(Usage { owner, remote: Some(remote), route, traffic, quality });
             }
@@ -127,7 +131,11 @@ fn main() {
     if view == "ports" {
         app.handle(Event::Key(Key::Tab));
     }
-    if view.starts_with("app-") || view == "app" {
+    if matches!(view.as_str(), "countries" | "networks") {
+        app.render(width, height, 1.0, dark);
+        app.group(if view == "countries" { Group::Countries } else { Group::Networks });
+    }
+    if view.starts_with("app-") || matches!(view.as_str(), "app" | "vpn-app") {
         app.render(width, height, 1.0, dark);
         app.handle(Event::Key(Key::Find));
         app.handle(Event::Key(Key::Enter));

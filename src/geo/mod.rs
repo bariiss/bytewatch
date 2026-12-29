@@ -18,7 +18,7 @@ pub const CREDIT: &str = "IP data by DB-IP.com";
 /// Credit for the translated country names.
 pub const NAMES_CREDIT: &str = "Country names by Unicode CLDR";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Place {
     pub country: Option<Country>,
     pub network: Option<Network>,
@@ -26,7 +26,7 @@ pub struct Place {
 
 /// An autonomous system: a company, provider or university that runs its own
 /// part of the internet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Network {
     pub number: u32,
     pub name: &'static str,

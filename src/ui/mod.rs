@@ -17,12 +17,15 @@ mod view;
 pub use host::Host;
 pub use layout::MIN_SIZE;
 
-use crate::alerts::{Alert, Rules, Watcher};
+use crate::alerts::{Alert, Kind, Rules, Watcher};
 use crate::collect::{Notice, Pace, Update};
 use crate::geo;
 use crate::gfx::{Canvas, Color, Font, Image, Rect};
 use crate::i18n::{Language, Texts, fill};
-use crate::model::{AppId, AppTraffic, Connection, Model, OpenPort, Rate, Remote, SortBy, UNATTRIBUTED};
+use crate::model::{
+    AppId, AppTraffic, Connection, Destination, Flow, Grouping, Model, OpenPort, Rate, Remote, SortBy,
+    UNATTRIBUTED,
+};
 use crate::quota::{Level, Limit, Meter, Renewal};
 use crate::settings::{Appearance, Folder, Settings};
 use crate::units::Format;
@@ -30,7 +33,7 @@ use icon::Status;
 use layout::{CONNECTION_ROW, Layout, MARGIN, ROW};
 use lookup::Lookup;
 use page::{Action, Amount, Page, State};
-use search::{Match, Search};
+use search::{Match, Search, destination_name, destination_query};
 use std::collections::HashMap;
 use std::time::Duration;
 use theme::Theme;
@@ -111,6 +114,24 @@ impl View {
     }
 }
 
+/// What the rows of the traffic view stand for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    Apps,
+    Countries,
+    Networks,
+}
+
+impl Group {
+    fn grouping(self) -> Option<Grouping> {
+        match self {
+            Self::Apps => None,
+            Self::Countries => Some(Grouping::Countries),
+            Self::Networks => Some(Grouping::Networks),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {
     PointerMoved(f32, f32),
@@ -179,6 +200,9 @@ enum Link {
     App(AppId),
     /// To the field for the daily limit of the app that is shown.
     AppLimit,
+    /// Turns the alert for the app that is shown on or off.
+    VpnAlert,
+    Group(Group),
     Alert,
     CloseAlert,
 }
@@ -224,6 +248,7 @@ pub struct App {
     /// Whether data costs money on the current network.
     metered: bool,
     view: View,
+    group: Group,
     sort: SortBy,
     descending: bool,
     /// App whose chart and connections are shown.
@@ -280,6 +305,7 @@ impl App {
             notice: None,
             metered: false,
             view: View::Traffic,
+            group: Group::Apps,
             sort: SortBy::Download,
             descending: true,
             selected: None,
@@ -385,6 +411,20 @@ impl App {
     /// Whether anything can happen that the user wants to be told about.
     pub fn wants_notifications(&self) -> bool {
         self.settings.limit.is_some() || self.settings.alerts.any()
+    }
+
+    /// Whether an icon leads to the program while it has no window. On some systems
+    /// that can change at any time.
+    pub fn set_status_item(&mut self, exists: bool) {
+        self.host.has_status_item = exists;
+    }
+
+    /// Both speeds in one line, if the system can show text next to the icon and the
+    /// user wants that.
+    pub fn status_label(&self) -> Option<String> {
+        let (units, rate) = (self.units(), self.live.overall.rate);
+        let wanted = self.host.status_item_has_text && self.settings.menu_bar_speeds;
+        wanted.then(|| format!("↓ {}  ↑ {}", units.rate(rate.rx), units.rate(rate.tx)))
     }
 
     /// Whether the window is the small one that stays on top.
@@ -640,8 +680,23 @@ impl App {
                 self.typed_limit = Some(text.unwrap_or_default());
                 self.searching = false;
             }
+            Link::VpnAlert => {
+                if let Some(app) = &self.selected {
+                    let apps = &mut self.settings.alerts.vpn_apps;
+                    if !apps.remove(&app.name) {
+                        apps.insert(app.name.clone());
+                    }
+                    return self.change_settings();
+                }
+            }
+            Link::Group(group) if group == self.group => self.sort_by(SortBy::Name),
+            Link::Group(group) => self.group(group),
             Link::CloseAlert => {
                 self.alerts.pop();
+            }
+            Link::Alert if matches!(self.alerts.last(), Some(Alert { kind: Kind::NewPort(_), .. })) => {
+                self.show(View::Ports);
+                self.app_query = self.alerts.pop().map(|alert| alert.app).unwrap_or_default();
             }
             Link::Alert => {
                 let name = self.alerts.pop().map(|alert| alert.app).unwrap_or_default();
@@ -661,6 +716,7 @@ impl App {
             self.select(None); // The ports are those of all apps.
         }
         self.view = view;
+        self.group = Group::Apps;
         self.sort = view.first_sort();
         self.descending = true;
         self.scroll = 0.0;
@@ -737,13 +793,7 @@ impl App {
         } else if let Some(&(column, _)) =
             self.view.columns(self.texts()).iter().find(|(c, _)| layout.column(*c).contains(at))
         {
-            if self.sort == column {
-                self.descending.toggle();
-            } else {
-                self.sort = column;
-                self.descending = !matches!(column, SortBy::Name | SortBy::Port);
-            }
-            self.scroll = 0.0;
+            self.sort_by(column);
         } else if self.selected.is_none()
             && let Some(index) = layout.row_at(at, self.scroll)
         {
@@ -754,6 +804,31 @@ impl App {
             return Response::Nothing;
         }
         Response::Redraw
+    }
+
+    /// Chooses what the rows of the traffic view stand for.
+    pub fn group(&mut self, group: Group) {
+        self.group = group;
+        // The largest part is what the sums are for.
+        self.sort = if group == Group::Apps { self.view.first_sort() } else { SortBy::Total };
+        self.descending = true;
+        self.scroll = 0.0;
+    }
+
+    /// Sorting by the same column again reverses the order.
+    fn sort_by(&mut self, column: SortBy) {
+        if self.sort == column {
+            self.descending.toggle();
+        } else {
+            self.sort = column;
+            self.descending = !matches!(column, SortBy::Name | SortBy::Port);
+        }
+        self.scroll = 0.0;
+    }
+
+    /// How the rows are summed up, unless they are apps.
+    fn grouping(&self) -> Option<Grouping> {
+        self.group.grouping().filter(|_| self.view == View::Traffic && self.selected.is_none())
     }
 
     /// Shows the connections of an app in the list. When it was found through a
@@ -768,6 +843,15 @@ impl App {
             };
             self.show(View::Traffic);
             self.select(Some(id));
+            return Response::Redraw;
+        }
+        if let Some(grouping) = self.grouping() {
+            let (rows, _) = found_destinations(self.model(), &self.search(), grouping, self.language, sort);
+            let Some((destination, _)) = rows.get(index) else { return Response::Nothing };
+            let query = destination_query(destination, self.language);
+            self.show(View::Traffic);
+            self.app_query = query;
+            self.searching = false;
             return Response::Redraw;
         }
         let mut rows = found_apps(self.model(), &self.search(), sort);
@@ -798,10 +882,13 @@ impl App {
     fn scroll_by(&mut self, by: f32) {
         let sort = (self.sort, self.descending);
         let (selected, search) = (self.selected.as_ref(), self.search());
-        let count = match selected.and_then(|id| self.model().apps.get(id)) {
-            Some(app) => found_connections(app, &search, sort).len(),
-            None if self.view == View::Ports => found_ports(self.model(), &search, sort).len(),
-            None => found_apps(self.model(), &search, sort).len(),
+        let count = match (selected.and_then(|id| self.model().apps.get(id)), self.grouping()) {
+            (Some(app), _) => found_connections(app, &search, sort).len(),
+            (None, Some(grouping)) => {
+                found_destinations(self.model(), &search, grouping, self.language, sort).0.len()
+            }
+            (None, None) if self.view == View::Ports => found_ports(self.model(), &search, sort).len(),
+            (None, None) => found_apps(self.model(), &search, sort).len(),
         };
         let end = self.layout().max_scroll(count, self.row_height());
         self.scroll = (self.scroll + by).clamp(0.0, end);
@@ -837,6 +924,7 @@ impl App {
             editing: open.editing.as_ref().map(|(amount, text)| (*amount, text.as_str())),
             open_at_login: (self.host.open_at_login)(None),
             has_status_item: self.host.has_status_item,
+            status_item_has_text: self.host.status_item_has_text,
             used: self.meter.as_ref().map_or_default(Meter::used),
             renews_on: self.settings.limit.and_then(|limit| limit.renewal.next(today)),
             notifications_off: (self.host.notifications_off)(),
@@ -997,10 +1085,15 @@ impl App {
                 let app = settings.alerts.app_limits.keys().nth(index).cloned();
                 app.and_then(|app| settings.alerts.app_limits.remove(&app));
             }
-            // The limits stay, because the user typed them and they cannot be guessed.
+            Action::AlertNewPorts(on) => settings.alerts.new_ports = on,
+            Action::RemoveVpnApp(index) => {
+                let mut place = 0..;
+                settings.alerts.vpn_apps.retain(|_| place.next() != Some(index));
+            }
+            // What the user chose for single apps stays, because it cannot be guessed.
             Action::RestoreDefaults => {
-                let app_limits = std::mem::take(&mut settings.alerts.app_limits);
-                let alerts = Rules { app_limits, ..Rules::default() };
+                let Rules { app_limits, vpn_apps, .. } = std::mem::take(&mut settings.alerts);
+                let alerts = Rules { app_limits, vpn_apps, ..Rules::default() };
                 *settings = Settings { limit: settings.limit, alerts, ..Settings::default() };
             }
         }
@@ -1088,6 +1181,7 @@ impl App {
         self.scroll_page(0.0);
         let (layout, texts, units, language) = (self.layout(), self.texts(), self.units(), self.language);
         let (page, search, finding) = (self.page(), self.search(), self.finding_lines());
+        let grouping = self.grouping();
         let limit = match (&self.meter, self.settings.limit) {
             (Some(meter), Some(limit)) => Some((meter, limit)),
             _ => None,
@@ -1145,7 +1239,9 @@ impl App {
             if id.name != UNATTRIBUTED {
                 let limit = self.settings.alerts.app_limits.get(&id.name);
                 let limit = limit.map(|limit| (self.watcher.used_today(&id.name), *limit));
-                frame.app_limit(limit, self.typed_limit.as_deref());
+                let watched = self.settings.alerts.vpn_apps.contains(&id.name);
+                let vpn = (watched || model.uses_vpn()).then_some(watched);
+                frame.app_limit(limit, self.typed_limit.as_deref(), vpn);
             }
             frame.search(&Field { text, hint: texts.search_connections, active: self.searching });
             frame.connections(&rows, sort, self.scroll);
@@ -1177,13 +1273,36 @@ impl App {
             }
             let is_ports = self.view == View::Ports;
             let hint = if is_ports { texts.search_ports } else { texts.search_apps };
+            let is_empty;
             frame.search(&Field { text, hint, active: self.searching });
             let (help, counted, shown, all) = match self.view {
+                View::Traffic if let Some(grouping) = grouping => {
+                    let (rows, all) = found_destinations(model, &search, grouping, language, sort);
+                    let sum = all.iter().map(|(_, flow)| flow.total.sum()).sum();
+                    frame.destinations(self.group, &rows, sum, sort, self.scroll);
+                    let is_named = |(destination, _): &&(Destination, Flow)| {
+                        matches!(destination, Destination::Country(_) | Destination::Network(_))
+                    };
+                    let count = |rows: &[(Destination, Flow)]| rows.iter().filter(is_named).count();
+                    let counted = match grouping {
+                        Grouping::Countries => texts.country_count,
+                        Grouping::Networks => texts.network_count,
+                    };
+                    if rows.is_empty() && !all.is_empty() {
+                        nothing_found(&mut frame, text);
+                    }
+                    is_empty = all.is_empty();
+                    (texts.help_destinations, counted, count(&rows), count(&all))
+                }
                 View::Ports => {
                     let rows = found_ports(model, &search, sort);
                     frame.ports(&rows, sort, self.scroll);
                     let hides_some = self.host.hides_system_ports;
                     let help = if hides_some { texts.help_ports_mac } else { texts.help_ports };
+                    is_empty = model.ports.is_empty();
+                    if rows.is_empty() && !is_empty {
+                        nothing_found(&mut frame, text);
+                    }
                     (help, texts.port_count, rows.len(), model.ports.len())
                 }
                 View::Traffic | View::Quality => {
@@ -1191,15 +1310,17 @@ impl App {
                     frame.apps(&rows, sort, self.scroll, model.uses_vpn());
                     let is_traffic = self.view == View::Traffic;
                     let help = if is_traffic { texts.help_traffic } else { texts.help_quality };
+                    is_empty = model.apps.is_empty();
+                    if rows.is_empty() && !is_empty {
+                        nothing_found(&mut frame, text);
+                    }
                     (help, texts.app_count, rows.len(), model.apps.len())
                 }
             };
-            if all == 0 && is_ports {
+            if is_empty && is_ports {
                 frame.empty_list(texts.no_ports, texts.no_ports_help);
-            } else if all == 0 {
+            } else if is_empty {
                 frame.empty_list(texts.no_traffic_yet, texts.no_traffic_help);
-            } else if shown == 0 {
-                nothing_found(&mut frame, text);
             }
             frame.footer(self.notice, &count(texts, counted, shown, all), help, None);
         }
@@ -1229,6 +1350,22 @@ fn found_apps<'a>(
 ) -> Vec<(&'a AppId, &'a AppTraffic, Match)> {
     let rows = model.sorted(by, descending).into_iter();
     rows.filter_map(|(id, app)| Some((id, app, search.app(id, app)?))).collect()
+}
+
+type Flows = Vec<(Destination, Flow)>;
+
+/// The rows that match, and all of them.
+fn found_destinations(
+    model: &Model,
+    search: &Search,
+    grouping: Grouping,
+    language: Language,
+    (by, descending): (SortBy, bool),
+) -> (Flows, Flows) {
+    let name = |destination: &Destination| destination_name(destination, language).to_owned();
+    let all = model.destinations(grouping, by, descending, name);
+    let rows = all.iter().filter(|(destination, _)| search.destination(destination)).copied().collect();
+    (rows, all)
 }
 
 /// Open ports, and whether their app has traffic to show.
@@ -1268,7 +1405,7 @@ mod tests {
     use super::*;
     use crate::gfx::{Coverage, Drawn};
     use crate::i18n::ENGLISH;
-    use crate::model::{Listener, Owner, Protocol, Quality, Reading, Remote, Traffic, Usage};
+    use crate::model::{Listener, Owner, Protocol, Quality, Reading, Remote, Route, Traffic, Usage};
     use crate::quota::{Date, Moment};
     use crate::settings::HEAVY_USE;
     use std::sync::Arc;
@@ -1408,6 +1545,75 @@ mod tests {
     }
 
     #[test]
+    fn countries_and_networks_lead_to_their_apps() {
+        let mut app = app(&["mail", "browser"]);
+        let countries = link(&mut app, &Link::Group(Group::Countries));
+        click(&mut app, countries);
+        assert_eq!((app.group, app.sort, app.descending), (Group::Countries, SortBy::Total, true));
+        for (width, height) in [(560, 460), (880, 720)] {
+            app.render(width, height, 1.0, true);
+        }
+        // Clicking it again sorts by name.
+        let countries = link(&mut app, &Link::Group(Group::Countries));
+        click(&mut app, countries);
+        assert_eq!((app.sort, app.descending), (SortBy::Name, false));
+        type_text(&mut app, "zzz");
+        app.handle(Event::Key(Key::Enter)); // Nothing to open here.
+        assert_eq!(app.group, Group::Countries);
+        app.handle(Event::Key(Key::Escape));
+        let first = app.layout().row(0, ROW, 0.0);
+        click(&mut app, first);
+        assert_eq!((app.group, app.query()), (Group::Apps, "United States"));
+        assert_eq!(found_apps(app.model(), &app.search(), (app.sort, true)).len(), 2);
+        app.handle(Event::Key(Key::Escape));
+
+        let networks = link(&mut app, &Link::Group(Group::Networks));
+        click(&mut app, networks);
+        type_text(&mut app, "google");
+        app.handle(Event::Key(Key::Enter));
+        assert_eq!((app.group, app.query()), (Group::Apps, "AS15169"));
+        assert_eq!(found_apps(app.model(), &app.search(), (app.sort, true)).len(), 2);
+    }
+
+    #[test]
+    fn an_app_can_be_tied_to_the_vpn() {
+        let mut app = app(&["mail"]);
+        let go = |app: &mut App, route| {
+            let apps = vec![Usage { route: Some(route), ..usage("mail", 1, 1) }];
+            app.update(Update { reading: Reading { apps, ..Reading::default() }, seconds: 1.0, notice: None })
+        };
+        app.select(Some("mail".into()));
+        app.render(860, 640, 1.0, true);
+        assert!(!app.links.iter().any(|(_, link)| *link == Link::VpnAlert)); // There is no VPN.
+        assert!(go(&mut app, Route::Vpn).is_empty());
+        let button = link(&mut app, &Link::VpnAlert);
+        assert_eq!(click(&mut app, button), Response::SettingsChanged);
+        assert!(app.wants_notifications());
+        assert_eq!(go(&mut app, Route::WiFi), ["mail uses the internet outside the VPN (Wi-Fi)"]);
+        app.show_settings();
+        press(&mut app, Action::RemoveVpnApp(0));
+        assert!(app.settings.alerts.vpn_apps.is_empty());
+    }
+
+    #[test]
+    fn an_alert_about_a_port_leads_to_the_port() {
+        let mut app = app(&["mail"]);
+        app.show_settings();
+        press(&mut app, Action::AlertNewPorts(true));
+        app.page = None;
+        let listener = Listener { owner: Arc::new(Owner::from("node")), address: [0; 4].into(), port: 3000 };
+        let open = |app: &mut App, listeners| {
+            let reading = Reading { listeners, ..Reading::default() };
+            app.update(Update { reading, seconds: 60.0, notice: None })
+        };
+        assert!(open(&mut app, Vec::new()).is_empty());
+        assert_eq!(open(&mut app, vec![listener]), ["node opened port 3000 to your network"]);
+        let card = link(&mut app, &Link::Alert);
+        click(&mut app, card);
+        assert_eq!((app.view, app.query()), (View::Ports, "node"));
+    }
+
+    #[test]
     fn counts_are_readable() {
         let count = |shown, all| count(&ENGLISH, ENGLISH.app_count, shown, all);
         assert_eq!((count(1, 1), count(0, 2)), ("Apps: 1".into(), "Apps: 0 of 2".into()));
@@ -1493,6 +1699,7 @@ mod tests {
             folder: Folder(Some(path.clone())),
             languages: vec!["de-DE".into()],
             has_status_item: true,
+            status_item_has_text: true,
             now: || Moment { date: Date { year: 2026, month: 12, day: 26 }, seconds: 0 },
             ..Host::default()
         };
@@ -1538,6 +1745,7 @@ mod tests {
     fn every_control_can_be_pressed_in_every_language() {
         let host = Host {
             has_status_item: true,
+            status_item_has_text: true,
             open_at_login: |_| Some(true),
             draw_text: Some(|text, size, _, _| {
                 Some(Drawn {

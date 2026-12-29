@@ -5,22 +5,31 @@ mod notifier;
 mod protocol;
 #[cfg(target_env = "gnu")]
 mod text;
+mod tray;
 
-use super::autostart;
+use super::{HIDDEN, autostart};
 use crate::collect::{self, Update};
 use crate::gfx::DrawText;
+use crate::i18n::fill;
 use crate::ui::{App, DEFAULT_SIZE, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
 use notifier::Notifier;
 use protocol::{Connection, Message, read_message, u16_at, u32_at};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+use tray::{Choice, Line, Look, News, Start, Tray};
 
 enum Input {
     Server(Message),
     Disconnected,
     Measured(Update),
+    Tray(News),
 }
+
+/// A hidden program without an icon opens its window after this time. When the
+/// user logs in, the panel can start later than we do.
+const PATIENCE: Duration = Duration::from_secs(15);
 
 /// A fully static program cannot load the libraries that draw other scripts.
 pub fn draw_text() -> Option<DrawText> {
@@ -76,7 +85,9 @@ pub fn open_at_login(on: Option<bool>) -> Option<bool> {
                 c => vec![c],
             })
             .collect();
-        format!("[Desktop Entry]\nType=Application\nName={TITLE}\nExec=\"{escaped}\"\nIcon=bytewatch\n")
+        format!(
+            "[Desktop Entry]\nType=Application\nName={TITLE}\nExec=\"{escaped}\" {HIDDEN}\nIcon=bytewatch\n"
+        )
     }))
 }
 
@@ -85,9 +96,55 @@ pub fn notifications_off() -> bool {
     false
 }
 
-/// There is no icon to start in, so the window always opens.
-pub fn run(app: App, _hidden: bool) -> Result<(), String> {
-    Window::open(app).and_then(Window::run).map_err(|error| error.to_string())
+/// Only the panel of GNOME has room for text next to an icon.
+pub fn panel_shows_text() -> bool {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    desktop.split(':').any(|name| matches!(name, "GNOME" | "Unity"))
+}
+
+pub fn run(mut app: App, hidden: bool) -> Result<(), String> {
+    let (sender, inputs) = mpsc::channel();
+    let look = Look { icons: [24, 32, 48, 64].map(|size| app.icon(size)).into(), ..look(&app) };
+    let news = sender.clone();
+    let tray = match Tray::start(look, !hidden, move |new| news.send(Input::Tray(new)).is_ok()) {
+        Ok(Start::Running(tray)) => Some(tray),
+        Ok(Start::Elsewhere) => return Ok(()),
+        // Without a message bus there is no icon, but everything else works.
+        Err(_) => None,
+    };
+    let window = Window::open(app, tray, hidden);
+    window.and_then(|window| window.run(sender, &inputs)).map_err(|error| error.to_string())
+}
+
+/// What the icon in the panel shows, without the icon itself.
+fn look(app: &App) -> Look {
+    const LISTED: usize = 5;
+    let texts = app.texts();
+    let line = |text: String, choice| Line::Text(text, Some(choice));
+    let mut menu: Vec<_> = app.busiest(LISTED).into_iter().map(|app| line(app, Choice::Open)).collect();
+    if menu.is_empty() {
+        menu.push(Line::Text(texts.nothing_uses_network.to_owned(), None));
+    }
+    if let Some(limit) = app.limit_summary() {
+        menu.extend([Line::Separator, line(limit, Choice::Settings)]);
+    }
+    menu.extend([
+        Line::Separator,
+        line(fill(texts.open, &[TITLE]), Choice::Open),
+        line(texts.small_window.to_owned(), Choice::SmallWindow),
+        line(format!("{}…", texts.settings), Choice::Settings),
+        line(fill(texts.about, &[TITLE]), Choice::About),
+        line(fill(texts.on_github, &[TITLE]), Choice::Website),
+        Line::Separator,
+        line(fill(texts.quit, &[TITLE]), Choice::Quit),
+    ]);
+    Look {
+        tip: app.status_text(),
+        label: app.status_label().unwrap_or_default(),
+        menu,
+        rtl: app.is_rtl(),
+        ..Look::default()
+    }
 }
 
 struct Window {
@@ -98,6 +155,11 @@ struct Window {
     delete_window: u32,
     atoms: Atoms,
     notifier: Notifier,
+    tray: Option<Tray>,
+    /// Since when there is neither a window nor an icon, or `None` when there is one.
+    lost: Option<Instant>,
+    /// Whether the window is on the screen.
+    visible: bool,
     /// Whether the window is the small one right now.
     small: bool,
     /// Where the window is, if the window manager told.
@@ -117,6 +179,7 @@ struct Atoms {
     sticky: u32,
     decorations: u32,
     move_resize: u32,
+    active: u32,
 }
 
 /// What the event loop does after a message.
@@ -128,7 +191,7 @@ enum Next {
 }
 
 impl Window {
-    fn open(mut app: App) -> io::Result<Self> {
+    fn open(mut app: App, tray: Option<Tray>, hidden: bool) -> io::Result<Self> {
         let mut x = Connection::open()?;
         let resources = x.string_property(x.root(), protocol::RESOURCE_MANAGER).unwrap_or_default();
         let scale = scale_from(&resources);
@@ -154,6 +217,7 @@ impl Window {
             sticky: x.atom("_NET_WM_STATE_STICKY")?,
             decorations: x.atom("_MOTIF_WM_HINTS")?,
             move_resize: x.atom("_NET_WM_MOVERESIZE")?,
+            active: x.atom("_NET_ACTIVE_WINDOW")?,
         };
         let mut this = Self {
             app,
@@ -163,6 +227,9 @@ impl Window {
             delete_window,
             atoms,
             notifier: Notifier::start(),
+            tray,
+            lost: hidden.then(Instant::now),
+            visible: false,
             small: false,
             position: None,
             full: (None, size),
@@ -174,12 +241,38 @@ impl Window {
         this.set_size_limits()?;
         if this.app.is_small() {
             // Before a window is shown, its state is a property.
-            let states = [this.atoms.above, this.atoms.sticky];
-            this.x.set_values(window, this.atoms.state, protocol::ATOM, &states)?;
             this.change_window()?;
         }
-        this.x.map_window(window)?;
+        if !hidden || this.tray.is_none() {
+            this.show()?;
+        }
         Ok(this)
+    }
+
+    /// Brings the window to the screen, or to the front.
+    fn show(&mut self) -> io::Result<()> {
+        const FROM_USER: u32 = 2;
+        self.lost = None;
+        if !self.visible {
+            self.visible = true;
+            if self.small {
+                // Before a window is shown, its state is a property.
+                let states = [self.atoms.above, self.atoms.sticky];
+                self.x.set_values(self.window, self.atoms.state, protocol::ATOM, &states)?;
+            }
+            self.set_size_limits()?;
+            let (x, y) = self.position.unzip();
+            self.x.configure(self.window, [x, y, None, None])?;
+            self.x.map_window(self.window)?;
+        }
+        self.x.ask_manager(self.window, self.atoms.active, [FROM_USER, 0, 0, 0, 0])
+    }
+
+    /// Only the icon in the panel is left.
+    fn hide(&mut self) -> io::Result<()> {
+        self.visible = false;
+        self.app.handle(Event::PointerLeft);
+        self.x.withdraw(self.window)
     }
 
     fn pixels(&self, (width, height): (f32, f32)) -> (u16, u16) {
@@ -188,6 +281,7 @@ impl Window {
 
     /// The full window has a smallest size, the small one a fixed size.
     fn set_size_limits(&mut self) -> io::Result<()> {
+        const PLACED: u32 = 1;
         const MINIMUM: u32 = 1 << 4;
         const MAXIMUM: u32 = 1 << 5;
         const GRAVITY: u32 = 1 << 9;
@@ -198,6 +292,9 @@ impl Window {
         hints[0] = MINIMUM | GRAVITY;
         (hints[5], hints[6]) = (width.into(), height.into());
         hints[17] = STATIC;
+        if self.position.is_some() {
+            hints[0] |= PLACED; // The user chose the place, so it stays.
+        }
         if self.small {
             hints[0] |= MAXIMUM;
             (hints[7], hints[8]) = (width.into(), height.into());
@@ -228,7 +325,9 @@ impl Window {
         self.x.set_values(self.window, kind, kind, &hints)?;
         self.set_size_limits()?;
         let states = [u32::from(small), self.atoms.above, self.atoms.sticky, FROM_PROGRAM, 0];
-        self.x.ask_manager(self.window, self.atoms.state, states)?;
+        if self.visible {
+            self.x.ask_manager(self.window, self.atoms.state, states)?;
+        }
         // Window managers only tell when the user moves the window.
         self.position = position;
         let (x, y) = position.unzip();
@@ -246,8 +345,7 @@ impl Window {
         self.x.ask_manager(self.window, self.atoms.move_resize, [x, y, MOVE, LEFT_BUTTON, FROM_PROGRAM])
     }
 
-    fn run(mut self) -> io::Result<()> {
-        let (sender, inputs) = mpsc::channel();
+    fn run(mut self, sender: Sender<Input>, inputs: &Receiver<Input>) -> io::Result<()> {
         let mut reader = self.x.take_reader().ok_or_else(|| io::Error::other("no connection"))?;
         let events = sender.clone();
         std::thread::spawn(move || {
@@ -275,7 +373,7 @@ impl Window {
                     }
                 }
             }
-            if dirty {
+            if dirty && self.visible {
                 self.draw()?;
             }
         }
@@ -287,8 +385,20 @@ impl Window {
             Input::Disconnected => return Ok(Next::Quit),
             Input::Measured(update) => {
                 self.app.update(update).into_iter().for_each(|message| self.notifier.show(message));
+                if let Some(tray) = &self.tray {
+                    tray.update(look(&self.app));
+                }
+                if self.lost.is_some_and(|since| since.elapsed() >= PATIENCE) {
+                    self.show()?;
+                }
                 return Ok(Next::Redraw);
             }
+            Input::Tray(News::Shown(shown)) => {
+                self.app.set_status_item(shown);
+                self.lost = (!shown && !self.visible).then(|| self.lost.unwrap_or_else(Instant::now));
+                return Ok(Next::Redraw);
+            }
+            Input::Tray(News::Chosen(choice)) => return self.choose(choice),
             Input::Server(message) => message.head,
         };
         let scale = self.scale;
@@ -339,7 +449,13 @@ impl Window {
                 }
                 return Ok(if changed { Next::Redraw } else { Next::Wait });
             }
-            (33, _) if u32_at(&head, 12) == self.delete_window => return Ok(Next::Quit),
+            (33, _) if u32_at(&head, 12) == self.delete_window => {
+                if !self.app.keeps_running() {
+                    return Ok(Next::Quit);
+                }
+                self.hide()?;
+                return Ok(Next::Wait);
+            }
             _ => return Ok(Next::Wait),
         };
         Ok(match self.app.handle(event) {
@@ -358,6 +474,29 @@ impl Window {
                 Next::Wait
             }
         })
+    }
+
+    /// Does what was chosen in the menu of the icon.
+    fn choose(&mut self, choice: Choice) -> io::Result<Next> {
+        match choice {
+            Choice::Quit => return Ok(Next::Quit),
+            Choice::Website => {
+                open_website();
+                return Ok(Next::Wait);
+            }
+            // A click on the icon also brings back the small window.
+            Choice::Open if !self.visible => {}
+            Choice::Open | Choice::SmallWindow => {
+                self.app.show_small(choice == Choice::SmallWindow);
+            }
+            Choice::Settings => {
+                self.app.show_settings();
+            }
+            Choice::About => self.app.show_about(),
+        }
+        self.change_window()?;
+        self.show()?;
+        Ok(Next::Redraw)
     }
 
     fn draw(&mut self) -> io::Result<()> {

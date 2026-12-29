@@ -1,5 +1,5 @@
-//! The part of the D-Bus protocol that Bytewatch needs: calling a method and
-//! reading its answer.
+//! The part of the D-Bus protocol that Bytewatch needs: calling methods, and
+//! answering the calls of others.
 
 use std::io::{self, Read, Write};
 use std::os::linux::net::SocketAddrExt;
@@ -8,11 +8,51 @@ use std::time::Duration;
 
 /// Nothing on the way takes longer than this when it works.
 const PATIENCE: Duration = Duration::from_secs(5);
-/// No answer to our requests is longer.
+/// No message for us is longer.
 const LONGEST: usize = 1 << 20;
 
 pub struct Bus {
     stream: UnixStream,
+    serial: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    /// One that a newer version of the protocol may bring.
+    #[default]
+    Other,
+    Call,
+    Return,
+    Error,
+    Signal,
+}
+
+impl Kind {
+    const ALL: [Self; 5] = [Self::Other, Self::Call, Self::Return, Self::Error, Self::Signal];
+}
+
+/// What stands before the content of a message. Empty texts are left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Head {
+    pub kind: Kind,
+    pub path: String,
+    pub interface: String,
+    /// Name of the method or the signal.
+    pub member: String,
+    pub error: String,
+    /// Number of the message that this one answers.
+    pub answers: Option<u32>,
+    pub destination: String,
+    pub sender: String,
+    /// Types of the values in the content.
+    pub signature: String,
+}
+
+pub struct Message {
+    pub head: Head,
+    pub body: Answer,
+    /// Whether the other side waits for an answer.
+    pub wants_answer: bool,
     serial: u32,
 }
 
@@ -57,6 +97,40 @@ impl Bus {
         Ok(String::from_utf8_lossy_owned(line))
     }
 
+    /// Two ends of the same connection, for reading and for writing. Reading then
+    /// waits as long as it takes.
+    pub fn split(self) -> io::Result<(Self, Self)> {
+        self.stream.set_read_timeout(None)?;
+        let reader = Self { stream: self.stream.try_clone()?, serial: 0 };
+        Ok((reader, self))
+    }
+
+    /// Sends a message and returns its number.
+    pub fn send(&mut self, head: &Head, body: &[u8]) -> io::Result<u32> {
+        self.serial += 1;
+        self.stream.write_all(&encode(self.serial, head, body))?;
+        Ok(self.serial)
+    }
+
+    /// Answers a call, or says that there is no such method.
+    pub fn answer(&mut self, call: &Message, answer: Option<(&str, Body)>) -> io::Result<()> {
+        if !call.wants_answer {
+            return Ok(());
+        }
+        let head =
+            Head { answers: Some(call.serial), destination: call.head.sender.clone(), ..Head::default() };
+        let (head, body) = match answer {
+            Some((signature, body)) => {
+                (Head { kind: Kind::Return, signature: signature.to_owned(), ..head }, body.0)
+            }
+            None => {
+                let error = "org.freedesktop.DBus.Error.UnknownMethod".to_owned();
+                (Head { kind: Kind::Error, error, ..head }, Vec::new())
+            }
+        };
+        self.send(&head, &body).map(|_| ())
+    }
+
     /// Calls a method and waits for its answer.
     pub fn call(
         &mut self,
@@ -67,16 +141,12 @@ impl Bus {
         signature: &str,
         body: &[u8],
     ) -> io::Result<Answer> {
-        const RETURN: u8 = 2;
-        const ERROR: u8 = 3;
-        self.serial += 1;
-        let request = request(self.serial, [service, path, interface, method, signature], body);
-        self.stream.write_all(&request)?;
+        let serial = Some(self.send(&call([service, path, interface, method, signature]), body)?);
         loop {
-            let (kind, serial, answer) = self.read()?;
-            match kind {
-                RETURN if serial == Some(self.serial) => return Ok(answer),
-                ERROR if serial == Some(self.serial) => {
+            let message = self.read()?;
+            match message.head.kind {
+                Kind::Return if message.head.answers == serial => return Ok(message.body),
+                Kind::Error if message.head.answers == serial => {
                     return Err(io::Error::other(format!("{method} was refused")));
                 }
                 _ => {} // Signals, for example that a message was closed.
@@ -84,24 +154,49 @@ impl Bus {
         }
     }
 
-    /// Kind of the next message, which request it answers, and its content.
-    fn read(&mut self) -> io::Result<(u8, Option<u32>, Answer)> {
+    pub fn read(&mut self) -> io::Result<Message> {
+        const NO_ANSWER: u8 = 1;
         let mut head = [0u8; 16];
         self.stream.read_exact(&mut head)?;
         let little = head[0] == b'l';
         let number = |at: usize| number(&head[at..], little).unwrap_or(0) as usize;
-        let (body, fields) = (number(4), number(12));
+        let (body, serial, fields) = (number(4), number(8) as u32, number(12));
         if body > LONGEST || fields > LONGEST {
             return Err(io::Error::other("unexpected answer from the message bus"));
         }
         let mut rest = vec![0u8; fields.next_multiple_of(8) + body];
         self.stream.read_exact(&mut rest)?;
         let body = rest.split_off(fields.next_multiple_of(8));
-        Ok((head[1], reply_serial(&rest[..fields], little), Answer { body, little }))
+        rest.truncate(fields);
+        let mut fields = decode(&rest, little);
+        fields.kind = Kind::ALL.get(usize::from(head[1])).copied().unwrap_or_default();
+        let wants_answer = fields.kind == Kind::Call && head[2] & NO_ANSWER == 0;
+        Ok(Message { head: fields, body: Answer { body, little }, wants_answer, serial })
     }
 }
 
-/// The values that a method returned.
+#[cfg(test)]
+impl Message {
+    /// A call that arrived from somewhere.
+    pub fn arrived(head: Head, body: Body) -> Self {
+        Self { head, body: Answer { body: body.0, little: true }, wants_answer: true, serial: 1 }
+    }
+}
+
+/// The head of a call.
+pub fn call([service, path, interface, method, signature]: [&str; 5]) -> Head {
+    Head {
+        kind: Kind::Call,
+        path: path.to_owned(),
+        interface: interface.to_owned(),
+        member: method.to_owned(),
+        destination: service.to_owned(),
+        signature: signature.to_owned(),
+        ..Head::default()
+    }
+}
+
+/// The values that a method got or returned.
 pub struct Answer {
     body: Vec<u8>,
     little: bool,
@@ -112,6 +207,82 @@ impl Answer {
     pub fn variant_number(&self) -> Option<u32> {
         let value = self.body.strip_prefix(b"\x01u\0\0")?;
         number(value, self.little)
+    }
+
+    pub fn values(&self) -> Values<'_> {
+        Values { bytes: &self.body, at: 0, little: self.little }
+    }
+}
+
+/// Reads values one after the other. Nothing is left after a value that does not
+/// make sense.
+pub struct Values<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    little: bool,
+}
+
+impl<'a> Values<'a> {
+    #[cfg(test)]
+    pub fn of(body: &'a Body) -> Self {
+        Self { bytes: &body.0, at: 0, little: true }
+    }
+
+    pub fn align(&mut self, to: usize) {
+        self.at = self.at.next_multiple_of(to);
+    }
+
+    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+        let bytes = self.bytes.get(self.at..self.at.checked_add(count)?)?;
+        self.at += count;
+        Some(bytes)
+    }
+
+    pub fn number(&mut self) -> Option<u32> {
+        self.align(4);
+        number(self.take(4)?, self.little)
+    }
+
+    pub fn text(&mut self) -> Option<&'a str> {
+        let length = self.number()? as usize;
+        let text = self.take(length)?;
+        self.take(1)?;
+        std::str::from_utf8(text).ok()
+    }
+
+    pub fn signature(&mut self) -> Option<&'a str> {
+        let length = usize::from(self.take(1)?[0]);
+        let text = self.take(length)?;
+        self.take(1)?;
+        std::str::from_utf8(text).ok()
+    }
+
+    /// The values of an array, whose elements start at multiples of `align`.
+    pub fn array(&mut self, align: usize) -> Option<Self> {
+        let length = self.number()? as usize;
+        self.align(align);
+        let end = self.at.checked_add(length).filter(|end| *end <= self.bytes.len())?;
+        let elements = Self { bytes: &self.bytes[..end], ..*self };
+        self.at = end;
+        Some(elements)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.at >= self.bytes.len()
+    }
+
+    /// Goes past a variant with a simple value.
+    pub fn skip_variant(&mut self) -> Option<()> {
+        match self.signature()? {
+            "y" => self.take(1).map(|_| ()),
+            "b" | "i" | "u" => self.number().map(|_| ()),
+            "s" | "o" => self.text().map(|_| ()),
+            "x" | "t" | "d" => {
+                self.align(8);
+                self.take(8).map(|_| ())
+            }
+            _ => None,
+        }
     }
 }
 
@@ -177,27 +348,59 @@ impl Body {
         self.0.push(0);
     }
 
-    fn signature(&mut self, signature: &str) {
+    pub fn signed(&mut self, value: i32) {
+        self.number(value.cast_unsigned());
+    }
+
+    /// An array, whose elements start at multiples of `align`.
+    pub fn array(&mut self, align: usize, fill: impl FnOnce(&mut Self)) {
+        self.number(0);
+        let length_at = self.0.len() - 4;
+        self.align(align);
+        let start = self.0.len();
+        fill(self);
+        let length = (self.0.len() - start) as u32;
+        self.0[length_at..length_at + 4].copy_from_slice(&length.to_le_bytes());
+    }
+
+    /// A value with its type in front of it.
+    pub fn variant(&mut self, signature: &str, fill: impl FnOnce(&mut Self)) {
+        self.signature(signature);
+        fill(self);
+    }
+
+    pub fn signature(&mut self, signature: &str) {
         self.0.push(signature.len() as u8);
         self.0.extend_from_slice(signature.as_bytes());
         self.0.push(0);
     }
 }
 
-/// A complete method call.
-fn request(serial: u32, [service, path, interface, method, signature]: [&str; 5], body: &[u8]) -> Vec<u8> {
-    const CALL: u8 = 1;
+/// A complete message.
+fn encode(serial: u32, head: &Head, body: &[u8]) -> Vec<u8> {
     const VERSION: u8 = 1;
+    const ANSWERS: u8 = 5;
     let mut fields = Body::default();
-    let named =
-        [(1, "o", path), (2, "s", interface), (3, "s", method), (6, "s", service), (8, "g", signature)];
+    let named = [
+        (1, "o", &head.path),
+        (2, "s", &head.interface),
+        (3, "s", &head.member),
+        (4, "s", &head.error),
+        (6, "s", &head.destination),
+        (8, "g", &head.signature),
+    ];
     for (code, kind, value) in named.into_iter().filter(|(.., value)| !value.is_empty()) {
         fields.align(8);
         fields.0.push(code);
         fields.signature(kind);
         if kind == "g" { fields.signature(value) } else { fields.text(value) }
     }
-    let mut out = Body(vec![b'l', CALL, 0, VERSION]);
+    if let Some(answers) = head.answers {
+        fields.align(8);
+        fields.0.push(ANSWERS);
+        fields.variant("u", |body| body.number(answers));
+    }
+    let mut out = Body(vec![b'l', head.kind as u8, 0, VERSION]);
     out.number(body.len() as u32);
     out.number(serial);
     out.number(fields.0.len() as u32);
@@ -212,32 +415,40 @@ fn number(bytes: &[u8], little: bool) -> Option<u32> {
     Some(if little { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) })
 }
 
-/// Finds the number of the request in the fields of an answer.
-fn reply_serial(fields: &[u8], little: bool) -> Option<u32> {
-    const REPLY_SERIAL: u8 = 5;
-    let mut at = 0;
-    loop {
-        at = usize::next_multiple_of(at, 8);
-        let code = *fields.get(at)?;
-        let kind_length = usize::from(*fields.get(at + 1)?);
-        let kind = fields.get(at + 2..at + 2 + kind_length)?;
-        at += 3 + kind_length;
-        match kind {
-            b"u" => {
-                at = at.next_multiple_of(4);
-                if code == REPLY_SERIAL {
-                    return number(fields.get(at..)?, little);
+/// Reads the fields before the content. What follows an unknown type is left out.
+fn decode(fields: &[u8], little: bool) -> Head {
+    let mut head = Head::default();
+    let mut values = Values { bytes: fields, at: 0, little };
+    while !values.is_empty() {
+        values.align(8);
+        let Some(code) = values.take(1).map(|code| code[0]) else { break };
+        let Some(kind) = values.signature() else { break };
+        let text = match kind {
+            "u" => {
+                let number = values.number();
+                if code == 5 {
+                    head.answers = number;
                 }
-                at += 4;
+                continue;
             }
-            b"g" => at += 2 + usize::from(*fields.get(at)?),
-            b"s" | b"o" => {
-                at = at.next_multiple_of(4);
-                at = at.checked_add(number(fields.get(at..)?, little)? as usize)?.checked_add(5)?;
-            }
-            _ => return None,
-        }
+            "g" => values.signature(),
+            "s" | "o" => values.text(),
+            _ => break,
+        };
+        let Some(text) = text else { break };
+        let field = match code {
+            1 => &mut head.path,
+            2 => &mut head.interface,
+            3 => &mut head.member,
+            4 => &mut head.error,
+            6 => &mut head.destination,
+            7 => &mut head.sender,
+            8 => &mut head.signature,
+            _ => continue,
+        };
+        text.clone_into(field);
     }
+    head
 }
 
 #[cfg(test)]
@@ -246,7 +457,7 @@ mod tests {
 
     #[test]
     fn requests_follow_the_alignment_rules() {
-        let hello = request(1, ["a.b", "/a", "a.b", "Hello", ""], &[]);
+        let hello = encode(1, &call(["a.b", "/a", "a.b", "Hello", ""]), &[]);
         assert_eq!(&hello[..4], b"l\x01\0\x01");
         assert_eq!((number(&hello[4..], true), number(&hello[8..], true)), (Some(0), Some(1)));
         assert_eq!(hello.len() % 8, 0);
@@ -259,19 +470,44 @@ mod tests {
     }
 
     #[test]
-    fn answers_are_matched_to_requests() {
-        let mut fields = Body::default();
-        fields.0.push(6);
-        fields.signature("s");
-        fields.text(":1.5");
-        fields.align(8);
-        fields.0.push(5);
-        fields.signature("u");
-        fields.number(42);
-        assert_eq!(reply_serial(&fields.0, true), Some(42));
-        assert_eq!(reply_serial(&fields.0[..20], true), None);
-        assert_eq!(reply_serial(&[6, 1, b's', 0, 255, 255, 255, 255], true), None);
-        assert_eq!(reply_serial(&[], true), None);
+    fn heads_survive_the_way() {
+        let head =
+            Head { answers: Some(42), error: "a.Error".into(), ..call(["a.b", "/a", "a.c", "Do", "su"]) };
+        let message = encode(1, &head, b"");
+        let length = number(&message[12..], true).unwrap() as usize;
+        let read = decode(&message[16..16 + length], true);
+        assert_eq!(read, Head { kind: Kind::Other, ..head });
+        // Whatever arrives, nothing breaks.
+        for end in 0..length {
+            decode(&message[16..16 + end], true);
+            decode(&message[16..16 + end], false);
+        }
+        assert_eq!(decode(&[6, 1, b's', 0, 255, 255, 255, 255], true), Head::default());
+    }
+
+    #[test]
+    fn arrays_know_their_length() {
+        let mut body = Body::default();
+        body.array(8, |body| {
+            for (id, name) in [(1, "one"), (2, "two")] {
+                body.align(8);
+                body.signed(id);
+                body.variant("s", |body| body.text(name));
+            }
+        });
+        body.number(9);
+        let answer = Answer { body: body.0, little: true };
+        let mut values = answer.values();
+        let mut array = values.array(8).unwrap();
+        let mut ids = Vec::new();
+        while !array.is_empty() {
+            array.align(8);
+            ids.push(array.number().unwrap());
+            array.skip_variant().unwrap();
+        }
+        assert_eq!((ids, values.number(), values.number()), (vec![1, 2], Some(9), None));
+        let broken = Answer { body: vec![255; 8], little: true };
+        assert!(broken.values().array(8).is_none() && broken.values().text().is_none());
     }
 
     #[test]

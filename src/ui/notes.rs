@@ -1,6 +1,7 @@
 //! Sentences about what is going on: alerts, and why the connection is slow.
 
 use super::Link;
+use super::search::route_name;
 use super::view::Frame;
 use crate::alerts::{Alert, Kind};
 use crate::diagnosis::Finding;
@@ -20,6 +21,8 @@ pub fn alert_text(alert: &Alert, texts: &Texts, units: &Format) -> String {
         Kind::LongUpload(bytes) => fill(texts.long_upload, &[app, &amount(bytes)]),
         Kind::HeavyUse(bytes) => fill(texts.heavy_use, &[app, &amount(bytes)]),
         Kind::AppLimit(bytes) => fill(texts.app_limit_reached, &[app, &units.round_bytes(bytes as f64)]),
+        Kind::NewPort(port) => fill(texts.new_port, &[app, &port.to_string()]),
+        Kind::OutsideVpn(route) => fill(texts.outside_vpn, &[app, route_name(route, texts)]),
     }
 }
 
@@ -117,6 +120,7 @@ impl Frame<'_> {
 mod tests {
     use super::*;
     use crate::i18n::ENGLISH;
+    use crate::model::Route;
     use crate::units::PLAIN;
 
     #[test]
@@ -125,6 +129,9 @@ mod tests {
             |kind| alert_text(&Alert { app: "Sync".into(), path: String::new(), kind }, &ENGLISH, &PLAIN);
         assert_eq!(alert(Kind::NewApp), "Sync uses the internet for the first time");
         assert_eq!(alert(Kind::AppLimit(5_000_000_000)), "Sync reached its daily limit of 5 GB");
+        assert_eq!(alert(Kind::NewPort(3000)), "Sync opened port 3000 to your network");
+        let outside = alert(Kind::OutsideVpn(Route::WiFi));
+        assert_eq!(outside, "Sync uses the internet outside the VPN (Wi-Fi)");
         let full = Finding::Full { upload: true, app: Some("Sync".into()), latency: (0.02, 0.18) };
         let text = finding_text(&full, &ENGLISH, &PLAIN);
         assert_eq!(text, "Sync fills your upload. Latency rose from 20 ms to 180 ms.");

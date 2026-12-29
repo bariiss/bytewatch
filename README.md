@@ -11,6 +11,7 @@
 - Download and upload speed right now, with a two-minute chart
 - Every app sorted by download, upload or session total
 - What started it: not just `curl`, but `curl via install.sh, Terminal`
+- **Countries and networks**: where the traffic of all apps goes, and how much of it
 - Click an app to see where it is connected: site, country, network (ASN) and address
 - **Quality** view: latency, how much it varies and how much data was lost
 - **Ports** view: which programs wait for connections, and whether your network can
@@ -18,13 +19,14 @@
 - **VPN, Wi-Fi or cable**: see which apps go around your VPN
 - Search by app, network, country, address or port
 - **Why is it slow?** One sentence that names the app which fills your connection
-- **Alerts** when a new app uses the internet, when an app uploads for a long time or
-  when it reaches its own daily limit
+- **Alerts** when a new app uses the internet, uploads for a long time, opens a port to
+  your network, goes around your VPN or reaches its own daily limit
 - A **small window** that stays on top of all others
 - **Data limit**: how much of your monthly or daily data is used, and by which app.
   It can count only on metered networks, such as the hotspot of your phone
 - 16 languages, and settings for how often to measure, how it looks and more
-- The current speed in the macOS menu bar or the Windows notification area
+- The current speed in the macOS menu bar, the Windows notification area or the panel
+  of your Linux desktop
 - `bytewatch run` tells you how much of the network one command used, and can fail
   if it was too much
 - Runs on macOS, Linux and Windows
@@ -49,9 +51,29 @@ brew install bariiss/bytewatch/bytewatch
 
 Then run `bytewatch`.
 
+**Debian, Ubuntu, Linux Mint** and others with `.deb` packages. For ARM computers, write
+`arm64` instead of `amd64`:
+
+```sh
+curl -LO https://github.com/bariiss/bytewatch/releases/latest/download/bytewatch_amd64.deb
+sudo apt install ./bytewatch_amd64.deb
+```
+
+**Fedora, openSUSE, RHEL** and others with `.rpm` packages. For ARM computers, write
+`aarch64` instead of `x86_64`:
+
+```sh
+sudo dnf install https://github.com/bariiss/bytewatch/releases/latest/download/bytewatch.x86_64.rpm
+```
+
+The packages do not update themselves: repeat the command for a new version. They work
+on Debian 10, Ubuntu 20.04, RHEL 8 and newer. Afterwards, [allow Bytewatch to see all
+traffic](#what-each-system-allows).
+
 **Windows**: download the `.zip` from the
 [latest release](https://github.com/bariiss/bytewatch/releases/latest), unpack
-it and open `bytewatch.exe`. Keep `bytewatch.com` next to it: it is the same
+it and open `bytewatch.exe`. Take `x86_64` for Intel and AMD processors and `aarch64`
+for ARM, such as Snapdragon. Keep `bytewatch.com` next to it: it is the same
 program for the terminal.
 
 **From source**, with Rust 1.101 or newer:
@@ -74,9 +96,14 @@ cargo install --git https://github.com/bariiss/bytewatch
 | Click the small window, or `Cmd+T` (`Ctrl+T`) | Switch to the [small window](#small-window) and back |
 | Click **i** | Show the version and a link to this page |
 
-On macOS and Windows, closing the window keeps the speed in the menu bar or the
-notification area. Choose **Quit** there to stop Bytewatch, or let the settings
-quit it with the window.
+Closing the window keeps the speed in the menu bar, the notification area or the
+panel. Choose **Quit** there to stop Bytewatch, or let the settings quit it with the
+window.
+
+On Linux, the icon appears in KDE Plasma, Xfce, Cinnamon and other desktops that support
+StatusNotifierItem. GNOME needs the extension
+[AppIndicator](https://extensions.gnome.org/extension/615/appindicator-support/), which
+Ubuntu already has. Where there is no icon, closing the window quits Bytewatch.
 
 `bytewatch --text` prints the same numbers to the terminal.
 
@@ -99,6 +126,15 @@ narrow the result, and accents do not matter. You can search for:
 - a country by name or code: `germany`, `de`
 - an address or port: `192.168`, `443`
 - the way to the network: `vpn`, `wi-fi`, `cable`
+
+### Countries and networks
+
+![The list of countries, each with its share of the traffic (sample data)](docs/countries.png)
+
+Click **Countries** or **Networks** above the list to see where the traffic of all apps
+went since Bytewatch started. Click a row to see the apps behind it. Your local network
+has a row of its own. **Unknown address** is traffic for which the system did not tell
+the address, or whose address is in no database.
 
 ### Site names
 
@@ -181,13 +217,20 @@ when
 - **an app uploads for 10 minutes**, at least 3 MB each minute. Calls do not count,
   because they receive about as much as they send.
 - **an app uses a lot within an hour**: 500 MB, 1, 2 or 5 GB.
+- **an app opens a port to your network.** What is open when you turn this on counts as
+  known. After that, each app and port is reported once. Ports from 32768 count as one,
+  because systems hand them out by chance.
+- **an app goes around your VPN.** While a VPN is in use, click the app in the list, then
+  **Alert outside the VPN**. Bytewatch also tells you when the VPN breaks down and the app
+  goes on without it. It only warns: the first data has already left by then. Your local
+  network never counts.
 - **an app reaches its daily limit.** Click the app in the list, then **Set a daily
   limit**. The limit only warns; nothing is blocked.
 
 Alerts appear in the window and as a notification of the system. macOS asks for
-your permission first. Your local network never counts. The names of the known apps
-and what apps with a limit used today are stored in one small text file, and only
-while an alert needs them.
+your permission first. Your local network never counts. The names of the known apps,
+their ports, and what apps with a limit used today are stored in one small text file,
+and only while an alert needs them.
 
 ### Settings
 
@@ -306,8 +349,8 @@ the command after each update.
 - Traffic between programs on the same computer is not counted.
 - NetworkStatistics is not a public macOS interface. If Apple removes it,
   Bytewatch falls back to showing the total only.
-- On Linux, Bytewatch has no tray icon, the search field cannot paste, and the
-  link in the **i** card opens through `xdg-open`.
+- On Linux, the search field cannot paste, and the link in the **i** card opens
+  through `xdg-open`.
 - Linux needs X11 or XWayland and a TrueType font. For Arabic, Bengali, Chinese,
   Hindi, Japanese, Marathi and Urdu it also needs Pango, which every desktop has,
   and the build for `linux-gnu`, which Homebrew installs. The `linux-musl` build
@@ -323,6 +366,7 @@ cargo clippy --all-targets                 # lints
 cargo run --example preview -- out.png     # draw the window to a file
 cargo run --example icon -- out.png        # draw the logo
 ./packaging/macos/bundle.sh                # build dist/Bytewatch.app
+./packaging/linux/package.sh FOLDER OUT    # make a .deb and a .rpm
 ./data/update.sh                           # download this month's IP data
 ```
 

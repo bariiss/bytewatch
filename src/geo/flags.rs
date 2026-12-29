@@ -26,7 +26,7 @@ struct Entry {
     runs: &'static [u8],
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Country(usize);
 
 impl Country {

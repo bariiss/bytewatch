@@ -4,10 +4,10 @@
 //! home never raises an alert. Everything here is off until the user wants it.
 
 use crate::geo;
-use crate::model::{Reading, Traffic, UNATTRIBUTED};
+use crate::model::{Listener, Reading, Route, Traffic, UNATTRIBUTED};
 use crate::quota::{Date, Moment};
 use crate::settings::pairs;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Apps remembered as known. The oldest are forgotten first.
 const MOST_KNOWN: usize = 5_000;
@@ -19,6 +19,17 @@ const QUIET: u64 = 60;
 pub const LONG: usize = 10;
 /// Bytes per minute that make an upload worth mentioning: 50 KB/s.
 const UPLOADING: u64 = 3_000_000;
+/// Seconds in which open ports are only learned. Some systems tell about them
+/// one after the other.
+const LEARNING_PORTS: f64 = 30.0;
+/// Ports from here on are handed out by chance, so their number says nothing.
+const FIRST_RANDOM_PORT: u16 = 32_768;
+/// Stands for all ports from `FIRST_RANDOM_PORT`.
+const ANY_PORT: u16 = 0;
+/// An app that opened so many ports is no news anymore.
+const MOST_PORTS: usize = 100;
+/// Seconds without direct traffic, after which it is worth an alert again.
+const CALM: f64 = 5.0 * 60.0;
 
 /// What the user wants to hear about.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -29,11 +40,15 @@ pub struct Rules {
     pub heavy_use: Option<u64>,
     /// Bytes per day, by the name of the app.
     pub app_limits: BTreeMap<String, u64>,
+    pub new_ports: bool,
+    /// Names of apps that should reach the internet through a VPN only.
+    pub vpn_apps: BTreeSet<String>,
 }
 
 impl Rules {
     pub fn any(&self) -> bool {
-        self.new_apps || self.long_uploads || self.heavy_use.is_some() || !self.app_limits.is_empty()
+        let for_all = self.new_apps || self.long_uploads || self.heavy_use.is_some() || self.new_ports;
+        for_all || !self.app_limits.is_empty() || !self.vpn_apps.is_empty()
     }
 }
 
@@ -46,6 +61,10 @@ pub enum Kind {
     HeavyUse(u64),
     /// The daily limit that was reached.
     AppLimit(u64),
+    /// Opened to the network.
+    NewPort(u16),
+    /// The way it took instead of the VPN.
+    OutsideVpn(Route),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +127,23 @@ struct Day {
     reported: HashSet<String>,
 }
 
+/// Ports that were open to the network at some time, by the name of the app.
+#[derive(Clone, Debug, Default)]
+struct Ports {
+    known: BTreeMap<String, BTreeSet<u16>>,
+    /// Seconds left in which every port counts as known.
+    learning: f64,
+}
+
+/// When an app last went around the VPN, in seconds measured so far.
+#[derive(Clone, Copy, Debug)]
+struct Outside {
+    last: f64,
+    reported: f64,
+    /// Whether it used the VPN since it was reported.
+    returned: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Watcher {
     /// In the order they were first seen.
@@ -119,6 +155,9 @@ pub struct Watcher {
     learning_since: Option<i64>,
     day: Day,
     recent: HashMap<String, Recent>,
+    /// `None` while new ports do not matter.
+    ports: Option<Ports>,
+    outside: HashMap<String, Outside>,
     /// Seconds measured so far.
     elapsed: f64,
     changed: bool,
@@ -140,6 +179,17 @@ impl Watcher {
             }
             _ => {}
         }
+        match (rules.new_ports, &self.ports) {
+            (true, None) => {
+                self.ports = Some(Ports { learning: LEARNING_PORTS, ..Ports::default() });
+            }
+            (false, Some(_)) => {
+                self.ports = None;
+                self.changed = true;
+            }
+            _ => {}
+        }
+        self.outside.retain(|app, _| rules.vpn_apps.contains(app));
         // A higher limit can be reached once more.
         let used = &self.day.used;
         self.day.reported.retain(|app| {
@@ -173,6 +223,8 @@ impl Watcher {
         self.new_apps(reading, rules, now, &mut alerts);
         self.recent_use(&apps, rules, &mut alerts);
         self.daily_limits(&apps, rules, now, &mut alerts);
+        self.new_ports(&reading.listeners, seconds, &mut alerts);
+        self.outside_vpn(reading, rules, &mut alerts);
         alerts
     }
 
@@ -197,6 +249,75 @@ impl Watcher {
             self.changed = true;
             if !learning {
                 alerts.push(Alert { app: app.clone(), path: usage.owner.path.clone(), kind: Kind::NewApp });
+            }
+        }
+    }
+
+    fn new_ports(&mut self, listeners: &[Listener], seconds: f64, alerts: &mut Vec<Alert>) {
+        let Some(ports) = &mut self.ports else { return };
+        let learning = ports.learning > 0.0;
+        for Listener { owner, address, port } in listeners {
+            let app = &owner.app.name;
+            if address.is_loopback() || app == UNATTRIBUTED {
+                continue;
+            }
+            let number = if *port < FIRST_RANDOM_PORT { *port } else { ANY_PORT };
+            let known = ports.known.get(app);
+            if known.is_some_and(|known| known.contains(&number) || known.len() >= MOST_PORTS) {
+                continue;
+            }
+            ports.known.entry(app.clone()).or_default().insert(number);
+            if !learning {
+                self.changed = true;
+                alerts.push(Alert { app: app.clone(), path: owner.path.clone(), kind: Kind::NewPort(*port) });
+            }
+        }
+        if learning {
+            ports.learning -= seconds.max(0.0);
+            // Only stored when complete, so that quitting early starts again.
+            self.changed |= ports.learning <= 0.0;
+        }
+    }
+
+    /// Continuous direct traffic is reported once, and again after the app used the
+    /// VPN in between or after a long time.
+    fn outside_vpn(&mut self, reading: &Reading, rules: &Rules, alerts: &mut Vec<Alert>) {
+        if rules.vpn_apps.is_empty() {
+            return;
+        }
+        let mut direct = BTreeMap::new();
+        for usage in &reading.apps {
+            let app = &usage.owner.app.name;
+            if usage.traffic.is_zero() || !rules.vpn_apps.contains(app) {
+                continue;
+            }
+            let internet = usage.remote.is_some_and(|remote| !geo::is_local(remote.address));
+            match usage.route {
+                Some(Route::Vpn) => {
+                    if let Some(outside) = self.outside.get_mut(app) {
+                        outside.returned = true;
+                    }
+                }
+                Some(route) if internet => {
+                    direct.insert(app, (route, &usage.owner.path));
+                }
+                _ => {}
+            }
+        }
+        let now = self.elapsed;
+        for (app, (route, path)) in direct {
+            let before = self.outside.get(app).copied();
+            let is_news = before.is_none_or(|before| {
+                let long_ago = now - before.reported >= QUIET as f64 * 60.0;
+                now - before.last >= CALM && (before.returned || long_ago)
+            });
+            let outside = match before {
+                Some(before) if !is_news => Outside { last: now, ..before },
+                _ => Outside { last: now, reported: now, returned: false },
+            };
+            self.outside.insert(app.clone(), outside);
+            if is_news {
+                alerts.push(Alert { app: app.clone(), path: path.clone(), kind: Kind::OutsideVpn(route) });
             }
         }
     }
@@ -259,7 +380,8 @@ impl Watcher {
 
     /// `None` when there is nothing to remember.
     pub fn write(&self, rules: &Rules) -> Option<String> {
-        if self.learning_since.is_none() && rules.app_limits.is_empty() {
+        let ports = self.ports.as_ref().filter(|ports| ports.learning <= 0.0);
+        if self.learning_since.is_none() && rules.app_limits.is_empty() && ports.is_none() {
             return None;
         }
         let mut out = String::from("# What the alerts need to remember\n");
@@ -284,6 +406,12 @@ impl Watcher {
         for app in reported.keys() {
             add("reported", app);
         }
+        if let Some(ports) = ports {
+            add("ports", "learned");
+            for (app, known) in &ports.known {
+                known.iter().for_each(|port| add("port", &format!("{port} {app}")));
+            }
+        }
         Some(out)
     }
 
@@ -307,6 +435,16 @@ impl Watcher {
                 }
                 "reported" => {
                     this.day.reported.insert(value.to_owned());
+                }
+                "ports" => {
+                    this.ports.get_or_insert_default();
+                }
+                "port"
+                    if let Some((port, app)) = value.split_once(' ')
+                        && let Ok(port) = port.parse() =>
+                {
+                    let ports = this.ports.get_or_insert_default();
+                    ports.known.entry(app.to_owned()).or_default().insert(port);
                 }
                 _ => {}
             }
@@ -428,6 +566,72 @@ mod tests {
         rules.app_limits.clear();
         watcher.follow(&rules, at(2, 0));
         assert_eq!(watcher.write(&rules), None);
+    }
+
+    fn listening(ports: &[(&str, [u8; 4], u16)]) -> Reading {
+        let listener = |(name, address, port): &(&str, [u8; 4], u16)| Listener {
+            owner: Arc::new(Owner::from(*name)),
+            address: (*address).into(),
+            port: *port,
+        };
+        Reading { listeners: ports.iter().map(listener).collect(), ..Reading::default() }
+    }
+
+    #[test]
+    fn new_ports_are_reported_once() {
+        const ALL: [u8; 4] = [0, 0, 0, 0];
+        const SELF: [u8; 4] = [127, 0, 0, 1];
+        let rules = Rules { new_ports: true, ..Rules::default() };
+        let mut watcher = Watcher::default();
+        watcher.follow(&rules, at(1, 0));
+        let see = |watcher: &mut Watcher, ports: &[_], seconds| {
+            found(&watcher.record(&listening(ports), seconds, &rules, at(1, 0)))
+                .into_iter()
+                .map(|(app, kind)| (app.to_owned(), kind))
+                .collect::<Vec<_>>()
+        };
+        // What is open at the start is known, also when it shows up a little later.
+        assert!(see(&mut watcher, &[("sshd", ALL, 22)], 10.0).is_empty());
+        assert!(!watcher.take_changed() && watcher.write(&rules).is_none());
+        assert!(see(&mut watcher, &[("cast", ALL, 50_000)], 20.0).is_empty());
+        assert!(watcher.take_changed());
+        let now = [("sshd", ALL, 22), ("node", ALL, 3000), ("db", SELF, 5432), ("cast", ALL, 60_000)];
+        assert_eq!(see(&mut watcher, &now, 1.0), [("node".to_owned(), Kind::NewPort(3000))]);
+        // A restart changes nothing.
+        let mut watcher = Watcher::read(&watcher.write(&rules).unwrap());
+        assert!(see(&mut watcher, &now, 1.0).is_empty());
+        let next = [("db", HOME, 5432), ("node", ALL, 40_000), ("node", ALL, 40_001)];
+        let news = [("db".to_owned(), Kind::NewPort(5432)), ("node".to_owned(), Kind::NewPort(40_000))];
+        assert_eq!(see(&mut watcher, &next, 1.0), news);
+        watcher.follow(&Rules::default(), at(1, 0));
+        assert!(watcher.take_changed() && watcher.write(&Rules::default()).is_none());
+    }
+
+    #[test]
+    fn leaving_the_vpn_is_reported() {
+        let rules = Rules { vpn_apps: ["mail".to_owned()].into(), ..Rules::default() };
+        let mut watcher = Watcher::default();
+        let mut go = |address, route, seconds| {
+            let mut reading = reading(&[("mail", address, 1, 1), ("game", PUBLIC, 1, 1)]);
+            reading.apps[0].route = route;
+            reading.apps[1].route = Some(Route::WiFi);
+            let alerts = watcher.record(&reading, seconds, &rules, at(1, 0));
+            alerts.into_iter().map(|alert| (alert.app, alert.kind)).collect::<Vec<_>>()
+        };
+        let left = |route| [("mail".to_owned(), Kind::OutsideVpn(route))];
+        let (vpn, direct) = (Some(Route::Vpn), Some(Route::WiFi));
+        assert!(go(PUBLIC, vpn, 1.0).is_empty());
+        assert!(go(HOME, direct, 1.0).is_empty()); // The printer at home.
+        assert!(go(PUBLIC, None, 1.0).is_empty()); // Not clear, so no alarm.
+        assert_eq!(go(PUBLIC, direct, 1.0), left(Route::WiFi));
+        assert!(go(PUBLIC, direct, 1.0).is_empty());
+        // Going back and forth is one event.
+        assert!(go(PUBLIC, vpn, 10.0).is_empty() && go(PUBLIC, direct, 10.0).is_empty());
+        assert!(go(PUBLIC, vpn, 400.0).is_empty());
+        assert_eq!(go(PUBLIC, Some(Route::Cable), 1.0), left(Route::Cable));
+        // Without the VPN in between it takes an hour.
+        assert!(go(PUBLIC, direct, 600.0).is_empty());
+        assert_eq!(go(PUBLIC, direct, 3600.0), left(Route::WiFi));
     }
 
     #[test]

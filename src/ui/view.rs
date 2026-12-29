@@ -1,16 +1,16 @@
 //! Draws one frame.
 
 use super::layout::{CONNECTION_ROW, Layout, MARGIN, ROW};
-use super::search::{Match, route_name};
+use super::search::{Match, destination_name, route_name};
 use super::theme::Theme;
-use super::{AUTHOR, Icons, Link, TITLE, View, WEBSITE, icon};
+use super::{AUTHOR, Group, Icons, Link, TITLE, View, WEBSITE, icon};
 use crate::collect::Notice;
 use crate::geo::{self, Country};
 use crate::gfx::{Align, Canvas, Color, Rect, Style, Weight};
 use crate::i18n::{Language, Texts, fill, isolate};
 use crate::model::{
-    AppId, AppTraffic, Connection, OpenPort, Quality, Rate, Rating, Reach, Remote, Route, Sample, Series,
-    SortBy, Traffic, UNATTRIBUTED,
+    AppId, AppTraffic, Connection, Destination, Flow, OpenPort, Quality, Rate, Rating, Reach, Remote, Route,
+    Sample, Series, SortBy, Traffic, UNATTRIBUTED,
 };
 use crate::quota::Level;
 use crate::units::Format;
@@ -245,9 +245,34 @@ impl Frame<'_> {
         self.app_icon(Rect::new(x, y - ICON / 2.0, ICON, ICON), &id.name, path);
     }
 
+    /// Whether to tell the user when the shown app goes around the VPN. Leaves the
+    /// `space` at the end to the daily limit.
+    fn vpn_alert(&mut self, on: bool, space: f32) {
+        let (t, text) = (self.theme, self.texts.alert_outside_vpn);
+        let width = self.canvas.text_width(text, 12.0) + 40.0;
+        let area = self.layout.app_limit(width);
+        let area = Rect { x: area.x - space, ..area };
+        if area.x < self.figures_end + 14.0 {
+            return;
+        }
+        self.links.push((area, Link::VpnAlert));
+        let fill = if self.hovers(area) { t.grid } else { t.raised };
+        self.canvas.rounded_rect(area, area.h / 2.0, fill, 1.0);
+        let (x, y) = (area.x + 14.0, area.y + area.h / 2.0);
+        self.canvas.circle((x, y), 5.5, if on { t.accent } else { t.neutral });
+        if on {
+            let mark = [(x - 2.6, y + 0.2), (x - 0.7, y + 2.1), (x + 2.7, y - 1.9)];
+            self.canvas.polyline(&mark, 1.5, t.on_accent);
+        } else {
+            self.canvas.circle((x, y), 4.0, fill);
+        }
+        self.label(text, (x + 11.0, y), 12.0, t.text, Align::Left);
+    }
+
     /// Daily limit of the app whose connections are shown. `typed` is what the
-    /// user is typing.
-    pub fn app_limit(&mut self, limit: Option<(u64, u64)>, typed: Option<&str>) {
+    /// user is typing. `vpn` says whether the app should use the VPN, if there is
+    /// one.
+    pub fn app_limit(&mut self, limit: Option<(u64, u64)>, typed: Option<&str>, vpn: Option<bool>) {
         let (t, texts) = (self.theme, self.texts);
         let text = match limit {
             Some((used, limit)) => {
@@ -262,6 +287,9 @@ impl Frame<'_> {
             return;
         }
         self.links.push((area, Link::AppLimit));
+        if let Some(on) = vpn {
+            self.vpn_alert(on, area.w + 8.0);
+        }
         let y = area.y + area.h / 2.0;
         let Some(typed) = typed else {
             let reached = limit.is_some_and(|(used, limit)| used >= limit);
@@ -555,6 +583,9 @@ impl Frame<'_> {
         let (t, texts, layout) = (self.theme, self.texts, self.layout);
         let minutes = fill(texts.last_minutes, &[&(self.span / 60.0).to_string()]);
         self.table_header(texts.app, layout.middle.map(|column| (column, minutes.as_str())), sort);
+        if self.view == View::Traffic {
+            self.groups(Group::Apps, sort);
+        }
         self.canvas.clip(layout.rows);
         for (index, (id, app, found)) in visible(rows, ROW, scroll, layout.rows) {
             let row = layout.row(index, ROW, scroll);
@@ -591,6 +622,111 @@ impl Frame<'_> {
                 self.left_to_right(area, |frame, area| frame.small_chart(area, &app.series));
             }
             self.numbers(y, app.series.rate, app.series.total, &app.series.quality);
+        }
+        self.canvas.clip_none();
+        self.scrollbar(layout.rows, layout.max_scroll(rows.len(), ROW), scroll);
+    }
+
+    /// Switch between apps, countries and networks, at the place of the first
+    /// column's name. Clicking the current one sorts by name.
+    fn groups(&mut self, current: Group, sort: (SortBy, bool)) {
+        const SPACE: f32 = 20.0;
+        const ARROW: f32 = 13.0;
+        let (t, texts, header) = (self.theme, self.texts, self.layout.column(SortBy::Name));
+        let names = [(Group::Apps, texts.apps), (Group::Countries, texts.countries)];
+        let names = names.into_iter().chain([(Group::Networks, texts.networks)]);
+        let by_name = (sort.0 == SortBy::Name).then_some(sort.1);
+        // Covers the name that is there already.
+        let end = self.layout.middle.map_or(header.right(), |column| column.x);
+        self.canvas.rounded_rect(
+            Rect { x: header.x + 2.0, w: end - header.x - 2.0, ..header },
+            10.0,
+            t.sheet,
+            1.0,
+        );
+        let names: Vec<_> =
+            names.map(|(group, name)| (group, name, self.canvas.text_width(name, 12.0))).collect();
+        let arrow = if by_name.is_some() { ARROW } else { 0.0 };
+        let all = names.iter().map(|(.., width)| width + SPACE).sum::<f32>() + arrow;
+        let room = end - header.x - 12.0;
+        let fit = ((room - 3.0 * SPACE - arrow) / (all - 3.0 * SPACE - arrow)).min(1.0);
+        let mut x = header.x + 4.0;
+        let track = Rect::new(x, header.y + 4.0, all.min(room), header.h - 8.0);
+        self.canvas.rounded_rect(track, track.h / 2.0, t.raised, 1.0);
+        for (group, name, width) in names {
+            let chosen = group == current;
+            let width = width * fit;
+            let area = Rect::new(x, track.y, width + SPACE + if chosen { arrow } else { 0.0 }, track.h);
+            if chosen {
+                let inner = Rect::new(area.x + 2.0, area.y + 2.0, area.w - 4.0, area.h - 4.0);
+                self.canvas.rounded_rect(inner, inner.h / 2.0, t.tab, 1.0);
+            }
+            let color = if chosen || self.hovers(area) { t.text } else { t.muted };
+            let y = area.y + area.h / 2.0;
+            let name = self.canvas.elide(name, 12.0, width + 1.0);
+            self.label(&name, (area.x + SPACE / 2.0, y), 12.0, color, Align::Left);
+            if let Some(descending) = by_name.filter(|_| chosen) {
+                self.sort_arrow((area.x + SPACE / 2.0 + width + 8.0, y), descending, color);
+            }
+            self.links.push((area, Link::Group(group)));
+            x = area.right();
+        }
+    }
+
+    /// Where the traffic goes. `sum` is that of all rows, also of those that are
+    /// not shown.
+    pub fn destinations(
+        &mut self,
+        group: Group,
+        rows: &[(Destination, Flow)],
+        sum: u64,
+        sort: (SortBy, bool),
+        scroll: f32,
+    ) {
+        let (t, texts, layout) = (self.theme, self.texts, self.layout);
+        self.table_header("", layout.middle.map(|column| (column, texts.share)), sort);
+        self.groups(group, sort);
+        self.canvas.clip(layout.rows);
+        for (index, (destination, flow)) in visible(rows, ROW, scroll, layout.rows) {
+            let row = layout.row(index, ROW, scroll);
+            let y = row.y + row.h / 2.0;
+            if self.hovers(row) && self.hovers(layout.rows) {
+                self.canvas.rounded_rect(row, 10.0, t.raised, 0.7);
+            }
+            let name = destination_name(destination, self.language);
+            let flag = Rect::new(row.x + 9.0, y - 7.0, 22.0, 14.0);
+            match destination {
+                Destination::Country(country) => self.canvas.image(flag, &country.flag()),
+                Destination::Network(_) => {
+                    self.app_icon(Rect::new(row.x + 9.0, y - 11.0, 22.0, 22.0), name, "");
+                }
+                Destination::LocalNetwork | Destination::Unknown => {
+                    self.canvas.rounded_rect(flag, 3.0, t.raised, 1.0);
+                }
+            }
+            let part = flow.total.sum() as f64 / sum.max(1) as f64;
+            let share = self.units.share(part);
+            let detail = match destination {
+                Destination::Network(network) => format!("AS{}", network.number),
+                _ => String::new(),
+            };
+            // Narrow windows have no column for the share.
+            let detail = if layout.middle.is_none() { share.clone() } else { detail };
+            let x = row.x + 41.0;
+            let taken = self.canvas.text_width(&detail, 12.0) + 8.0;
+            let name = self.canvas.elide(name, 13.0, layout.name_width() - taken);
+            self.label(&name, (x, y), 13.0, t.text, Align::Left);
+            let end = x + self.canvas.text_width(&name, 13.0) + 8.0;
+            self.label(&detail, (end, y), 12.0, t.muted, Align::Left);
+            if let Some(column) = layout.middle {
+                const NUMBER: f32 = 44.0;
+                let bar = Rect::new(column.x, y - 3.0, column.w - NUMBER, 6.0);
+                self.canvas.rounded_rect(bar, 3.0, t.grid, 1.0);
+                let filled = Rect { w: (bar.w * part.min(1.0) as f32).max(3.0), ..bar };
+                self.canvas.rounded_rect(filled, 3.0, t.accent, 1.0);
+                self.label(&share, (column.right(), y), 12.0, t.muted, Align::Right);
+            }
+            self.numbers(y, flow.rate, flow.total, &Quality::default());
         }
         self.canvas.clip_none();
         self.scrollbar(layout.rows, layout.max_scroll(rows.len(), ROW), scroll);
@@ -820,9 +956,13 @@ impl Frame<'_> {
         if let Some(descending) = sorted {
             let width = self.canvas.text_width(name, 12.0);
             let x = if align == Align::Left { x + width + 9.0 } else { x - width - 9.0 };
-            let tip = if descending { 2.5 } else { -2.5 };
-            self.canvas.polygon(vec![(x - 3.5, y - tip), (x + 3.5, y - tip), (x, y + tip)], color, 1.0);
+            self.sort_arrow((x, y), descending, color);
         }
+    }
+
+    fn sort_arrow(&mut self, (x, y): (f32, f32), descending: bool, color: Color) {
+        let tip = if descending { 2.5 } else { -2.5 };
+        self.canvas.polygon(vec![(x - 3.5, y - tip), (x + 3.5, y - tip), (x, y + tip)], color, 1.0);
     }
 
     pub fn scrollbar(&mut self, rows: Rect, max: f32, scroll: f32) {

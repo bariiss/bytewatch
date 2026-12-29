@@ -384,6 +384,20 @@ texts! {
     metered_networks,
     metered_help,
     not_counting,
+    apps,
+    countries,
+    networks,
+    country_count,
+    network_count,
+    share,
+    help_destinations,
+    alert_new_ports,
+    alert_new_ports_help,
+    vpn_apps,
+    vpn_apps_help,
+    alert_outside_vpn,
+    new_port,
+    outside_vpn,
 }
 
 #[cfg(test)]

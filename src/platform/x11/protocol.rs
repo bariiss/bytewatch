@@ -173,6 +173,17 @@ impl Connection {
         self.send(Request::new(27, 0).u32(0))
     }
 
+    /// Takes the window from the screen, by the rules for window managers.
+    pub fn withdraw(&mut self, window: u32) -> io::Result<()> {
+        const SUBSTRUCTURE: u32 = 1 << 19 | 1 << 20;
+        const UNMAP_NOTIFY: u8 = 18;
+        self.send(Request::new(10, 0).u32(window))?;
+        let request = Request::new(25, 0).u32(self.setup.root).u32(SUBSTRUCTURE);
+        let request = request.bytes(&[UNMAP_NOTIFY, 0, 0, 0]).u32(self.setup.root).u32(window);
+        self.send(request.bytes(&[0; 20]))?;
+        self.writer.flush()
+    }
+
     pub fn map_window(&mut self, window: u32) -> io::Result<()> {
         self.send(Request::new(8, 0).u32(window))?;
         self.writer.flush()

@@ -39,7 +39,12 @@ pub fn host() -> Host {
         languages: os::languages(),
         open_at_login: os::open_at_login,
         notifications_off: os::notifications_off,
+        // On Linux, the window finds out later.
         has_status_item: cfg!(any(target_os = "macos", windows)),
+        status_item_has_text: cfg_select! {
+            target_os = "linux" => os::panel_shows_text(),
+            _ => cfg!(target_os = "macos"),
+        },
         hides_system_ports: cfg!(target_os = "macos"),
     }
 }

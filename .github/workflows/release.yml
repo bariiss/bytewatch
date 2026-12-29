@@ -20,6 +20,7 @@ jobs:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     defaults:
@@ -55,6 +56,11 @@ jobs:
           cp target/${{ matrix.target }}/release/bytewatch packaging/linux/bytewatch.desktop LICENSE THIRD-PARTY.txt bytewatch/
           cargo run --release --locked --example icon -- bytewatch/bytewatch.png 256
           tar -czf dist/bytewatch-${{ matrix.target }}.tar.gz bytewatch
+          if [[ ${{ matrix.target }} == *-gnu ]]; then
+            sudo apt-get install -y -qq rpm
+            ./packaging/linux/package.sh bytewatch dist
+            ./packaging/linux/try.sh dist
+          fi
       - name: Package for Windows
         if: runner.os == 'Windows'
         env:
@@ -77,7 +83,11 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
+      - id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v8
         with:
           path: dist
@@ -87,3 +97,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+
+  winget:
+    needs: publish
+    uses: ./.github/workflows/winget.yml
+    with:
+      version: ${{ needs.publish.outputs.version }}

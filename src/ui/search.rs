@@ -6,7 +6,7 @@
 
 use crate::geo;
 use crate::i18n::{Language, Texts};
-use crate::model::{AppId, AppTraffic, Connection, OpenPort, Reach, Remote, Route};
+use crate::model::{AppId, AppTraffic, Connection, Destination, OpenPort, Reach, Remote, Route};
 
 /// The words of a query, ready to compare.
 #[derive(Debug)]
@@ -61,6 +61,18 @@ impl Search {
         self.words.iter().all(|word| contains(&text, word))
     }
 
+    pub fn destination(&self, destination: &Destination) -> bool {
+        let detail = match destination {
+            Destination::Country(country) => {
+                format!("{} {}", country.code(), country.name(Language::English))
+            }
+            Destination::Network(network) => format!("AS{}", network.number),
+            Destination::LocalNetwork | Destination::Unknown => String::new(),
+        };
+        let text = fold(&format!("{} {detail}", destination_name(destination, self.language)));
+        self.words.iter().all(|word| contains(&text, word))
+    }
+
     fn connection_text(&self, remote: Option<Remote>, connection: &Connection) -> String {
         let texts = self.language.texts();
         let Some(remote) = remote else { return fold(texts.unknown_address) };
@@ -79,6 +91,23 @@ impl Search {
         let route_name = connection.route.map_or_default(|route| route_name(route, texts));
         let network = geo::describe(remote.address);
         fold(&format!("{site} {network} {country} {code} {remote} {route} {route_name}"))
+    }
+}
+
+pub fn destination_name(destination: &Destination, language: Language) -> &'static str {
+    match destination {
+        Destination::Unknown => language.texts().unknown_address,
+        Destination::LocalNetwork => language.texts().local_network,
+        Destination::Country(country) => country.name(language),
+        Destination::Network(network) => network.name,
+    }
+}
+
+/// What to search for to find the apps behind a destination.
+pub fn destination_query(destination: &Destination, language: Language) -> String {
+    match destination {
+        Destination::Network(network) => format!("AS{}", network.number),
+        _ => destination_name(destination, language).to_owned(),
     }
 }
 

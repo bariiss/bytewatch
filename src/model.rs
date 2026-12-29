@@ -1,7 +1,7 @@
 //! Turns raw readings into rates, history and session totals.
 
 use crate::diagnosis::{Diagnosis, Strain};
-use crate::geo;
+use crate::geo::{self, Country, Network, Place};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -539,6 +539,61 @@ impl AppTraffic {
     }
 }
 
+/// Where traffic goes to or comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum End {
+    Unknown,
+    LocalNetwork,
+    Internet(Place),
+}
+
+impl End {
+    fn of(remote: Option<Remote>) -> Self {
+        match remote {
+            None => Self::Unknown,
+            Some(remote) if geo::is_local(remote.address) => Self::LocalNetwork,
+            Some(remote) => Self::Internet(geo::place(remote.address)),
+        }
+    }
+}
+
+/// Traffic of all apps with one country or network.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Flow {
+    pub rate: Rate,
+    pub total: Traffic,
+}
+
+/// How to sum up where the traffic goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grouping {
+    Countries,
+    Networks,
+}
+
+/// One row of such a list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Destination {
+    /// The system or the database does not tell.
+    Unknown,
+    LocalNetwork,
+    Country(Country),
+    Network(Network),
+}
+
+impl End {
+    fn group(self, by: Grouping) -> Destination {
+        let Self::Internet(Place { country, network }) = self else {
+            return if self == Self::Unknown { Destination::Unknown } else { Destination::LocalNetwork };
+        };
+        let found = match by {
+            Grouping::Countries => country.map(Destination::Country),
+            Grouping::Networks => network.map(Destination::Network),
+        };
+        found.unwrap_or(Destination::Unknown)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortBy {
     Name,
@@ -558,6 +613,8 @@ pub struct Model {
     pub apps: HashMap<AppId, AppTraffic>,
     pub diagnosis: Diagnosis,
     pub ports: Vec<OpenPort>,
+    /// Kept apart from the connections, because old ones are forgotten.
+    ends: HashMap<End, Flow>,
     sites: Sites,
 }
 
@@ -570,6 +627,7 @@ impl Model {
         let mut quality = Quality::default();
         self.name_sites(&reading.sites);
         self.ports = open_ports(reading.listeners);
+        let mut ends: HashMap<End, Traffic> = HashMap::new();
         for usage in reading.apps {
             attributed += usage.traffic;
             let app = match deltas.get_mut(&usage.owner.app) {
@@ -582,6 +640,9 @@ impl Model {
                 }
             };
             let Usage { traffic, quality: measured, route, .. } = usage;
+            if !traffic.is_zero() {
+                *ends.entry(End::of(usage.remote)).or_default() += traffic;
+            }
             *app.entry(usage.remote).or_default() += Delta { traffic, quality: measured, route };
             // Devices at home answer at once and would hide a slow internet connection.
             if usage.remote.is_some_and(|remote| !geo::is_local(remote.address)) {
@@ -592,6 +653,15 @@ impl Model {
             let rest = reading.total.saturating_sub(attributed);
             *deltas.entry(UNATTRIBUTED.into()).or_default().entry(None).or_default() +=
                 Delta { traffic: rest, ..Delta::default() };
+            if !rest.is_zero() {
+                *ends.entry(End::Unknown).or_default() += rest;
+            }
+        }
+        self.ends.values_mut().for_each(|flow| flow.rate = Rate::default());
+        for (end, traffic) in ends {
+            let flow = self.ends.entry(end).or_default();
+            flow.rate = traffic.per(seconds);
+            flow.total += traffic;
         }
 
         self.overall.push(Delta { traffic: reading.total, quality, route: None }, seconds);
@@ -645,6 +715,29 @@ impl Model {
             _ => a.app.name.to_lowercase().cmp(&b.app.name.to_lowercase()),
         };
         rows.sort_by(|a, b| if descending { compare(b, a) } else { compare(a, b) });
+        rows
+    }
+
+    /// Where the traffic of all apps goes, in display order. `name` is what a row is
+    /// called.
+    pub fn destinations(
+        &self,
+        grouping: Grouping,
+        by: SortBy,
+        descending: bool,
+        name: impl Fn(&Destination) -> String,
+    ) -> Vec<(Destination, Flow)> {
+        let mut found: HashMap<Destination, Flow> = HashMap::new();
+        for (end, flow) in &self.ends {
+            let sum = found.entry(end.group(grouping)).or_default();
+            sum.total += flow.total;
+            sum.rate.rx += flow.rate.rx;
+            sum.rate.tx += flow.rate.tx;
+        }
+        let mut rows: Vec<_> = found.into_iter().collect();
+        rows.sort_by_cached_key(|(destination, _)| name(destination).to_lowercase());
+        let numbers = |flow: &Flow| (flow.rate, flow.total, Quality::default());
+        sort(&mut rows, by, descending, |destination| name(destination).to_lowercase(), numbers);
         rows
     }
 
@@ -708,6 +801,44 @@ mod tests {
         };
         let apps = apps.iter().map(usage).collect();
         Reading { total, apps, complete, ..Reading::default() }
+    }
+
+    #[test]
+    fn sums_up_countries_and_networks() {
+        let usage = |address: Option<&str>, rx| {
+            let address = address.map(|address| address.parse().unwrap());
+            let remote = address.map(|address| Remote { address, port: 443, protocol: Protocol::Tcp });
+            Usage { remote, traffic: t(rx, 0), ..Usage::default() }
+        };
+        let apps = vec![
+            usage(Some("8.8.8.8"), 50),
+            usage(Some("8.8.4.4"), 10),
+            usage(Some("193.140.0.1"), 30),
+            usage(Some("192.168.1.5"), 5),
+            usage(None, 1),
+            usage(Some("9.9.9.9"), 0),
+        ];
+        let mut model = Model::default();
+        // Four bytes are missing, because the system did not say whose they are.
+        model.apply(Reading { total: t(100, 0), apps, ..Reading::default() }, 2.0);
+        let list = |model: &Model, grouping| {
+            let name = |destination: &Destination| format!("{destination:?}");
+            let rows = model.destinations(grouping, SortBy::Total, true, name).into_iter();
+            rows.map(|(to, flow)| (to, flow.total.rx, flow.rate.rx)).collect::<Vec<_>>()
+        };
+        let country = |code: &[u8; 2]| Destination::Country(Country::by_code(*code).unwrap());
+        let rest = [(Destination::LocalNetwork, 5, 2.5), (Destination::Unknown, 5, 2.5)];
+        let countries = list(&model, Grouping::Countries);
+        assert_eq!(countries[..2], [(country(b"US"), 60, 30.0), (country(b"TR"), 30, 15.0)]);
+        assert_eq!(countries[2..], rest);
+        let networks = list(&model, Grouping::Networks);
+        assert!(matches!(networks[0], (Destination::Network(google), 60, _) if google.number == 15169));
+        assert_eq!(networks[2..], rest);
+        // Quiet rows stay, without a speed.
+        model.apply(Reading { complete: true, ..Reading::default() }, 1.0);
+        assert_eq!(list(&model, Grouping::Countries)[0], (country(b"US"), 60, 0.0));
+        model.reset();
+        assert!(list(&model, Grouping::Countries).is_empty());
     }
 
     #[test]

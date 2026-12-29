@@ -35,6 +35,9 @@ pub enum Action {
     AlertHeavyUse(Option<u64>),
     /// By the place in the list.
     RemoveAppLimit(usize),
+    AlertNewPorts(bool),
+    /// By the place in the list.
+    RemoveVpnApp(usize),
     ResetTotals,
     RestoreDefaults,
 }
@@ -61,6 +64,7 @@ pub struct State<'a> {
     /// `None` when the system does not support it.
     pub open_at_login: Option<bool>,
     pub has_status_item: bool,
+    pub status_item_has_text: bool,
     pub used: u64,
     pub renews_on: Option<Date>,
     /// The system does not let us tell the user about alerts.
@@ -149,7 +153,7 @@ impl Page {
                 |keep| if keep { texts.keep_running } else { texts.quit_app }.to_owned(),
             );
         }
-        if state.has_status_item && cfg!(target_os = "macos") {
+        if state.has_status_item && state.status_item_has_text {
             let on = settings.menu_bar_speeds;
             page.toggle(texts.menu_bar_speeds, None, on, Action::MenuBarSpeeds(!on));
         }
@@ -370,6 +374,14 @@ impl Builder<'_> {
         self.choice(texts.alert_heavy_use, None, choices, alerts.heavy_use, Action::AlertHeavyUse, |most| {
             most.map_or_else(|| texts.off.to_owned(), |bytes| state.units.round_bytes(bytes as f64))
         });
+        let (on, help) = (alerts.new_ports, Some(texts.alert_new_ports_help));
+        self.toggle(texts.alert_new_ports, help, on, Action::AlertNewPorts(!on));
+        self.row(texts.vpn_apps, Some(texts.vpn_apps_help), 0.0);
+        for (index, app) in alerts.vpn_apps.iter().enumerate() {
+            let app = self.canvas.elide(app, TEXT, self.width - 2.0 * PADDING - CONTROL - 20.0);
+            let area = self.row(&app, None, CONTROL);
+            self.add(area, Shape::Button("×".into()), Some(Action::RemoveVpnApp(index)));
+        }
         self.row(texts.app_limits, Some(texts.app_limits_help), 0.0);
         for (index, (app, bytes)) in alerts.app_limits.iter().enumerate() {
             const FIELD: f32 = 110.0;
