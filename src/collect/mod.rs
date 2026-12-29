@@ -22,6 +22,13 @@ mod os;
 
 pub use reverse::site_name;
 
+/// What a program is called, without looking at the script it may run.
+pub fn program_name(path: &str) -> Option<String> {
+    let mut name = names::from_path(path)?;
+    names::remove_control_characters(&mut name);
+    Some(name)
+}
+
 use crate::i18n::Texts;
 use crate::model::{Reading, Traffic};
 use std::collections::HashMap;

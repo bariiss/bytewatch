@@ -10,6 +10,7 @@ use super::autostart;
 use crate::collect;
 use crate::gfx::{DrawText, Image};
 use crate::i18n::{Texts, fill};
+use crate::model::AppId;
 use crate::platform::HIDDEN;
 use crate::ui::{App, DEFAULT_SIZE, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -135,6 +136,7 @@ struct Objects {
     toolbar: Id,
     /// Shows the speeds in the menu bar.
     status_button: Id,
+    status_menu: Id,
 }
 
 // SAFETY: every access happens on the main thread; see `redraw_on_main`.
@@ -278,7 +280,8 @@ pub fn run(state: App, hidden: bool) -> Result<(), String> {
         send!(window, c"setFrameAutosaveName:", string(FULL_PLACE) => Id; i8);
         send!(window, c"makeFirstResponder:", view => Id; i8);
         send!(ns_app, c"setDelegate:", view => Id; ());
-        let _ = OBJECTS.set(Objects { view, window, toolbar, status_button: status_item(view) });
+        let (status_button, status_menu) = status_item(view);
+        let _ = OBJECTS.set(Objects { view, window, toolbar, status_button, status_menu });
         apply_settings();
         if !hidden {
             send!(window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
@@ -408,8 +411,8 @@ fn already_running() -> bool {
     }
 }
 
-/// Adds the menu bar item and returns the button inside it.
-fn status_item(view: Id) -> Id {
+/// Adds the menu bar item and returns the button and the menu inside it.
+fn status_item(view: Id) -> (Id, Id) {
     const VARIABLE_LENGTH: f64 = -1.0;
     // SAFETY: AppKit object construction on the main thread. The item is
     // retained because the status bar does not do that.
@@ -422,7 +425,7 @@ fn status_item(view: Id) -> Id {
         send!(item, c"setMenu:", menu => Id; ());
         let button = send!(item, c"button"; Id);
         send!(button, c"setToolTip:", string(TITLE) => Id; ());
-        button
+        (button, menu)
     }
 }
 
@@ -638,6 +641,8 @@ fn view_class() -> Id {
         add(c"windowWillClose:", window_closes as *const c_void, c"v@:@");
         add(c"applicationWillTerminate:", terminates as *const c_void, c"v@:@");
         add(c"menuNeedsUpdate:", fill_status_menu as *const c_void, c"v@:@");
+        add(c"menuWillOpen:", status_menu_opens as *const c_void, c"v@:@");
+        add(c"menuDidClose:", status_menu_closes as *const c_void, c"v@:@");
         add(c"windowDidExitFullScreen:", left_full_screen as *const c_void, c"v@:@");
         add(c"openWindow:", open_window as *const c_void, c"v@:@");
         add(c"showFull:", show_full as *const c_void, c"v@:@");
@@ -684,6 +689,9 @@ extern "C" fn redraw_on_main(_: Id) {
         // A template follows the color of the menu bar.
         send!(image, c"setTemplate:", 1 => i8; ());
         send!(objects.status_button, c"setImage:", image => Id; ());
+        if STATUS_MENU_IS_OPEN.load(Ordering::Relaxed) {
+            refresh_status_menu(objects);
+        }
         objc_autoreleasePoolPop(pool);
     }
 }
@@ -775,14 +783,79 @@ fn open_file(path: &str) {
     }
 }
 
+static STATUS_MENU_IS_OPEN: AtomicBool = AtomicBool::new(false);
+/// Apps in the menu, which come right after the heading, and whether the data limit
+/// comes after them.
+static LISTED_APPS: Mutex<Vec<AppId>> = Mutex::new(Vec::new());
+static LIMIT_IS_LISTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn status_menu_opens(_: Id, _: Sel, _: Id) {
+    STATUS_MENU_IS_OPEN.store(true, Ordering::Relaxed);
+}
+
+extern "C" fn status_menu_closes(_: Id, _: Sel, _: Id) {
+    STATUS_MENU_IS_OPEN.store(false, Ordering::Relaxed);
+}
+
+/// What changes in the menu: the texts of the app, its heading, the apps and the limit.
+/// Of the apps in `kept`, as many stay as it takes to not get fewer.
+fn status_menu_lines(kept: &[AppId]) -> Option<(&'static Texts, &'static str, Vec<String>, Option<String>)> {
+    const LISTED: usize = 5;
+    let app = app();
+    let app = app.as_ref()?;
+    let (texts, mut apps) = (app.texts(), app.busiest(LISTED));
+    let heading = if apps.is_empty() { texts.nothing_uses_network } else { texts.using_network_now };
+    let busy = apps.len();
+    for id in kept {
+        if apps.len() < kept.len() && !apps[..busy].contains(id) {
+            apps.push(id.clone());
+        }
+    }
+    let lines = apps.iter().map(|id| app.app_line(id)).collect();
+    *LISTED_APPS.lock().unwrap_or_else(PoisonError::into_inner) = apps;
+    Some((texts, heading, lines, app.limit_summary()))
+}
+
+/// Shows new speeds while the menu is open. Items stay the same and never get fewer, so
+/// the pointer does not suddenly point at another one.
+fn refresh_status_menu(objects: &Objects) {
+    let kept = LISTED_APPS.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let Some((_, heading, apps, limit)) = status_menu_lines(&kept) else { return };
+    let menu = objects.status_menu;
+    if limit.is_some() != LIMIT_IS_LISTED.load(Ordering::Relaxed) {
+        return fill_status_menu(objects.view, null(), menu);
+    }
+    // SAFETY: called on the main thread; the menu lives as long as the process, and all
+    // positions are inside of it because the heading and the kept apps are its start.
+    unsafe {
+        // The menu must not become narrower and wider again with every speed.
+        let size = send!(menu, c"size"; Point);
+        send!(menu, c"setMinimumWidth:", size.x => f64; ());
+        for _ in kept.len()..apps.len() {
+            let action = sel_registerName(c"showFull:".as_ptr());
+            let item = send!(menu, c"insertItemWithTitle:action:keyEquivalent:atIndex:",
+                string("") => Id, action => Sel, string("") => Id, 1 => isize; Id);
+            send!(item, c"setTarget:", objects.view => Id; ());
+        }
+        let app_lines = apps.iter().zip(1..).map(|(app, index)| (index, app.as_str()));
+        let after_apps = apps.len().cast_signed() + 2;
+        let limit = limit.as_deref().map(|limit| (after_apps, limit));
+        for (index, title) in [(0, heading)].into_iter().chain(app_lines).chain(limit) {
+            let item = send!(menu, c"itemAtIndex:", index => isize; Id);
+            send!(item, c"setTitle:", string(title) => Id; ());
+        }
+    }
+}
+
 /// Builds the menu of the menu bar item each time it opens.
 extern "C" fn fill_status_menu(view: Id, _: Sel, menu: Id) {
-    const LISTED: usize = 5;
-    let state = app().as_ref().map(|app| (app.texts(), app.busiest(LISTED), app.limit_summary()));
-    let Some((texts, busiest, limit)) = state else { return };
+    let Some((texts, heading, busiest, limit)) = status_menu_lines(&[]) else { return };
+    LIMIT_IS_LISTED.store(limit.is_some(), Ordering::Relaxed);
     // SAFETY: `menu` is the live menu that is about to open.
-    unsafe { send!(menu, c"removeAllItems"; ()) };
-    let heading = if busiest.is_empty() { texts.nothing_uses_network } else { texts.using_network_now };
+    unsafe {
+        send!(menu, c"removeAllItems"; ());
+        send!(menu, c"setMinimumWidth:", 0.0 => f64; ());
+    }
     add_item(menu, heading, None, "");
     let open = Some(c"showFull:");
     let settings = Some(c"showSettings:");

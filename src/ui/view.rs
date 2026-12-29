@@ -12,6 +12,7 @@ use crate::model::{
     AppId, AppTraffic, Connection, Destination, Flow, OpenPort, Quality, Rate, Rating, Reach, Remote, Route,
     Sample, Series, SortBy, Traffic, UNATTRIBUTED,
 };
+use crate::origin::Origin;
 use crate::quota::Level;
 use crate::units::Format;
 
@@ -579,6 +580,7 @@ impl Frame<'_> {
         sort: (SortBy, bool),
         scroll: f32,
         uses_vpn: bool,
+        origin: impl Fn(&AppId, &AppTraffic) -> Option<Origin>,
     ) {
         let (t, texts, layout) = (self.theme, self.texts, self.layout);
         let minutes = fill(texts.last_minutes, &[&(self.span / 60.0).to_string()]);
@@ -593,7 +595,9 @@ impl Frame<'_> {
             if self.hovers(row) && self.hovers(layout.rows) {
                 self.canvas.rounded_rect(row, 10.0, t.raised, 0.7);
             }
-            self.app_icon(Rect::new(row.x + 9.0, y - 11.0, 22.0, 22.0), &id.name, &app.path);
+            let icon = Rect::new(row.x + 9.0, y - 11.0, 22.0, 22.0);
+            self.app_icon(icon, &id.name, app.path());
+            self.origin_mark(icon, origin(id, app).as_ref());
             let x = row.x + 41.0;
             let routes = if uses_vpn { app.routes() } else { Vec::new() };
             let labels =
@@ -829,7 +833,8 @@ impl Frame<'_> {
                 None => self.canvas.rounded_rect(flag, 3.0, t.raised, 1.0),
             }
             let (first, second) = (row.y + 15.0, row.y + 32.0);
-            let mut lines = vec![(x, width, title, detail)];
+            let mut lines = vec![(x, width, title, detail, false)];
+            let readable = remote.is_some_and(|remote| remote.is_readable());
             if let Some(remote) = remote {
                 let route = connection.route.map(|route| route_name(route, texts));
                 match addresses {
@@ -837,7 +842,8 @@ impl Frame<'_> {
                         let (protocol, port) = (remote.protocol.to_string(), remote.port.to_string());
                         let port = fill(texts.port, &[&protocol, &port]);
                         let port = route.map_or_else(|| port.clone(), |route| format!("{port}, {route}"));
-                        lines.push((column.x, column.w, remote.address.to_string(), port));
+                        let port = if readable { format!("{}, {port}", texts.not_encrypted) } else { port };
+                        lines.push((column.x, column.w, remote.address.to_string(), port, readable));
                     }
                     None if lines[0].3.is_empty() => lines[0].3 = remote.to_string(),
                     // The end may not fit, and the address matters more.
@@ -846,13 +852,20 @@ impl Frame<'_> {
                 if let (None, Some(route)) = (addresses, route) {
                     lines[0].3 = format!("{route}, {}", lines[0].3);
                 }
+                if addresses.is_none() && readable {
+                    (lines[0].3, lines[0].4) = (format!("{}, {}", texts.not_encrypted, lines[0].3), true);
+                }
             }
-            for (x, width, title, detail) in lines {
+            for (x, width, title, detail, marked) in lines {
                 let title = self.canvas.elide(&title, 13.0, width);
                 let y = if detail.is_empty() { row.y + row.h / 2.0 } else { first };
                 self.label(&title, (x, y), 13.0, t.text, Align::Left);
-                let detail = self.canvas.elide(&detail, 11.0, width);
-                self.label(&detail, (x, second), 11.0, t.muted, Align::Left);
+                let space = if marked { 10.0 } else { 0.0 };
+                if marked {
+                    self.canvas.circle((x + 3.0, second), 3.0, t.fair);
+                }
+                let detail = self.canvas.elide(&detail, 11.0, width - space);
+                self.label(&detail, (x + space, second), 11.0, t.muted, Align::Left);
             }
             self.numbers(row.y + row.h / 2.0, connection.rate, connection.total, &connection.quality);
         }

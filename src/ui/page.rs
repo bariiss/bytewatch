@@ -36,6 +36,8 @@ pub enum Action {
     /// By the place in the list.
     RemoveAppLimit(usize),
     AlertNewPorts(bool),
+    AlertCalls(bool),
+    AlertNewCountries(bool),
     /// By the place in the list.
     RemoveVpnApp(usize),
     AnswerAssistants(bool),
@@ -380,6 +382,8 @@ impl Builder<'_> {
 
     fn alerts(&mut self, state: &State<'_>) {
         let (texts, alerts) = (state.texts, &state.settings.alerts);
+        let (on, help) = (alerts.calls, Some(texts.alert_calls_help));
+        self.toggle(texts.alert_calls, help, on, Action::AlertCalls(!on));
         let on = alerts.new_apps;
         self.toggle(texts.alert_new_apps, Some(texts.alert_new_apps_help), on, Action::AlertNewApps(!on));
         let (on, help) = (alerts.long_uploads, Some(texts.alert_long_uploads_help));
@@ -390,6 +394,8 @@ impl Builder<'_> {
         });
         let (on, help) = (alerts.new_ports, Some(texts.alert_new_ports_help));
         self.toggle(texts.alert_new_ports, help, on, Action::AlertNewPorts(!on));
+        let (on, help) = (alerts.new_countries, Some(texts.alert_new_countries_help));
+        self.toggle(texts.alert_new_countries, help, on, Action::AlertNewCountries(!on));
         self.row(texts.vpn_apps, Some(texts.vpn_apps_help), 0.0);
         for (index, app) in alerts.vpn_apps.iter().enumerate() {
             let app = self.canvas.elide(app, TEXT, self.width - 2.0 * PADDING - CONTROL - 20.0);

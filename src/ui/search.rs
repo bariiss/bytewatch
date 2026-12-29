@@ -90,7 +90,8 @@ impl Search {
         };
         let route_name = connection.route.map_or_default(|route| route_name(route, texts));
         let network = geo::describe(remote.address);
-        fold(&format!("{site} {network} {country} {code} {remote} {route} {route_name}"))
+        let readable = if remote.is_readable() { texts.not_encrypted } else { "" };
+        fold(&format!("{readable} {site} {network} {country} {code} {remote} {route} {route_name}"))
     }
 }
 

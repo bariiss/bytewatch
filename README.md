@@ -19,8 +19,13 @@
 - **VPN, Wi-Fi or cable**: see which apps go around your VPN
 - Search by app, network, country, address or port
 - **Why is it slow?** One sentence that names the app which fills your connection
+- **Is my call all right?** During a call in Teams, Zoom, Meet or FaceTime, Bytewatch says
+  what makes it stutter: *Photos fills your upload*
+- **Who made it?** The company that signed a program, or the package it is from. Programs
+  that nobody vouches for get a mark
+- A mark for **connections without encryption**
 - **Alerts** when a new app uses the internet, uploads for a long time, opens a port to
-  your network, goes around your VPN or reaches its own daily limit
+  your network, goes around your VPN, reaches a new country or its own daily limit
 - A **small window** that stays on top of all others
 - **Data limit**: how much of your monthly or daily data is used, and by which app.
   It can count only on metered networks, such as the hotspot of your phone
@@ -191,6 +196,28 @@ knows one:
 Many sites share the servers of a large provider, so a name can be that of the
 provider.
 
+### Who made a program
+
+Click an app to read who made it, next to its name:
+
+- **macOS and Windows**: who signed it, such as *Signed by Mozilla Corporation*. Bytewatch
+  asks the system to check the signature, without using the network.
+- **Linux**: the package it is from, such as *From the package curl*. This works with dpkg,
+  RPM, pacman, apk, Snap and Nix.
+
+An app gets a **?** on its icon when it is not signed or not from a package, and a red **!**
+when it was changed after it was signed. Neither means that the app is dangerous: your own
+programs and most tools from Homebrew are not signed either. It means that nobody confirms
+where the program comes from. When Bytewatch cannot find out, it shows nothing.
+
+### Connections without encryption
+
+A dot and **Not encrypted** mark connections to a port of an old service that sends
+everything as plain text, such as HTTP on port 80. Anybody on the way, for example in the
+same Wi-Fi, can read them. Search for *not encrypted* to find all apps that have one.
+Bytewatch goes by the port and never looks at the content, so an app can still have
+encrypted what it sends there.
+
 ### VPN, Wi-Fi or cable
 
 Click an app to see which way each of its connections takes. While a VPN is in
@@ -259,6 +286,12 @@ when
 - **an app opens a port to your network.** What is open when you turn this on counts as
   known. After that, each app and port is reported once. Ports from 32768 count as one,
   because systems hand them out by chance.
+- **a call may stutter**, and because of what: *Your call in Teams may stutter. Photos fills
+  your upload.* It says so after 5 seconds of trouble, and again after 10 minutes at the
+  earliest.
+- **an app reaches a new country.** On the first three days that you use an app, Bytewatch
+  only learns its countries. After that, it reports each new one that gets at least 10 KB.
+  Apps that talk to eight countries or more, such as browsers, do not count.
 - **an app goes around your VPN.** While a VPN is in use, click the app in the list, then
   **Alert outside the VPN**. Bytewatch also tells you when the VPN breaks down and the app
   goes on without it. It only warns: the first data has already left by then. Your local
@@ -268,7 +301,7 @@ when
 
 Alerts appear in the window and as a notification of the system. macOS asks for
 your permission first. Your local network never counts. The names of the known apps,
-their ports, and what apps with a limit used today are stored in one small text file,
+their ports and countries, and what apps with a limit used today are stored in one small text file,
 and only while an alert needs them.
 
 ### Settings
@@ -306,6 +339,12 @@ far server is slow without anything being wrong. When the latency rises while th
 computer moves a lot of data, the line names the app that moves most of it. When it
 rises without that, the cause is somewhere else, such as Wi-Fi or another device. A
 dot next to **Quality** tells you about a problem while you look at another view.
+
+During a call, the line is about the call: *Your call in FaceTime may stutter. Photos fills
+your upload.* Bytewatch recognizes calls by their steady traffic to the
+ports that Teams, Zoom, Meet, FaceTime, Webex, Slack, WhatsApp and others use for sound and
+picture. It does not listen, and a call that goes another way, such as through some company
+proxies, is not noticed.
 
 The **Quality** view shows how well the connections of your apps work. The
 numbers are what TCP already measures for its own use, so Bytewatch sends no
@@ -345,9 +384,9 @@ The assistant starts `bytewatch mcp` itself and talks to it through the
 
 | Tool | Answers |
 | --- | --- |
-| `network_overview` | Speed, busiest apps, why the connection is slow, data limit |
+| `network_overview` | Speed, busiest apps, why the connection or a call is slow, data limit |
 | `list_apps` | Apps with speed, totals, latency, countries and the way to the network |
-| `list_app_connections` | Sites, addresses and networks that one app is connected to |
+| `list_app_connections` | Sites, addresses and networks that one app is connected to, and who made it |
 | `list_destinations` | Countries or networks, with their share |
 | `list_open_ports` | Programs that wait for connections, and who can reach them |
 | `measure_usage` | What is used in the next seconds, up to a minute |
@@ -432,7 +471,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: bariiss/bytewatch@v0.8.0
+      - uses: bariiss/bytewatch@v0.9.0
         with:
           command: npm ci
           max-download: 200MB # Optional: fail above this.
@@ -510,6 +549,8 @@ src/
   geo/        country, network and flag of an address
   quota.rs    the data limit
   alerts.rs   when to tell the user about an app
+  calls.rs    which app has a call right now
+  origin.rs   who made a program
   diagnosis.rs why the connection is slow
   settings.rs what the user chose
   i18n/       the texts in each language

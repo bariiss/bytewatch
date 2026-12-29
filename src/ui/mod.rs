@@ -6,7 +6,6 @@
 mod host;
 pub mod icon;
 mod layout;
-mod lookup;
 mod notes;
 mod page;
 mod search;
@@ -16,27 +15,29 @@ mod view;
 
 pub use host::Host;
 pub use layout::MIN_SIZE;
-pub use notes::finding_text;
+pub use notes::{origin_text, state_text};
 
 use crate::alerts::{Alert, Kind, Rules, Watcher};
 use crate::collect::{Notice, Pace, Update};
 use crate::geo;
 use crate::gfx::{Canvas, Color, Font, Image, Rect};
 use crate::i18n::{Language, Texts, fill};
+use crate::lookup::Lookup;
 use crate::mcp::{self, Desk, Facts, LimitUse};
 use crate::model::{
     AppId, AppTraffic, Connection, Destination, Flow, Grouping, Model, OpenPort, Rate, Remote, SortBy,
     UNATTRIBUTED,
 };
+use crate::origin::{self, Origin};
 use crate::quota::{Level, Limit, Meter, Renewal};
 use crate::settings::{Appearance, Folder, Settings};
 use crate::units::Format;
 use icon::Status;
 use layout::{CONNECTION_ROW, Layout, MARGIN, ROW};
-use lookup::Lookup;
 use page::{Action, Amount, Page, State};
 use search::{Match, Search, destination_name, destination_query};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 use theme::Theme;
@@ -239,7 +240,11 @@ pub struct App {
     /// Seconds since the used data was stored.
     unsaved: f64,
     /// Runs only while the user wants site names.
-    lookup: Option<Lookup>,
+    lookup: Option<Lookup<IpAddr, String>>,
+    /// Finds out who made the programs, one after the other.
+    origins: Lookup<String, Origin>,
+    /// By path. Those that are not known are missing.
+    known_origins: HashMap<String, Origin>,
     /// Takes the questions of AI assistants while the user allows it.
     desk: Option<Desk>,
     page: Option<OpenPage>,
@@ -292,6 +297,8 @@ impl App {
         let watcher = Watcher::read(&host.folder.load(Folder::ALERTS));
         let mut this = Self {
             canvas,
+            origins: Lookup::start(1, host.origin),
+            known_origins: HashMap::new(),
             icons: Icons { load: host.icon, known: HashMap::new() },
             host,
             settings,
@@ -342,7 +349,7 @@ impl App {
         }
         let rules = &self.settings.alerts;
         let alerts = self.watcher.record(&update.reading, update.seconds, rules, now);
-        messages.extend(alerts.iter().map(|alert| notes::alert_text(alert, self.texts(), &self.units())));
+        messages.extend(alerts.iter().map(|alert| notes::alert_text(alert, self.language, &self.units())));
         self.alerts.extend(alerts);
         self.alerts.drain(..self.alerts.len().saturating_sub(MOST_ALERTS));
         let counting = self.meter.is_some() || !self.settings.alerts.app_limits.is_empty();
@@ -350,6 +357,11 @@ impl App {
             self.save_usage();
         }
         self.live.apply(update.reading, update.seconds);
+        self.find_origins();
+        if let Some(alert) = self.watcher.call(&self.live, update.seconds, &self.settings.alerts) {
+            messages.push(notes::alert_text(&alert, self.language, &self.units()));
+            self.alerts.push(alert);
+        }
         self.notice = update.notice;
         if let Some(lookup) = &self.lookup {
             let found = lookup.found();
@@ -362,6 +374,11 @@ impl App {
             desk.answer(|| self.facts());
         }
         messages
+    }
+
+    fn find_origins(&mut self) {
+        self.live.programs().for_each(|path| self.origins.ask(path));
+        self.known_origins.extend(self.origins.found());
     }
 
     /// What assistants can ask about.
@@ -378,6 +395,7 @@ impl App {
             metered: self.metered,
             limit,
             hides_system: self.host.hides_system_ports,
+            origin: &self.known_origins,
         }
     }
 
@@ -508,7 +526,7 @@ impl App {
         self.language = self.settings.language.unwrap_or(self.system_language);
         self.pace.set(Duration::from_millis(self.settings.interval.into()));
         match (&self.lookup, self.settings.site_names) {
-            (None, true) => self.lookup = Some(Lookup::start(self.host.site_name)),
+            (None, true) => self.lookup = Some(Lookup::start(4, self.host.site_name)),
             (_, false) => self.lookup = None,
             _ => {}
         }
@@ -547,7 +565,7 @@ impl App {
         if self.view != View::Quality {
             return Vec::new();
         }
-        let text = notes::finding_text(self.model().diagnosis.finding(), self.texts(), &self.units());
+        let text = notes::state_text(self.model(), self.texts(), &self.units());
         let room = self.size.0 - 2.0 * MARGIN - notes::FINDING_PADDING;
         let mut lines = self.canvas.wrap(&text, notes::FINDING_TEXT, room);
         if lines.len() > 2 {
@@ -731,6 +749,11 @@ impl App {
             Link::Alert if matches!(self.alerts.last(), Some(Alert { kind: Kind::NewPort(_), .. })) => {
                 self.show(View::Ports);
                 self.app_query = self.alerts.pop().map(|alert| alert.app).unwrap_or_default();
+            }
+            Link::Alert if matches!(self.alerts.last(), Some(Alert { kind: Kind::Call(_), .. })) => {
+                self.alerts.pop();
+                self.select(None);
+                self.show(View::Quality);
             }
             Link::Alert => {
                 let name = self.alerts.pop().map(|alert| alert.app).unwrap_or_default();
@@ -1128,6 +1151,8 @@ impl App {
                 app.and_then(|app| settings.alerts.app_limits.remove(&app));
             }
             Action::AlertNewPorts(on) => settings.alerts.new_ports = on,
+            Action::AlertCalls(on) => settings.alerts.calls = on,
+            Action::AlertNewCountries(on) => settings.alerts.new_countries = on,
             Action::AnswerAssistants(on) => settings.assistants = on,
             Action::RemoveVpnApp(index) => {
                 let mut place = 0..;
@@ -1169,15 +1194,18 @@ impl App {
     }
 
     /// The apps that use the network most right now, ready to print.
-    pub fn busiest(&self, count: usize) -> Vec<String> {
+    pub fn busiest(&self, count: usize) -> Vec<AppId> {
         let sum = |rate: Rate| rate.rx + rate.tx;
         let mut apps: Vec<_> = self.live.apps.iter().map(|(id, app)| (sum(app.series.rate), id)).collect();
         apps.retain(|(rate, _)| *rate >= 1.0);
         apps.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-        apps.into_iter()
-            .take(count)
-            .map(|(rate, id)| format!("{}   {}", id.name, self.units().rate(rate)))
-            .collect()
+        apps.into_iter().take(count).map(|(_, id)| id.clone()).collect()
+    }
+
+    /// An app and its speed, for a menu.
+    pub fn app_line(&self, id: &AppId) -> String {
+        let rate = self.live.apps.get(id).map(|app| app.series.rate).unwrap_or_default();
+        format!("{}   {}", id.name, self.units().rate(rate.rx + rate.tx))
     }
 
     /// The logo, `size` pixels wide and high.
@@ -1235,7 +1263,7 @@ impl App {
             _ => None,
         };
 
-        let model = self.frozen.as_ref().unwrap_or(&self.live);
+        let (model, origins) = (self.frozen.as_ref().unwrap_or(&self.live), &self.known_origins);
         let sort = (self.sort, self.descending);
         let pointer = self.pointer.filter(|_| !self.about);
         let mut frame = Frame {
@@ -1283,7 +1311,8 @@ impl App {
         if let Some((id, app)) = selected {
             let text = self.connection_query.as_str();
             let rows = found_connections(app, &search, sort);
-            frame.app_title(id, &app.path);
+            frame.app_title(id, app.path());
+            let origin = origin::of_app(id, app, |path| origins.get(path).cloned());
             if id.name != UNATTRIBUTED {
                 let limit = self.settings.alerts.app_limits.get(&id.name);
                 let limit = limit.map(|limit| (self.watcher.used_today(&id.name), *limit));
@@ -1291,6 +1320,9 @@ impl App {
                 let vpn = (watched || model.uses_vpn()).then_some(watched);
                 frame.app_limit(limit, self.typed_limit.as_deref(), vpn);
             }
+            // Narrow windows say it at the bottom instead.
+            let origin = origin.filter(|origin| frame.origin(origin).is_none());
+            let origin = origin.map(|origin| notes::origin_text(&origin, texts));
             frame.search(&Field { text, hint: texts.search_connections, active: self.searching });
             frame.connections(&rows, sort, self.scroll);
             if rows.is_empty() {
@@ -1302,12 +1334,13 @@ impl App {
             let unnamed = unnamed.filter_map(|(remote, _)| remote.map(|remote| remote.address));
             let mut unnamed = unnamed.filter(|address| !geo::is_local(*address)).peekable();
             // Without lookups the button explains how to get more names.
-            let offer = (self.lookup.is_none() && unnamed.peek().is_some()).then_some(texts.show_site_names);
+            let offer = self.lookup.is_none() && unnamed.peek().is_some() && origin.is_none();
+            let offer = offer.then_some(texts.show_site_names);
             if let Some(lookup) = &mut self.lookup {
-                unnamed.for_each(|address| lookup.ask(address));
+                unnamed.for_each(|address| lookup.ask(&address));
             }
             let count = count(texts, texts.connection_count, rows.len(), app.connections.len());
-            frame.footer(self.notice, &count, geo::CREDIT, offer);
+            frame.footer(self.notice, &count, origin.as_deref().unwrap_or(geo::CREDIT), offer);
         } else {
             let text = self.app_query.as_str();
             if let Some((meter, limit)) = limit {
@@ -1355,7 +1388,10 @@ impl App {
                 }
                 View::Traffic | View::Quality => {
                     let rows = found_apps(model, &search, sort);
-                    frame.apps(&rows, sort, self.scroll, model.uses_vpn());
+                    let origin = |id: &AppId, app: &AppTraffic| {
+                        origin::of_app(id, app, |path| origins.get(path).cloned())
+                    };
+                    frame.apps(&rows, sort, self.scroll, model.uses_vpn(), origin);
                     let is_traffic = self.view == View::Traffic;
                     let help = if is_traffic { texts.help_traffic } else { texts.help_quality };
                     is_empty = model.apps.is_empty();
@@ -1683,7 +1719,9 @@ mod tests {
     #[test]
     fn menus_list_the_busiest_apps() {
         let app = app(&["small", "large"]);
-        assert_eq!(app.busiest(1), ["large   2.01 KB/s"]);
+        assert_eq!(app.busiest(1), ["large".into()]);
+        assert_eq!(app.app_line(&"large".into()), "large   2.01 KB/s");
+        assert_eq!(app.app_line(&"gone".into()), "gone   0 B/s");
         assert_eq!(app.status_text(), "Bytewatch\nDownload: 9.00 KB/s\nUpload: 90 B/s");
     }
 
@@ -2047,6 +2085,80 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(named(&app));
+    }
+
+    #[test]
+    fn the_maker_of_a_program_is_shown() {
+        let origin = |path: &String| {
+            Some(if path.ends_with("good") { Origin::Signed("Good Ltd".into()) } else { Origin::Unsigned })
+        };
+        let mut app = app_on(Host { origin, ..Host::default() }, &[]);
+        let owner = |name: &str| Owner { path: format!("/bin/{name}"), ..name.into() };
+        for _ in 0..1000 {
+            let apps =
+                ["good", "bad"].map(|name| Usage { owner: Arc::new(owner(name)), ..usage(name, 9, 9) });
+            let reading = Reading { apps: apps.into(), ..Reading::default() };
+            app.update(Update { reading, seconds: 1.0, notice: None });
+            if app.known_origins.len() == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let of = |name: &str| {
+            let find = |path: &str| app.known_origins.get(path).cloned();
+            origin::of_app(&name.into(), &app.live.apps[&name.into()], find)
+        };
+        assert_eq!(of("good"), Some(Origin::Signed("Good Ltd".into())));
+        assert_eq!(of("bad"), Some(Origin::Unsigned));
+        for size in [(860, 640), (560, 460)] {
+            app.select(Some("bad".into()));
+            app.render(size.0, size.1, 1.0, true);
+            app.select(None);
+            app.render(size.0, size.1, 1.0, true);
+        }
+    }
+
+    #[test]
+    fn a_call_is_named_when_the_connection_is_slow() {
+        let mut app = app(&[]);
+        app.show_settings();
+        press(&mut app, Action::AlertCalls(true));
+        app.page = None;
+        app.show(View::Quality);
+        let mut feed = |seconds, sent, latency| {
+            let mut messages = Vec::new();
+            for _ in 0..seconds {
+                let mut call = usage("Teams", 9_000, 9_000);
+                call.quality = Quality::default();
+                call.remote =
+                    Some(Remote { address: [8, 8, 8, 8].into(), port: 3480, protocol: Protocol::Udp });
+                let mut sync = usage("sync", 0, sent);
+                sync.quality = Quality::new(latency, 0.0, 0, sync.traffic);
+                let reading = Reading { total: sync.traffic, apps: vec![call, sync], ..Reading::default() };
+                messages.extend(app.update(Update { reading, seconds: 1.0, notice: None }));
+            }
+            (messages, app.finding_lines().join(" "))
+        };
+        assert_eq!(feed(10, 1_000, 0.02), (vec![], "Nothing disturbs your call in Teams".into()));
+        let (messages, text) = feed(20, 900_000, 0.4);
+        let start = "Your call in Teams may stutter. sync fills your upload.";
+        assert!(text.starts_with(start) && messages.len() == 1 && messages[0].starts_with(start), "{text}");
+        app.show(View::Traffic);
+        let card = link(&mut app, &Link::Alert);
+        click(&mut app, card);
+        assert!(app.view == View::Quality && app.alerts.is_empty());
+    }
+
+    #[test]
+    fn connections_without_encryption_are_found() {
+        let mut app = app(&["a"]);
+        let mut plain = usage("b", 1, 1);
+        plain.remote = Some(Remote { address: [8, 8, 8, 8].into(), port: 80, protocol: Protocol::Tcp });
+        let reading = Reading { apps: vec![plain], ..Reading::default() };
+        app.update(Update { reading, seconds: 1.0, notice: None });
+        app.app_query = ENGLISH.not_encrypted.to_owned();
+        let rows = found_apps(&app.live, &app.search(), (SortBy::Name, false));
+        assert_eq!(rows.iter().map(|(id, ..)| id.name.as_str()).collect::<Vec<_>>(), ["b"]);
     }
 
     #[test]

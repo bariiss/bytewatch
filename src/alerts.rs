@@ -3,8 +3,10 @@
 //! Only traffic that leaves the local network counts, so a backup to a disk at
 //! home never raises an alert. Everything here is off until the user wants it.
 
-use crate::geo;
-use crate::model::{Listener, Reading, Route, Traffic, UNATTRIBUTED};
+use crate::calls;
+use crate::diagnosis::Finding;
+use crate::geo::{self, Country};
+use crate::model::{Listener, Model, Reading, Route, Traffic, UNATTRIBUTED};
 use crate::quota::{Date, Moment};
 use crate::settings::pairs;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -28,6 +30,16 @@ const FIRST_RANDOM_PORT: u16 = 32_768;
 const ANY_PORT: u16 = 0;
 /// An app that opened so many ports is no news anymore.
 const MOST_PORTS: usize = 100;
+/// Days of use on which the countries of an app are only learned.
+const LEARNING_DAYS: u8 = 3;
+/// An app that talks to so many countries talks to all of them, such as a browser.
+const MOST_COUNTRIES: usize = 8;
+/// Bytes exchanged with a country before it is worth an alert. Less can be a single
+/// picture on a website.
+const NOTEWORTHY: u64 = 10_000;
+/// Seconds that a call has to have trouble, and until it is reported again.
+const TROUBLE: f64 = 5.0;
+const CALL_QUIET: f64 = 10.0 * 60.0;
 /// Seconds without direct traffic, after which it is worth an alert again.
 const CALM: f64 = 5.0 * 60.0;
 
@@ -43,16 +55,20 @@ pub struct Rules {
     pub new_ports: bool,
     /// Names of apps that should reach the internet through a VPN only.
     pub vpn_apps: BTreeSet<String>,
+    /// Calls that are likely to stutter.
+    pub calls: bool,
+    pub new_countries: bool,
 }
 
 impl Rules {
     pub fn any(&self) -> bool {
         let for_all = self.new_apps || self.long_uploads || self.heavy_use.is_some() || self.new_ports;
+        let for_all = for_all || self.calls || self.new_countries;
         for_all || !self.app_limits.is_empty() || !self.vpn_apps.is_empty()
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     NewApp,
     /// Uploaded during the last `LONG` minutes.
@@ -65,9 +81,12 @@ pub enum Kind {
     NewPort(u16),
     /// The way it took instead of the VPN.
     OutsideVpn(Route),
+    /// A call is likely to stutter, and this is why.
+    Call(Finding),
+    NewCountry(Country),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Alert {
     pub app: String,
     /// Where the program is, to find its icon.
@@ -135,6 +154,17 @@ struct Ports {
     learning: f64,
 }
 
+/// Countries that an app talked to.
+#[derive(Clone, Debug, Default)]
+struct Travels {
+    known: BTreeSet<Country>,
+    /// Days of use so far, and the last of them.
+    days: u8,
+    last: Date,
+    /// Bytes exchanged with countries that are not known yet.
+    pending: HashMap<Country, u64>,
+}
+
 /// When an app last went around the VPN, in seconds measured so far.
 #[derive(Clone, Copy, Debug)]
 struct Outside {
@@ -142,6 +172,17 @@ struct Outside {
     reported: f64,
     /// Whether it used the VPN since it was reported.
     returned: bool,
+}
+
+impl Travels {
+    /// Reads "3 2026-12-30 DE,US Some App".
+    fn read(line: &str) -> Option<(String, Self)> {
+        let mut parts = line.splitn(4, ' ');
+        let (days, last) = (parts.next()?.parse().ok()?, Date::read(parts.next()?)?);
+        let codes = parts.next()?.split(',');
+        let known = codes.filter_map(|code| Country::by_code(code.as_bytes().try_into().ok()?));
+        Some((parts.next()?.to_owned(), Self { known: known.collect(), days, last, ..Self::default() }))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -158,6 +199,12 @@ pub struct Watcher {
     /// `None` while new ports do not matter.
     ports: Option<Ports>,
     outside: HashMap<String, Outside>,
+    /// By the name of the app. `None` while new countries do not matter.
+    travels: Option<BTreeMap<String, Travels>>,
+    /// Seconds that the current call has had trouble.
+    trouble: f64,
+    /// When trouble with a call was last reported, in seconds measured so far.
+    call_reported: Option<f64>,
     /// Seconds measured so far.
     elapsed: f64,
     changed: bool,
@@ -185,6 +232,17 @@ impl Watcher {
             }
             (false, Some(_)) => {
                 self.ports = None;
+                self.changed = true;
+            }
+            _ => {}
+        }
+        match (rules.new_countries, &self.travels) {
+            (true, None) => {
+                self.travels = Some(BTreeMap::new());
+                self.changed = true;
+            }
+            (false, Some(_)) => {
+                self.travels = None;
                 self.changed = true;
             }
             _ => {}
@@ -225,7 +283,65 @@ impl Watcher {
         self.daily_limits(&apps, rules, now, &mut alerts);
         self.new_ports(&reading.listeners, seconds, &mut alerts);
         self.outside_vpn(reading, rules, &mut alerts);
+        self.new_countries(reading, now, &mut alerts);
         alerts
+    }
+
+    /// Call this after the model has taken over the reading.
+    pub fn call(&mut self, model: &Model, seconds: f64, rules: &Rules) -> Option<Alert> {
+        let finding = model.diagnosis.finding();
+        let app = model.calls.app().filter(|_| rules.calls && finding.is_problem());
+        let Some(app) = app else {
+            self.trouble = 0.0;
+            return None;
+        };
+        self.trouble += seconds.max(0.0);
+        let quiet = self.call_reported.is_some_and(|last| self.elapsed - last < CALL_QUIET);
+        if quiet || self.trouble < TROUBLE {
+            return None;
+        }
+        self.call_reported = Some(self.elapsed);
+        let path = model.apps.get(app).map_or("", |app| app.path()).to_owned();
+        Some(Alert { app: calls::app_name(app).to_owned(), path, kind: Kind::Call(finding.clone()) })
+    }
+
+    fn new_countries(&mut self, reading: &Reading, now: Moment, alerts: &mut Vec<Alert>) {
+        let Some(travels) = &mut self.travels else { return };
+        for usage in &reading.apps {
+            let app = &usage.owner.app.name;
+            let Some(remote) = usage.remote else { continue };
+            if usage.traffic.is_zero() || app == UNATTRIBUTED || geo::is_local(remote.address) {
+                continue;
+            }
+            if !travels.contains_key(app) {
+                if travels.len() >= MOST_KNOWN {
+                    continue;
+                }
+                travels.insert(app.clone(), Travels::default());
+            }
+            let Some(travel) = travels.get_mut(app) else { continue };
+            if now.date > travel.last {
+                (travel.days, travel.last) = (travel.days.saturating_add(1), now.date);
+                self.changed = true;
+            }
+            let Some(country) = geo::place(remote.address).country else { continue };
+            if travel.known.len() >= MOST_COUNTRIES || travel.known.contains(&country) {
+                continue;
+            }
+            let learning = travel.days <= LEARNING_DAYS;
+            let moved = travel.pending.entry(country).or_default();
+            *moved += usage.traffic.sum();
+            if !learning && *moved < NOTEWORTHY {
+                continue;
+            }
+            travel.pending.remove(&country);
+            travel.known.insert(country);
+            self.changed = true;
+            if !learning {
+                let (app, path) = (app.clone(), usage.owner.path.clone());
+                alerts.push(Alert { app, path, kind: Kind::NewCountry(country) });
+            }
+        }
     }
 
     fn new_apps(&mut self, reading: &Reading, rules: &Rules, now: Moment, alerts: &mut Vec<Alert>) {
@@ -381,7 +497,8 @@ impl Watcher {
     /// `None` when there is nothing to remember.
     pub fn write(&self, rules: &Rules) -> Option<String> {
         let ports = self.ports.as_ref().filter(|ports| ports.learning <= 0.0);
-        if self.learning_since.is_none() && rules.app_limits.is_empty() && ports.is_none() {
+        let nothing = self.learning_since.is_none() && rules.app_limits.is_empty() && ports.is_none();
+        if nothing && self.travels.is_none() {
             return None;
         }
         let mut out = String::from("# What the alerts need to remember\n");
@@ -410,6 +527,14 @@ impl Watcher {
             add("ports", "learned");
             for (app, known) in &ports.known {
                 known.iter().for_each(|port| add("port", &format!("{port} {app}")));
+            }
+        }
+        if let Some(travels) = &self.travels {
+            add("countries", "learned");
+            for (app, Travels { known, days, last, .. }) in travels {
+                let codes: Vec<_> = known.iter().map(|country| country.code()).collect();
+                let codes = if codes.is_empty() { "-".to_owned() } else { codes.join(",") };
+                add("country", &format!("{days} {last} {codes} {app}"));
             }
         }
         Some(out)
@@ -446,6 +571,14 @@ impl Watcher {
                     let ports = this.ports.get_or_insert_default();
                     ports.known.entry(app.to_owned()).or_default().insert(port);
                 }
+                "countries" => {
+                    this.travels.get_or_insert_default();
+                }
+                "country" => {
+                    if let Some((app, travel)) = Travels::read(value) {
+                        this.travels.get_or_insert_default().insert(app, travel);
+                    }
+                }
                 _ => {}
             }
         }
@@ -456,7 +589,7 @@ impl Watcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Owner, Protocol, Remote, Usage};
+    use crate::model::{Owner, Protocol, Quality, Remote, Usage};
     use std::sync::Arc;
 
     const PUBLIC: [u8; 4] = [1, 1, 1, 1];
@@ -477,7 +610,7 @@ mod tests {
     }
 
     fn found(alerts: &[Alert]) -> Vec<(&str, Kind)> {
-        alerts.iter().map(|alert| (alert.app.as_str(), alert.kind)).collect()
+        alerts.iter().map(|alert| (alert.app.as_str(), alert.kind.clone())).collect()
     }
 
     #[test]
@@ -520,7 +653,7 @@ mod tests {
             }
         }
         let upload = Kind::LongUpload(50_000_000);
-        assert_eq!(minutes, [(10, "sync".into(), upload), (70, "sync".into(), upload)]);
+        assert_eq!(minutes, [(10, "sync".into(), upload.clone()), (70, "sync".into(), upload)]);
     }
 
     #[test]
@@ -530,7 +663,7 @@ mod tests {
         let mut use_bytes = |bytes, minutes: f64| {
             let alerts =
                 watcher.record(&reading(&[("app", PUBLIC, bytes, 0)]), minutes * 60.0, &rules, at(1, 0));
-            alerts.first().map(|alert| alert.kind)
+            alerts.first().map(|alert| alert.kind.clone())
         };
         assert_eq!(use_bytes(600, 1.0), None);
         assert_eq!(use_bytes(300, 61.0), None); // The first 600 are too old by now.
@@ -605,6 +738,71 @@ mod tests {
         assert_eq!(see(&mut watcher, &next, 1.0), news);
         watcher.follow(&Rules::default(), at(1, 0));
         assert!(watcher.take_changed() && watcher.write(&Rules::default()).is_none());
+    }
+
+    #[test]
+    fn a_new_country_is_reported_after_three_days_of_use() {
+        const US: [u8; 4] = [8, 8, 8, 8];
+        const TR: [u8; 4] = [193, 140, 0, 1];
+        let rules = Rules { new_countries: true, ..Rules::default() };
+        let mut watcher = Watcher::default();
+        watcher.follow(&rules, at(1, 0));
+        let go = |watcher: &mut Watcher, day, address, bytes| {
+            let alerts =
+                watcher.record(&reading(&[("Mail App", address, bytes, 0)]), 1.0, &rules, at(day, 0));
+            alerts.into_iter().map(|alert| (alert.app, alert.kind)).collect::<Vec<_>>()
+        };
+        let country = |code| Kind::NewCountry(Country::by_code(code).unwrap());
+        for day in [1, 2, 9] {
+            assert!(go(&mut watcher, day, US, 90_000).is_empty());
+            assert!(go(&mut watcher, day, HOME, 90_000).is_empty());
+        }
+        // A restart changes nothing.
+        assert!(watcher.take_changed());
+        let mut watcher = Watcher::read(&watcher.write(&rules).unwrap());
+        watcher.follow(&rules, at(10, 0));
+        assert!(go(&mut watcher, 10, US, 90_000).is_empty());
+        assert!(go(&mut watcher, 10, TR, 6_000).is_empty()); // Too little to matter.
+        assert_eq!(go(&mut watcher, 10, TR, 6_000), [("Mail App".to_owned(), country(*b"TR"))]);
+        assert!(go(&mut watcher, 10, TR, 90_000).is_empty());
+        // An app that talks to everybody has no new countries.
+        let travels = watcher.travels.as_mut().unwrap().get_mut("Mail App").unwrap();
+        travels.known =
+            Country::all().filter(|country| country.code() != "TR").take(MOST_COUNTRIES).collect();
+        assert!(go(&mut watcher, 10, TR, 90_000).is_empty());
+        watcher.follow(&Rules::default(), at(10, 0));
+        assert!(watcher.write(&Rules::default()).is_none());
+    }
+
+    #[test]
+    fn a_call_with_trouble_is_reported_once_in_a_while() {
+        let rules = Rules { calls: true, ..Rules::default() };
+        let (mut watcher, mut model) = (Watcher::default(), Model::default());
+        let mut go = |seconds: u32, latency, uploaded, rules: &Rules| {
+            let mut alerts = Vec::new();
+            for _ in 0..seconds {
+                let mut reading = reading(&[("Teams", PUBLIC, 9_000, 9_000), ("sync", PUBLIC, 0, uploaded)]);
+                let remote = Remote { address: PUBLIC.into(), port: 3479, protocol: Protocol::Udp };
+                reading.apps[0].remote = Some(remote);
+                reading.apps[1].quality = Quality::new(latency, 0.0, 0, reading.apps[1].traffic);
+                reading.total = Traffic { rx: 9_000, tx: 9_000 + uploaded };
+                assert!(watcher.record(&reading, 1.0, rules, at(1, 0)).is_empty());
+                model.apply(reading, 1.0);
+                alerts.extend(watcher.call(&model, 1.0, rules));
+            }
+            alerts
+        };
+        assert!(go(20, 0.02, 1_000, &rules).is_empty());
+        let alerts = go(60, 0.3, 900_000, &rules);
+        let [Alert { app, kind: Kind::Call(Finding::Full { upload: true, app: Some(cause), .. }), .. }] =
+            alerts.as_slice()
+        else {
+            panic!("{alerts:?}")
+        };
+        assert_eq!((app.as_str(), cause.name.as_str()), ("Teams", "sync"));
+        assert!(go(500, 0.3, 900_000, &rules).is_empty());
+        assert_eq!(go(100, 0.3, 900_000, &rules).len(), 1);
+        assert!(go(900, 0.3, 900_000, &Rules::default()).is_empty());
     }
 
     #[test]

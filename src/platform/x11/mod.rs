@@ -121,7 +121,8 @@ fn look(app: &App) -> Look {
     const LISTED: usize = 5;
     let texts = app.texts();
     let line = |text: String, choice| Line::Text(text, Some(choice));
-    let mut menu: Vec<_> = app.busiest(LISTED).into_iter().map(|app| line(app, Choice::Open)).collect();
+    let mut menu: Vec<_> =
+        app.busiest(LISTED).iter().map(|id| line(app.app_line(id), Choice::Open)).collect();
     if menu.is_empty() {
         menu.push(Line::Text(texts.nothing_uses_network.to_owned(), None));
     }

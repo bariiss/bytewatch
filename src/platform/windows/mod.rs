@@ -7,6 +7,7 @@ mod text;
 use crate::collect;
 use crate::gfx::{DrawText, Image, png};
 use crate::i18n::fill;
+use crate::model::AppId;
 use crate::platform::HIDDEN;
 use crate::quota::{Date, Moment};
 use crate::ui::{App, DEFAULT_SIZE, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
@@ -248,6 +249,7 @@ unsafe extern "system" {
     fn GetClipboardData(format: u32) -> Handle;
     fn CloseClipboard() -> i32;
     fn CreatePopupMenu() -> Handle;
+    fn ModifyMenuW(menu: Handle, item: u32, flags: u32, id: usize, text: *const u16) -> i32;
     fn AppendMenuW(menu: Handle, flags: u32, id: usize, text: *const u16) -> i32;
     fn TrackPopupMenu(
         menu: Handle,
@@ -811,13 +813,43 @@ fn show_window(window: Handle) {
     }
 }
 
+/// The menu while it is open, and the apps that it starts with.
+static OPEN_MENU: Mutex<Option<(usize, Vec<AppId>)>> = Mutex::new(None);
+/// Shows the window, in the menu of the notification area icon.
+const OPEN: usize = 1;
+
+fn menu_line(app: &App, id: &AppId) -> String {
+    /// Windows does not make an open menu wider, so there is room for a longer speed.
+    const ROOM: &str = "\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}";
+    app.app_line(id).replace('&', "&&") + ROOM
+}
+
+/// Shows new speeds while the menu is open. The apps stay the same, because Windows
+/// does not make room for others.
+fn refresh_menu() {
+    const BY_POSITION: u32 = 0x400;
+    let open = OPEN_MENU.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some((menu, apps)) = open.as_ref() else { return };
+    let lines: Option<Vec<_>> = app().as_ref().map(|app| apps.iter().map(|id| menu_line(app, id)).collect());
+    // SAFETY: the menu exists while it is in `OPEN_MENU`, and Windows copies the texts.
+    // It only draws the changes when it is told to; the class is that of all menus.
+    unsafe {
+        for (index, line) in (0..).zip(lines.iter().flatten()) {
+            ModifyMenuW(*menu as Handle, index, BY_POSITION, OPEN, wide(line).as_ptr());
+        }
+        let on_screen = FindWindowW(wide("#32768").as_ptr(), null());
+        if !on_screen.is_null() {
+            InvalidateRect(on_screen, null(), 1);
+        }
+    }
+}
+
 /// Menu of the notification area icon.
 fn show_menu(window: Handle) {
     const LISTED: usize = 5;
     const SEPARATOR: u32 = 0x800;
     const GRAYED: u32 = 0x1;
     const RETURN_COMMAND_RIGHT_BUTTON: u32 = 0x0100 | 0x0002;
-    const OPEN: usize = 1;
     const ABOUT: usize = 2;
     const WEBSITE: usize = 3;
     const QUIT: usize = 4;
@@ -825,11 +857,12 @@ fn show_menu(window: Handle) {
     const SMALL_WINDOW: usize = 6;
     const MIRRORED: u32 = 0x8000;
 
-    let state =
-        app().as_ref().map(|app| (app.texts(), app.is_rtl(), app.busiest(LISTED), app.limit_summary()));
-    let Some((texts, rtl, busiest, limit)) = state else { return };
-    let mut items: Vec<(u32, usize, String)> =
-        busiest.into_iter().map(|app| (0, OPEN, app.replace('&', "&&"))).collect();
+    let state = app().as_ref().map(|app| {
+        let apps = app.busiest(LISTED);
+        let lines: Vec<_> = apps.iter().map(|id| (0, OPEN, menu_line(app, id))).collect();
+        (app.texts(), app.is_rtl(), apps, lines, app.limit_summary())
+    });
+    let Some((texts, rtl, apps, mut items, limit)) = state else { return };
     if items.is_empty() {
         items.push((GRAYED, 0, texts.nothing_uses_network.into()));
     }
@@ -857,7 +890,10 @@ fn show_menu(window: Handle) {
         GetCursorPos(&mut at);
         // Both calls around the menu make it close when the user clicks elsewhere.
         SetForegroundWindow(window);
+        let set_open = |open| *OPEN_MENU.lock().unwrap_or_else(PoisonError::into_inner) = open;
+        set_open(Some((menu as usize, apps)));
         let chosen = TrackPopupMenu(menu, flags, at.x, at.y, 0, window, null());
+        set_open(None);
         PostMessageW(window, WM_NULL, 0, 0);
         DestroyMenu(menu);
         chosen
@@ -1167,6 +1203,7 @@ unsafe extern "system" fn window_procedure(
         WM_MEASURED => {
             redraw(window);
             update_notification_icon(window);
+            refresh_menu();
         }
         WM_ICON => match lparam as u32 {
             WM_LBUTTONUP => show_window(window),

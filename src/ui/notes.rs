@@ -2,27 +2,55 @@
 
 use super::Link;
 use super::search::route_name;
-use super::view::Frame;
+use super::view::{Frame, bold};
 use crate::alerts::{Alert, Kind};
+use crate::calls;
 use crate::diagnosis::Finding;
 use crate::gfx::{Align, Rect};
-use crate::i18n::{Texts, fill};
+use crate::i18n::{Language, Texts, fill};
+use crate::model::Model;
+use crate::origin::Origin;
 use crate::units::Format;
 
 const TEXT: f32 = 12.5;
 const LINE: f32 = 17.0;
 
 /// What an alert says, in the window and in a notification.
-pub fn alert_text(alert: &Alert, texts: &Texts, units: &Format) -> String {
+pub fn alert_text(alert: &Alert, language: Language, units: &Format) -> String {
+    let texts = language.texts();
     let amount = |bytes: u64| units.bytes(bytes as f64);
     let app = alert.app.as_str();
-    match alert.kind {
+    match &alert.kind {
         Kind::NewApp => fill(texts.new_app, &[app]),
-        Kind::LongUpload(bytes) => fill(texts.long_upload, &[app, &amount(bytes)]),
-        Kind::HeavyUse(bytes) => fill(texts.heavy_use, &[app, &amount(bytes)]),
-        Kind::AppLimit(bytes) => fill(texts.app_limit_reached, &[app, &units.round_bytes(bytes as f64)]),
+        Kind::LongUpload(bytes) => fill(texts.long_upload, &[app, &amount(*bytes)]),
+        Kind::HeavyUse(bytes) => fill(texts.heavy_use, &[app, &amount(*bytes)]),
+        Kind::AppLimit(bytes) => fill(texts.app_limit_reached, &[app, &units.round_bytes(*bytes as f64)]),
         Kind::NewPort(port) => fill(texts.new_port, &[app, &port.to_string()]),
-        Kind::OutsideVpn(route) => fill(texts.outside_vpn, &[app, route_name(route, texts)]),
+        Kind::OutsideVpn(route) => fill(texts.outside_vpn, &[app, route_name(*route, texts)]),
+        Kind::Call(finding) => fill(texts.call_suffers, &[app, &finding_text(finding, texts, units)]),
+        Kind::NewCountry(country) => fill(texts.new_country, &[app, country.name(language)]),
+    }
+}
+
+/// How well the connection works, and what that means for a call.
+pub fn state_text(model: &Model, texts: &Texts, units: &Format) -> String {
+    let finding = model.diagnosis.finding();
+    let text = finding_text(finding, texts, units);
+    match model.calls.app().map(calls::app_name) {
+        Some(app) if finding.is_problem() => fill(texts.call_suffers, &[app, &text]),
+        Some(app) if *finding == Finding::Fine => fill(texts.call_fine, &[app]),
+        _ => text,
+    }
+}
+
+pub fn origin_text(origin: &Origin, texts: &Texts) -> String {
+    match origin {
+        Origin::Signed(by) => fill(texts.signed_by, &[by]),
+        Origin::Package(name) => fill(texts.from_package, &[name]),
+        Origin::Unsigned => texts.not_signed.to_owned(),
+        Origin::Unpackaged => texts.not_packaged.to_owned(),
+        Origin::Changed => texts.changed_since_signed.to_owned(),
+        Origin::Script(program) => fill(texts.script_of, &[program]),
     }
 }
 
@@ -83,12 +111,43 @@ impl Frame<'_> {
         }
     }
 
+    /// Marks the icon of an app that nobody vouches for.
+    pub fn origin_mark(&mut self, icon: Rect, origin: Option<&Origin>) {
+        let Some(origin) = origin.filter(|origin| origin.is_doubtful()) else { return };
+        let (t, center) = (self.theme, (icon.right() - 1.0, icon.bottom() - 2.0));
+        let (sign, color) = if *origin == Origin::Changed { ("!", t.poor) } else { ("?", t.fair) };
+        self.canvas.circle(center, 7.5, t.sheet);
+        self.canvas.circle(center, 6.0, color);
+        self.label(sign, center, bold(9.5), t.sheet, Align::Center);
+    }
+
+    /// Who made the shown app, next to its buttons. `None` when there is no room.
+    pub fn origin(&mut self, origin: &Origin) -> Option<()> {
+        const LEAST: f32 = 120.0;
+        let (t, row) = (self.theme, self.layout.app_limit(0.0));
+        let buttons = self.links.iter().filter(|(area, _)| area.y == row.y).map(|(area, _)| area.x);
+        let right = buttons.fold(row.x, f32::min) - 12.0;
+        let room = right - self.figures_end - 14.0;
+        let text = origin_text(origin, self.texts);
+        if room < self.canvas.text_width(&text, 12.0).min(LEAST) {
+            return None;
+        }
+        let color = match origin {
+            Origin::Changed => t.poor,
+            _ if origin.is_doubtful() => t.text,
+            _ => t.muted,
+        };
+        let text = self.canvas.elide(&text, 12.0, room);
+        self.label(&text, (right, row.y + row.h / 2.0), 12.0, color, Align::Right);
+        Some(())
+    }
+
     /// The newest alert, on top of everything until it is closed.
     pub fn alert(&mut self, alert: &Alert) {
         const ICON: f32 = 26.0;
         const CLOSE: f32 = 26.0;
         let (t, footer) = (self.theme, self.layout.footer);
-        let text = alert_text(alert, self.texts, &self.units);
+        let text = alert_text(alert, self.language, &self.units);
         let most = (self.layout.width - 40.0).min(520.0);
         let around = 14.0 + ICON + 12.0 + CLOSE + 12.0;
         let mut lines = self.canvas.wrap(&text, 13.0, most - around);
@@ -119,14 +178,17 @@ impl Frame<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geo::Country;
     use crate::i18n::ENGLISH;
     use crate::model::Route;
     use crate::units::PLAIN;
 
     #[test]
     fn sentences_name_the_app_and_the_numbers() {
-        let alert =
-            |kind| alert_text(&Alert { app: "Sync".into(), path: String::new(), kind }, &ENGLISH, &PLAIN);
+        let alert = |kind| {
+            let alert = Alert { app: "Sync".into(), path: String::new(), kind };
+            alert_text(&alert, Language::English, &PLAIN)
+        };
         assert_eq!(alert(Kind::NewApp), "Sync uses the internet for the first time");
         assert_eq!(alert(Kind::AppLimit(5_000_000_000)), "Sync reached its daily limit of 5 GB");
         assert_eq!(alert(Kind::NewPort(3000)), "Sync opened port 3000 to your network");
@@ -135,5 +197,9 @@ mod tests {
         let full = Finding::Full { upload: true, app: Some("Sync".into()), latency: (0.02, 0.18) };
         let text = finding_text(&full, &ENGLISH, &PLAIN);
         assert_eq!(text, "Sync fills your upload. Latency rose from 20 ms to 180 ms.");
+        let call = alert(Kind::Call(full));
+        assert_eq!(call, format!("Your call in Sync may stutter. {text}"));
+        let country = Country::by_code(*b"TR").unwrap();
+        assert_eq!(alert(Kind::NewCountry(country)), "Sync exchanges data with a new country: Türkiye");
     }
 }

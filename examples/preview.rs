@@ -3,11 +3,12 @@
 //! Usage: cargo run --example preview -- OUT.png [light|dark] [WIDTHxHEIGHT] [VIEW] [LANGUAGE]
 //!
 //! VIEW is one of: apps app quality app-quality search about settings languages limit
-//! alerts alert slow small ports vpn vpn-app countries networks
+//! alerts alert slow small ports vpn vpn-app countries networks call
 
 use bytewatch::collect::{Notice, Update};
 use bytewatch::gfx::{Font, png};
 use bytewatch::model::{AppId, Listener, Owner, Protocol, Quality, Reading, Remote, Route, Traffic, Usage};
+use bytewatch::origin::Origin;
 use bytewatch::platform;
 use bytewatch::quota::{Date, Moment};
 use bytewatch::settings::Folder;
@@ -48,6 +49,7 @@ fn main() {
     let host = Host {
         folder: Folder(Some(folder.clone())),
         languages: vec![language],
+        origin,
         now: || Moment { date: Date { year: 2026, month: 12, day: 26 }, seconds: 0 },
         open_at_login: |_| Some(true),
         has_status_item: true,
@@ -84,21 +86,29 @@ fn main() {
         for (i, (name, via, rx, tx, habit)) in profile.iter().enumerate() {
             let wave = habit.level(i as u32, second);
             // At the end, one app uploads as fast as it can.
-            let slow = view == "slow" && second > 110;
+            let slow = matches!(view.as_str(), "slow" | "call") && second > 110;
             let tx = if slow && *name == "Photos" { 6e6 } else { tx * wave };
             let delta = Traffic { rx: (rx * wave) as u64, tx: tx as u64 };
             total += delta;
             let via = via.iter().map(|starter| (*starter).to_owned()).collect();
             let app = AppId { name: (*name).to_owned(), via };
             let owner = Arc::new(Owner { path: program(name), app, ..Owner::default() });
-            for (nth, remote) in remotes.into_iter().enumerate() {
+            for (nth, mut remote) in remotes.into_iter().enumerate() {
+                match (*name, nth) {
+                    ("FaceTime", _) => (remote.port, remote.protocol) = (3478, Protocol::Udp),
+                    (_, 2) => remote.port = 80,
+                    _ => {}
+                }
                 let share = |bytes: u64| bytes * [40, 25, 15, 10, 6, 4][nth] / 100;
                 let traffic = Traffic { rx: share(delta.rx), tx: share(delta.tx) };
                 let jitter = 0.5 * chance(nth as u32 + 50, second).powi(3) + 0.2 * wave.min(1.0);
                 let latency = [0.012, 0.024, 0.009, 0.041, 0.001, 0.236][nth] * (1.0 + jitter);
                 let latency = if slow { latency + 0.16 } else { latency };
                 let resent = if nth == 5 { traffic.tx / 60 } else { traffic.tx / 900 };
-                let quality = Quality::new(latency, latency / 7.0, resent, traffic);
+                let mut quality = Quality::new(latency, latency / 7.0, resent, traffic);
+                if remote.protocol == Protocol::Udp {
+                    quality = Quality::default();
+                }
                 // The office is reached through the VPN, everything else directly.
                 let in_vpn =
                     view.starts_with("vpn") && matches!(*name, "Mail" | "git" | "Safari") && nth != 0;
@@ -123,9 +133,13 @@ fn main() {
         });
         let listeners = listeners.to_vec();
         let reading = Reading { total, apps, complete: true, sites, listeners, ..Reading::default() };
+        if second == 124 {
+            // The makers of the programs are found out in the background.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
         app.update(Update { reading, seconds: 1.0, notice });
     }
-    if view.contains("quality") || view == "slow" || view == "ports" {
+    if view.contains("quality") || matches!(view.as_str(), "slow" | "call" | "ports") {
         app.handle(Event::Key(Key::Tab));
     }
     if view == "ports" {
@@ -238,6 +252,14 @@ fn chance(row: u32, column: u32) -> f64 {
     x = (x ^ (x >> 30)).wrapping_add(0x9e37_79b9_7f4a_7c15).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     (x >> 40) as f64 / f64::from(1u32 << 24)
+}
+
+/// Made-up makers of the programs.
+fn origin(path: &String) -> Option<Origin> {
+    Some(match path {
+        path if path.contains("node") => Origin::Unsigned,
+        _ => Origin::Signed("Apple".to_owned()),
+    })
 }
 
 /// Where macOS keeps its own apps. Elsewhere the list shows letters instead.

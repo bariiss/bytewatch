@@ -17,11 +17,13 @@ pub use tools::{Facts, LimitUse};
 
 use crate::collect::{self, Pace};
 use crate::json::{Value, object};
+use crate::lookup::Lookup;
 use crate::model::Model;
 use crate::platform;
 use desk::Question;
 use protocol::{Call, Protocol, Step};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
@@ -215,11 +217,15 @@ fn measure() -> Sender<Question> {
     const ENOUGH: f64 = 3.0;
     let (asked, questions) = channel::<Question>();
     let model = RefCell::new(Model::default());
+    let origins = RefCell::new((Lookup::start(1, |path: &String| platform::origin_of(path)), HashMap::new()));
     let hides_system = platform::host().hides_system_ports;
     collect::spawn(Pace::default(), move |update| {
         let mut model = model.borrow_mut();
         let metered = update.reading.metered;
         model.apply(update.reading, update.seconds);
+        let (origins, known) = &mut *origins.borrow_mut();
+        model.programs().for_each(|path| origins.ask(path));
+        known.extend(origins.found());
         if model.measured >= ENOUGH {
             let facts = Facts {
                 model: &model,
@@ -228,6 +234,7 @@ fn measure() -> Sender<Question> {
                 metered,
                 limit: None,
                 hides_system,
+                origin: known,
             };
             questions.try_iter().for_each(|question| question.answer(&facts));
         }

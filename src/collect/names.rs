@@ -165,7 +165,7 @@ fn plain_name(name: &str) -> Option<String> {
 
 /// Helpers inside a macOS bundle are reported as the outermost app, so every
 /// "Google Chrome Helper" counts towards "Google Chrome".
-fn from_path(path: &str) -> Option<String> {
+pub fn from_path(path: &str) -> Option<String> {
     let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
     if let Some(app) = parts.iter().find_map(|p| p.strip_suffix(".app")).filter(|n| !n.is_empty()) {
         return Some(app.to_owned());

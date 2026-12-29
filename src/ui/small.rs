@@ -73,7 +73,7 @@ impl Frame<'_> {
         }
         for (index, (speed, id, app)) in apps.into_iter().take(LISTED).enumerate() {
             let y = 93.0 + index as f32 * 22.0;
-            self.app_icon(Rect::new(PADDING, y - 8.0, 16.0, 16.0), &id.name, &app.path);
+            self.app_icon(Rect::new(PADDING, y - 8.0, 16.0, 16.0), &id.name, app.path());
             let speed = units.rate(speed);
             let end = SIZE.0 - PADDING;
             self.label(&speed, (end, y), 12.0, t.muted, Align::Right);

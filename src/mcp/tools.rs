@@ -5,6 +5,7 @@
 
 use super::schema::{Field, about, between, check, choice, count, flag, list, maybe, number, parameters};
 use super::schema::{record, text};
+use crate::calls;
 use crate::collect::Notice;
 use crate::geo;
 use crate::i18n::{ENGLISH, Language};
@@ -13,9 +14,10 @@ use crate::model::{
     AppId, AppTraffic, Grouping, Model, Quality, Rate, Rating, Reach, Remote, Route, SortBy, Traffic,
     UNATTRIBUTED,
 };
+use crate::origin::{self, Origin};
 use crate::quota::{Date, Limit};
 use crate::top::destination;
-use crate::ui::finding_text;
+use crate::ui::{origin_text, state_text};
 use crate::units::PLAIN;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -32,6 +34,8 @@ pub struct Facts<'a> {
     pub limit: Option<LimitUse>,
     /// The system says little about its own services.
     pub hides_system: bool,
+    /// Who made the programs, by path.
+    pub origin: &'a HashMap<String, Origin>,
 }
 
 /// How much of the data limit is gone.
@@ -424,7 +428,7 @@ fn overview(facts: &Facts<'_>) -> Value {
     let connection = row(
         [
             ("is_slow", finding.is_problem().into()),
-            ("explanation", clean(&finding_text(finding, &ENGLISH, &PLAIN)).into()),
+            ("explanation", clean(&state_text(model, &ENGLISH, &PLAIN)).into()),
             ("rating", rating.into()),
         ],
         quality(all),
@@ -447,6 +451,7 @@ fn overview(facts: &Facts<'_>) -> Value {
             ("apps_with_most_data", brief(sorted(model, Order::Total))),
             ("connection", connection),
             ("data_limit", limit.into()),
+            ("call_in", model.calls.app().map(|app| clean(calls::app_name(app))).into()),
             ("vpn_in_use", model.uses_vpn().into()),
             ("network_is_metered", facts.metered.into()),
             ("ports_reachable_from_network", (reachable as u64).into()),
@@ -474,6 +479,10 @@ fn overview_schema() -> Value {
         ("apps_with_most_data", brief()),
         ("connection", record(connection.into_iter().chain(quality_schema()).collect())),
         ("data_limit", about(maybe(limit), "null: the user has not set one, or the app is not the source")),
+        (
+            "call_in",
+            about(maybe(text()), "App with a call or meeting right now, as far as its traffic shows"),
+        ),
         ("vpn_in_use", flag()),
         ("network_is_metered", about(flag(), "Whether the system says that data costs money here")),
         ("ports_reachable_from_network", count()),
@@ -570,9 +579,15 @@ fn connections(facts: &Facts<'_>, name: &str, limit: usize) -> Result<Value, Str
         })
         .collect();
     rows.sort_by_key(|(id, remote, connection)| (std::cmp::Reverse(connection.total.sum()), *id, *remote));
-    let programs = apps
-        .iter()
-        .map(|(id, app)| object([("app", clean(&id.to_string()).into()), ("program", program(&app.path))]));
+    let programs = apps.iter().map(|(id, app)| {
+        let origin = origin::of_app(id, app, |path| facts.origin.get(path).cloned());
+        let made_by = origin.as_ref().map(|origin| clean(&origin_text(origin, &ENGLISH)));
+        object([
+            ("app", clean(&id.to_string()).into()),
+            ("program", program(app.path())),
+            ("made_by", made_by.into()),
+        ])
+    });
     let mut fields = vec![("apps", Value::List(programs.take(limit).collect()))];
     fields.extend(listed("connections", &rows, limit, |(id, remote, connection)| {
         let place = remote.map(|remote| geo::place(remote.address)).unwrap_or_default();
@@ -591,6 +606,7 @@ fn connections(facts: &Facts<'_>, name: &str, limit: usize) -> Result<Value, Str
                 ("country", place.country.map(|country| country.name(Language::English)).into()),
                 ("network", network.into()),
                 ("route", connection.route.map(route_name).into()),
+                ("readable_on_the_way", remote.is_some_and(|remote| remote.is_readable()).into()),
             ],
             speed_and_total(connection.rate, connection.total)
                 .into_iter()
@@ -610,9 +626,18 @@ fn connections_schema() -> Vec<Field> {
         ("country", maybe(text())),
         ("network", about(maybe(text()), "Company that runs the network, or the local network")),
         ("route", maybe(route_schema())),
+        (
+            "readable_on_the_way",
+            about(flag(), "true: the port belongs to a service without encryption, such as plain HTTP"),
+        ),
     ];
     let row = first.into_iter().chain(speed_and_total_schema()).chain(quality_schema()).collect();
-    let apps = list(record(vec![("app", text()), ("program", maybe(text()))]));
+    let made_by = "Who signed the program or which package it is from. null: not known";
+    let apps = list(record(vec![
+        ("app", text()),
+        ("program", maybe(text())),
+        ("made_by", about(maybe(text()), made_by)),
+    ]));
     let mut fields = vec![("apps", about(apps, "The apps that match, and where their programs are"))];
     fields.extend(list_schema("connections", record(row)));
     fields
@@ -756,7 +781,7 @@ pub mod tests {
     use super::*;
     use crate::model::{Listener, Owner, Protocol, Reading, Usage};
     use crate::quota::Renewal;
-    use std::sync::Arc;
+    use std::sync::{Arc, LazyLock};
 
     fn use_of(owner: Owner, address: [u8; 4], rx: u64) -> Usage {
         Usage {
@@ -799,7 +824,17 @@ pub mod tests {
     }
 
     pub fn facts(model: &Model) -> Facts<'_> {
-        Facts { model, by_app: true, notice: None, metered: true, limit: None, hides_system: false }
+        static ORIGIN: LazyLock<HashMap<String, Origin>> =
+            LazyLock::new(|| [("/usr/bin/curl".to_owned(), Origin::Signed("Example Ltd".to_owned()))].into());
+        Facts {
+            model,
+            by_app: true,
+            notice: None,
+            metered: true,
+            limit: None,
+            hides_system: false,
+            origin: &ORIGIN,
+        }
     }
 
     fn ask(name: &str, arguments: Value, facts: &Facts<'_>) -> Result<Value, String> {
@@ -916,6 +951,8 @@ pub mod tests {
         assert_eq!(field(&one, "rows_found"), &1u64.into());
         assert_eq!(field(&one, "connections.0.site"), &"one.example".into());
         assert_eq!(field(&one, "apps.0.program"), &"/usr/bin/curl".into());
+        assert_eq!(field(&one, "apps.0.made_by"), &"Signed by Example Ltd".into());
+        assert_eq!(field(&one, "connections.0.readable_on_the_way"), &false.into());
         let both = answer("curl").unwrap();
         assert_eq!(field(&both, "rows_found"), &2u64.into());
         assert_eq!(field(&both, "connections.1.network"), &"Local network".into());

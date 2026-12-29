@@ -1,7 +1,9 @@
 //! Turns raw readings into rates, history and session totals.
 
+use crate::calls::{self, Calls};
 use crate::diagnosis::{Diagnosis, Strain};
 use crate::geo::{self, Country, Network, Place};
+use crate::origin;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -13,6 +15,9 @@ pub const LONGEST_SPAN: f64 = 600.0;
 
 /// Connections remembered per app. The longest idle ones are dropped first.
 const MAX_CONNECTIONS: usize = 500;
+
+/// Programs remembered per app. Few apps consist of more.
+const MAX_PROGRAMS: usize = 16;
 
 /// Site names remembered. The oldest are dropped first.
 const MAX_SITES: usize = 10_000;
@@ -204,6 +209,18 @@ pub struct Remote {
     pub address: IpAddr,
     pub port: u16,
     pub protocol: Protocol,
+}
+
+impl Remote {
+    /// Whether everybody on the way can read what is sent. Only ports of services that
+    /// never encrypt count; mail and others can begin to after they connected.
+    pub fn is_readable(&self) -> bool {
+        const HTTP: u16 = 80;
+        const TELNET: u16 = 23;
+        const MQTT: u16 = 1883;
+        let plain = matches!(self.port, HTTP | TELNET | MQTT) && self.protocol == Protocol::Tcp;
+        plain && !geo::is_local(self.address)
+    }
 }
 
 impl fmt::Display for Remote {
@@ -467,7 +484,8 @@ impl Connection {
 
 #[derive(Clone, Debug, Default)]
 pub struct AppTraffic {
-    pub path: String,
+    /// Where its programs are.
+    pub paths: Vec<String>,
     pub series: Series,
     pub connections: HashMap<Option<Remote>, Connection>,
 }
@@ -509,6 +527,19 @@ impl AppTraffic {
             let (_, limit, _) = idle.select_nth_unstable(MAX_CONNECTIONS / 10 * 9);
             let limit = (*limit).max(1);
             self.connections.retain(|_, connection| connection.idle < limit);
+        }
+    }
+
+    /// Where its first program is, to find the icon.
+    pub fn path(&self) -> &str {
+        self.paths.first().map_or("", String::as_str)
+    }
+
+    fn add_paths(&mut self, paths: Vec<String>) {
+        for path in paths {
+            if self.paths.len() < MAX_PROGRAMS && !self.paths.contains(&path) {
+                self.paths.push(path);
+            }
         }
     }
 
@@ -612,6 +643,7 @@ pub struct Model {
     pub overall: Series,
     pub apps: HashMap<AppId, AppTraffic>,
     pub diagnosis: Diagnosis,
+    pub calls: Calls,
     pub ports: Vec<OpenPort>,
     /// Seconds that the totals cover.
     pub measured: f64,
@@ -625,7 +657,8 @@ impl Model {
         let seconds = seconds.max(0.001);
         self.measured += seconds;
         let mut deltas: HashMap<AppId, HashMap<Option<Remote>, Delta>> = HashMap::new();
-        let mut paths = HashMap::new();
+        let mut paths: HashMap<AppId, Vec<String>> = HashMap::new();
+        let mut in_calls: HashMap<AppId, Traffic> = HashMap::new();
         let mut attributed = Traffic::default();
         let mut quality = Quality::default();
         self.name_sites(&reading.sites);
@@ -633,14 +666,16 @@ impl Model {
         let mut ends: HashMap<End, Traffic> = HashMap::new();
         for usage in reading.apps {
             attributed += usage.traffic;
+            let Owner { app: id, path, .. } = &*usage.owner;
+            if !path.is_empty() && !self.apps.get(id).is_some_and(|app| app.paths.contains(path)) {
+                paths.entry(id.clone()).or_default().push(path.clone());
+            }
+            if usage.remote.is_some_and(|remote| calls::carries_call(id, remote)) {
+                *in_calls.entry(id.clone()).or_default() += usage.traffic;
+            }
             let app = match deltas.get_mut(&usage.owner.app) {
                 Some(app) => app,
-                None => {
-                    if !self.apps.contains_key(&usage.owner.app) {
-                        paths.insert(usage.owner.app.clone(), usage.owner.path.clone());
-                    }
-                    deltas.entry(usage.owner.app.clone()).or_default()
-                }
+                None => deltas.entry(usage.owner.app.clone()).or_default(),
             };
             let Usage { traffic, quality: measured, route, .. } = usage;
             if !traffic.is_zero() {
@@ -670,16 +705,18 @@ impl Model {
         self.overall.push(Delta { traffic: reading.total, quality, route: None }, seconds);
         let mut strain = Strain::new(quality.sent, quality.resent);
         for (id, app) in &mut self.apps {
+            app.add_paths(paths.remove(id).unwrap_or_default());
             app.push(deltas.remove(id).unwrap_or_default(), &self.sites, seconds, &mut strain);
         }
         for (id, delta) in deltas {
             if delta.values().any(|delta| !delta.traffic.is_zero()) {
-                let path = paths.remove(&id).unwrap_or_default();
-                let mut app = AppTraffic { path, ..AppTraffic::default() };
+                let mut app = AppTraffic::default();
+                app.add_paths(paths.remove(&id).unwrap_or_default());
                 app.push(delta, &self.sites, seconds, &mut strain);
                 self.apps.insert(id, app);
             }
         }
+        self.calls.update(&in_calls, seconds);
         self.diagnosis.update(&self.overall, &self.apps, strain, seconds);
     }
 
@@ -700,6 +737,12 @@ impl Model {
     /// Forgets totals and connections. Measuring continues.
     pub fn reset(&mut self) {
         *self = Self { sites: std::mem::take(&mut self.sites), ..Self::default() };
+    }
+
+    /// Files of all programs that can be looked at.
+    pub fn programs(&self) -> impl Iterator<Item = &String> {
+        let apps = self.apps.iter();
+        apps.flat_map(|(id, app)| app.paths.iter().filter(|path| origin::is_file(id, path)))
     }
 
     /// Whether a VPN carries traffic of any app.

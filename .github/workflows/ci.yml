@@ -90,6 +90,7 @@ jobs:
           light small ar
           dark ports de
           light vpn fr
+          light call es
           EOF
       - uses: actions/upload-artifact@v7
         with:

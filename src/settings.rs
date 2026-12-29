@@ -124,6 +124,8 @@ impl Settings {
                 "vpn_app" if !value.is_empty() => {
                     this.alerts.vpn_apps.insert(value.to_owned());
                 }
+                "alert_calls" => this.alerts.calls = value == "yes",
+                "alert_new_countries" => this.alerts.new_countries = value == "yes",
                 "small_window" => this.small_window = value == "yes",
                 "answer_assistants" => this.assistants = value == "yes",
                 _ => {}
@@ -168,6 +170,8 @@ impl Settings {
         for app in &self.alerts.vpn_apps {
             add("vpn_app", &one_line(app));
         }
+        add("alert_calls", yes(self.alerts.calls));
+        add("alert_new_countries", yes(self.alerts.new_countries));
         add("small_window", yes(self.small_window));
         add("answer_assistants", yes(self.assistants));
         out
@@ -247,6 +251,8 @@ mod tests {
                 app_limits: [("Some = App".to_owned(), 5), ("b".to_owned(), 6)].into(),
                 new_ports: true,
                 vpn_apps: ["Mail = X".to_owned(), "c".to_owned()].into(),
+                calls: true,
+                new_countries: true,
             },
             small_window: true,
             assistants: true,

@@ -406,6 +406,26 @@ texts! {
     connect_assistant,
     connect_assistant_help,
     show_steps,
+
+    // Who made a program.
+    signed_by,
+    from_package,
+    not_signed,
+    not_packaged,
+    changed_since_signed,
+    script_of,
+
+    not_encrypted,
+
+    /// The app with the call, and a sentence that says why.
+    call_suffers,
+    call_fine,
+    alert_calls,
+    alert_calls_help,
+    alert_new_countries,
+    alert_new_countries_help,
+    /// An app and a country.
+    new_country,
 }
 
 #[cfg(test)]
