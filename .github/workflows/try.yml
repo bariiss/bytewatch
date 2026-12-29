@@ -1,5 +1,5 @@
 name: Try
-on: push
+on: pull_request
 permissions: { contents: read }
 jobs:
   top:
@@ -8,6 +8,26 @@ jobs:
     defaults: { run: { shell: bash } }
     steps:
       - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo build --release --locked && ./packaging/windows/console.sh target/release/bytewatch.exe target/release/bytewatch.com
       - run: pip install -q pywinpty pyte && python try.py
         env: { PYTHONIOENCODING: utf-8 }
+  comment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: { contents: read, pull-requests: write }
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && cargo build --release --locked
+      - uses: ./
+        with:
+          command: curl -sf -o /dev/null "https://speed.cloudflare.com/__down?bytes=5000000"
+          program: target/release/bytewatch
+      - uses: ./
+        continue-on-error: true
+        with:
+          command: |
+            curl -sf -o /dev/null "https://speed.cloudflare.com/__down?bytes=20000000"
+            curl -sfL -o /dev/null https://github.com/bariiss/bytewatch/releases/download/v0.6.0/bytewatch_amd64.deb
+          max-download: 10MB
+          program: target/release/bytewatch
