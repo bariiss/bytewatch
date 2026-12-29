@@ -382,7 +382,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: bariiss/bytewatch@v0.7.0
+      - uses: bariiss/bytewatch@v0.7.1
         with:
           command: npm ci
           max-download: 200MB # Optional: fail above this.

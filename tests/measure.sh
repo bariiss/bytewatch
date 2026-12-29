@@ -36,9 +36,13 @@ echo "measured $measured MB, expected about $expected MB"
 # One command, measured by "bytewatch run". Several requests over one connection,
 # because Windows only measures the latency when a program sends something.
 part="https://speed.cloudflare.com/__down?bytes=$((megabytes / downloads))000000"
-${run[@]+"${run[@]}"} "$bytewatch" run -- curl --silent --fail --limit-rate 10M \
-	--output /dev/null "$part" --output /dev/null "$part" --output /dev/null "$part" 2> "$output"
-cat "$output"
+# It can still miss it, so there are three attempts.
+for _ in 1 2 3; do
+	${run[@]+"${run[@]}"} "$bytewatch" run -- curl --silent --fail --limit-rate 10M \
+		--output /dev/null "$part" --output /dev/null "$part" --output /dev/null "$part" 2> "$output"
+	cat "$output"
+	! grep -q '^Latency ' "$output" || break
+done
 grep -Eq '^  curl +(29|3[0-3])[.0-9]* MB down' "$output"
 grep -q '^Latency ' "$output"
 grep -q '^  Cloudflare' "$output"

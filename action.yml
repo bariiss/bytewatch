@@ -1,4 +1,4 @@
-name: Bytewatch
+name: Bytewatch network usage
 description: Measures how much of the network a command uses, and tells a pull request what changed.
 author: Baris Dogu
 branding:

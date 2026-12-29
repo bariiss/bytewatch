@@ -47,6 +47,11 @@ if [ "$RUNNER_OS" = Linux ]; then
 	[ "$(id -u)" = 0 ] || sudo=(sudo -n)
 	${sudo[@]+"${sudo[@]}"} setcap cap_net_raw,cap_dac_read_search,cap_sys_ptrace+ep "$program" ||
 		echo "::warning::Bytewatch could not get the rights to see all traffic."
+	# In a container that may not have these rights, the program does not start with them.
+	if ! "$program" --version > /dev/null 2>&1; then
+		${sudo[@]+"${sudo[@]}"} setcap -r "$program"
+		echo "::warning::This container does not let Bytewatch see all traffic. Start it with the options --cap-add NET_RAW --cap-add SYS_PTRACE --cap-add DAC_READ_SEARCH."
+	fi
 fi
 "$program" --version
 
