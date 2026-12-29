@@ -62,6 +62,10 @@ jobs:
       # The Rust of the runner can be too old to read our Cargo.toml.
       - run: rustup toolchain install stable --profile minimal --component rust-src --target ${{ matrix.target }}
       - run: rustup default stable && cargo metadata --format-version 1 --no-deps > /dev/null
+      - name: Show what the scanner asks cargo
+        run: |
+          printf '#!/bin/bash\n{ echo "ARGS $*"; env | grep -E "^(RUST|CARGO)"; } >> /tmp/cargo.log\n%s "$@" 2> >(tee -a /tmp/cargo.log >&2)\nc=$?; sleep 0.2; echo "EXIT $c" >> /tmp/cargo.log; exit $c\n' "$(command -v cargo)" > /tmp/cargo
+          chmod +x /tmp/cargo && echo "CARGO=/tmp/cargo" >> "$GITHUB_ENV"
       - uses: github/codeql-action/init@v4
         with:
           languages: rust
@@ -72,3 +76,5 @@ jobs:
       - uses: github/codeql-action/analyze@v4
         with:
           category: /language:rust/${{ matrix.system }}
+      - if: always()
+        run: cat /tmp/cargo.log
