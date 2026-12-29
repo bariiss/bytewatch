@@ -98,6 +98,11 @@ impl Layout {
         Rect::new(x, self.toolbar_y - TAB_HEIGHT / 2.0, self.tab_width, TAB_HEIGHT)
     }
 
+    /// The first row. On macOS, the invisible title bar lies on top of it.
+    pub fn title_bar(&self) -> Rect {
+        Rect::new(0.0, 0.0, self.width, 2.0 * TOOLBAR_Y)
+    }
+
     /// Ends the settings.
     pub fn done_button(&self, width: f32) -> Rect {
         Rect::new(self.width - 12.0 - self.after - width, self.toolbar_y - 14.0, width, 28.0)

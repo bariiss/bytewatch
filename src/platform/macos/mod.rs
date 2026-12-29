@@ -648,6 +648,8 @@ fn view_class() -> Id {
         add(c"openWebsite:", open_website as *const c_void, c"v@:@");
         add(c"drawRect:", draw as *const c_void, c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}");
         add(c"viewDidChangeEffectiveAppearance", appearance_changed as *const c_void, c"v@:");
+        // The invisible title bar would keep the clicks on our first row to itself.
+        add(c"mouseDownCanMoveWindow", always_no as *const c_void, c"c@:");
         add(c"mouseDown:", mouse_down as *const c_void, c"v@:@");
         add(c"mouseMoved:", mouse_moved as *const c_void, c"v@:@");
         add(c"mouseDragged:", mouse_moved as *const c_void, c"v@:@");
@@ -663,6 +665,10 @@ fn view_class() -> Id {
 
 extern "C" fn always_yes(_: Id, _: Sel) -> i8 {
     1
+}
+
+extern "C" fn always_no(_: Id, _: Sel) -> i8 {
+    0
 }
 
 /// Runs on the main thread after each measurement.
@@ -802,7 +808,10 @@ fn dispatch(view: Id, event: Event) {
     let response = app().as_mut().map_or(Response::Nothing, |app| app.handle(event));
     match response {
         Response::Nothing => {}
-        Response::MoveWindow => move_window(),
+        Response::MoveWindow => {
+            redraw(view);
+            move_window();
+        }
         Response::OpenWebsite => open_website(view, null(), null_mut()),
         Response::Redraw | Response::RequestAccess => redraw(view),
         Response::SettingsChanged => apply_settings(),
@@ -811,11 +820,34 @@ fn dispatch(view: Id, event: Event) {
 
 /// Lets the pointer that was just pressed drag the window.
 fn move_window() {
+    const LEFT_PRESSED: usize = 1;
     let Some(objects) = OBJECTS.get() else { return };
-    // SAFETY: called on the main thread while a mouse event is handled.
+    // SAFETY: called on the main thread with live objects.
     unsafe {
         let event = send!(shared_application(), c"currentEvent"; Id);
+        if event.is_null() || send!(event, c"type"; usize) != LEFT_PRESSED {
+            return;
+        }
+        if send!(event, c"clickCount"; isize) == 2 && !SMALL.load(Ordering::Relaxed) {
+            return double_click(objects.window);
+        }
         send!(objects.window, c"performWindowDragWithEvent:", event => Id; ());
+    }
+}
+
+/// What the user chose in the system settings for a double click on a title bar.
+fn double_click(window: Id) {
+    // SAFETY: called on the main thread; a missing preference is null, and
+    // every message to null returns zero.
+    unsafe {
+        let preferences = send!(class(c"NSUserDefaults"), c"standardUserDefaults"; Id);
+        let choice = send!(preferences, c"stringForKey:", string("AppleActionOnDoubleClick") => Id; Id);
+        let is = |name: &str| send!(choice, c"isEqualToString:", string(name) => Id; i8) != 0;
+        if is("Minimize") {
+            send!(window, c"performMiniaturize:", null_mut() => Id; ());
+        } else if !is("None") {
+            send!(window, c"performZoom:", null_mut() => Id; ());
+        }
     }
 }
 

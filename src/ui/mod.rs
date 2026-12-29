@@ -130,7 +130,7 @@ pub enum Key {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Response {
     Nothing,
-    /// The user pressed a place that moves the window.
+    /// The user pressed a place that moves the window. Draw it again too.
     MoveWindow,
     Redraw,
     /// The user pressed the notice button (see `Notice::action`).
@@ -472,7 +472,30 @@ impl App {
     }
 
     pub fn handle(&mut self, event: Event) -> Response {
-        let event = match event {
+        let event = self.place(event);
+        let moves = matches!(event, Event::Click(x, y) if self.is_title_bar((x, y)));
+        let response = self.handle_placed(event);
+        if moves && response <= Response::Redraw { Response::MoveWindow } else { response }
+    }
+
+    /// Whether a click there moves the window. Only macOS needs that from us, where
+    /// our first row is in the title bar.
+    fn is_title_bar(&self, at: (f32, f32)) -> bool {
+        if !cfg!(target_os = "macos") || self.is_small() || self.about {
+            return false;
+        }
+        let layout = self.layout();
+        let is_control = if self.page.is_some() {
+            layout.done_button(self.button_width(self.texts().done)).contains(at)
+        } else {
+            layout.search.contains(at) || (0..View::ALL.len()).any(|index| layout.tab(index).contains(at))
+        };
+        layout.title_bar().contains(at) && !is_control
+    }
+
+    /// Turns positions in the window into positions in the layout.
+    fn place(&self, event: Event) -> Event {
+        match event {
             Event::PointerMoved(x, y) => {
                 let (x, y) = self.locate(x, y);
                 Event::PointerMoved(x, y)
@@ -483,7 +506,10 @@ impl App {
             }
             Event::Scroll(by) => Event::Scroll(by / self.zoom),
             other => other,
-        };
+        }
+    }
+
+    fn handle_placed(&mut self, event: Event) -> Response {
         if self.is_small() {
             return self.handle_small(event);
         }
@@ -561,7 +587,7 @@ impl App {
             Event::Key(_) => {
                 // Other keys do what they always do, after the limit is taken over.
                 let finished = self.finish_typed_limit();
-                return Some(self.handle(event).max(finished));
+                return Some(self.handle_placed(event).max(finished));
             }
             _ => return None,
         }
@@ -1613,6 +1639,24 @@ mod tests {
         app.show_small(true);
         app.show_about();
         assert!(!app.is_small() && app.about);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn free_space_in_the_title_bar_moves_the_window() {
+        let mut app = app(&["a"]);
+        let free = Event::Click(300.0, 20.0);
+        assert_eq!(app.handle(free), Response::MoveWindow);
+        let (tab, search) = (app.layout().tab(1), app.layout().search);
+        assert_eq!(click(&mut app, tab), Response::Redraw);
+        assert_eq!(app.view, View::Quality);
+        assert_eq!(click(&mut app, search), Response::Redraw);
+        assert_eq!((app.handle(free), app.searching), (Response::MoveWindow, false));
+        app.show_settings();
+        assert_eq!(app.handle(free), Response::MoveWindow);
+        let done = app.layout().done_button(app.button_width(ENGLISH.done));
+        click(&mut app, done);
+        assert!(app.page.is_none());
     }
 
     #[test]
