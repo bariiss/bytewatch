@@ -47,6 +47,8 @@ const CLASS_NAME: &str = "BytewatchWindow";
 const SHOW_NORMAL: i32 = 1;
 const HIDE: i32 = 0;
 const SWP_NOZORDER: u32 = 0x0004;
+/// Title bar, edges and buttons.
+const OVERLAPPED_WINDOW: u32 = 0x00cf_0000;
 
 type WindowProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
 
@@ -201,6 +203,11 @@ unsafe extern "system" {
     fn DestroyWindow(window: Handle) -> i32;
     fn ShowWindow(window: Handle, command: i32) -> i32;
     fn SetWindowPos(window: Handle, after: Handle, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
+    fn GetWindowRect(window: Handle, rect: *mut Rect) -> i32;
+    fn GetWindowLongW(window: Handle, index: i32) -> u32;
+    fn SetWindowLongW(window: Handle, index: i32, value: u32) -> u32;
+    fn IsZoomed(window: Handle) -> i32;
+    fn ReleaseCapture() -> i32;
     fn GetDpiForWindow(window: Handle) -> u32;
     fn AdjustWindowRectExForDpi(rect: *mut Rect, style: u32, menu: i32, extended: u32, dpi: u32) -> i32;
     fn GetClientRect(window: Handle, rect: *mut Rect) -> i32;
@@ -446,7 +453,6 @@ pub fn open_at_login(on: Option<bool>) -> Option<bool> {
 pub fn run(state: App, hidden: bool) -> Result<(), String> {
     const PER_MONITOR_AWARE_V2: isize = -4;
     const ARROW: usize = 32512;
-    const OVERLAPPED_WINDOW: u32 = 0x00cf_0000;
     const DEFAULT_POSITION: i32 = i32::MIN;
 
     let (class_name, title) = (wide(CLASS_NAME), wide(TITLE));
@@ -509,6 +515,7 @@ pub fn run(state: App, hidden: bool) -> Result<(), String> {
             ChangeWindowMessageFilterEx(window, message, ALLOW, null_mut());
         }
         place(window, size);
+        change_window(window);
         if !hidden || !HAS_ICON.load(Ordering::Relaxed) {
             ShowWindow(window, SHOW_NORMAL);
         }
@@ -516,10 +523,8 @@ pub fn run(state: App, hidden: bool) -> Result<(), String> {
 
     let address = window as usize;
     collect::spawn(pace, move |update| {
-        let warning = app().as_mut().and_then(|app| app.update(update));
-        if let Some(warning) = warning {
-            notify(address as Handle, &warning);
-        }
+        let messages = app().as_mut().map(|app| app.update(update));
+        messages.iter().flatten().for_each(|message| notify(address as Handle, message));
         // SAFETY: posting to a window that is already gone fails harmlessly.
         unsafe { PostMessageW(address as Handle, WM_MEASURED, 0, 0) };
     });
@@ -534,6 +539,84 @@ pub fn run(state: App, hidden: bool) -> Result<(), String> {
     }
     collect::shutdown();
     Ok(())
+}
+
+/// Windows does not tell, and drops the messages.
+pub fn notifications_off() -> bool {
+    false
+}
+
+/// Whether the window is the small one right now.
+static SMALL: AtomicBool = AtomicBool::new(false);
+/// Where the full and the small window were last.
+static PLACES: Mutex<[Option<Rect>; 2]> = Mutex::new([None; 2]);
+
+/// Turns the window into the full or the small one, whichever the user wants.
+fn change_window(window: Handle) {
+    const STYLE: i32 = -16;
+    /// A window without title bar and edges.
+    const POPUP: u32 = 0x8000_0000;
+    const VISIBLE: u32 = 0x1000_0000;
+    const RESTORE: i32 = 9;
+    const TOPMOST: isize = -1;
+    const NOT_TOPMOST: isize = -2;
+    const FRAME_CHANGED: u32 = 0x0020;
+    const NOT_ACTIVE: u32 = 0x0010;
+    const CORNERS: u32 = 33;
+    const ROUND: i32 = 2;
+    let Some((small, size)) = app().as_ref().map(|app| (app.is_small(), app.small_size())) else { return };
+    if SMALL.swap(small, Ordering::Relaxed) == small {
+        return;
+    }
+    let mut place = Rect::default();
+    // SAFETY: `window` is valid, all pointers refer to live local values, and no
+    // lock is held while Windows calls the window procedure.
+    unsafe {
+        if IsZoomed(window) != 0 {
+            ShowWindow(window, RESTORE);
+        }
+        GetWindowRect(window, &mut place);
+        let known = {
+            let mut places = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
+            places[usize::from(!small)] = Some(place);
+            places[usize::from(small)]
+        };
+        let scale = scale(window);
+        let small_size = Point { x: (size.0 * scale).round() as i32, y: (size.1 * scale).round() as i32 };
+        let place = match known {
+            // The text size may be different now.
+            Some(known) if small => {
+                Rect { right: known.left + small_size.x, bottom: known.top + small_size.y, ..known }
+            }
+            Some(known) => known,
+            // The upper right corner of the full window, where the pointer often is.
+            None if small => {
+                Rect { left: place.right - small_size.x, bottom: place.top + small_size.y, ..place }
+            }
+            None => {
+                let size = outer_size(window, DEFAULT_SIZE);
+                Rect { right: place.left + size.x, bottom: place.top + size.y, ..place }
+            }
+        };
+        let style = if small { POPUP } else { OVERLAPPED_WINDOW };
+        SetWindowLongW(window, STYLE, style | GetWindowLongW(window, STYLE) & VISIBLE);
+        let after = if small { TOPMOST } else { NOT_TOPMOST } as Handle;
+        let (width, height) = (place.right - place.left, place.bottom - place.top);
+        SetWindowPos(window, after, place.left, place.top, width, height, FRAME_CHANGED | NOT_ACTIVE);
+        let corners = if small { ROUND } else { 0 };
+        DwmSetWindowAttribute(window, CORNERS, (&raw const corners).cast(), 4);
+    }
+}
+
+/// Lets the pointer that was just pressed drag the window.
+fn move_window(window: Handle) {
+    const TITLE_PRESSED: u32 = 0x00a1;
+    const TITLE_BAR: usize = 2;
+    // SAFETY: called on the thread that owns the window, without holding a lock.
+    unsafe {
+        ReleaseCapture();
+        SendMessageW(window, TITLE_PRESSED, TITLE_BAR, 0);
+    }
 }
 
 /// Keeps Ctrl+C from ending this program. Programs started later are unaffected.
@@ -720,6 +803,7 @@ fn clipboard_text(window: Handle) -> String {
 }
 
 fn show_window(window: Handle) {
+    change_window(window);
     // SAFETY: `window` is valid.
     unsafe {
         ShowWindow(window, SHOW_NORMAL);
@@ -738,6 +822,7 @@ fn show_menu(window: Handle) {
     const WEBSITE: usize = 3;
     const QUIT: usize = 4;
     const SETTINGS: usize = 5;
+    const SMALL_WINDOW: usize = 6;
     const MIRRORED: u32 = 0x8000;
 
     let state =
@@ -754,6 +839,7 @@ fn show_menu(window: Handle) {
     items.extend([
         (SEPARATOR, 0, String::new()),
         (0, OPEN, fill(texts.open, &[TITLE])),
+        (0, SMALL_WINDOW, texts.small_window.into()),
         (0, SETTINGS, format!("{}…", texts.settings)),
         (0, ABOUT, fill(texts.about, &[TITLE])),
         (0, WEBSITE, fill(texts.on_github, &[TITLE])),
@@ -777,7 +863,13 @@ fn show_menu(window: Handle) {
         chosen
     };
     match usize::try_from(chosen).unwrap_or(0) {
-        OPEN => show_window(window),
+        choice @ (OPEN | SMALL_WINDOW) => {
+            if let Some(app) = app().as_mut() {
+                app.show_small(choice == SMALL_WINDOW);
+            }
+            show_window(window);
+            redraw(window);
+        }
         ABOUT => {
             if let Some(app) = app().as_mut() {
                 app.show_about();
@@ -972,7 +1064,6 @@ struct MonitorInfo {
 
 /// Window size, including borders, whose content has the given logical size.
 fn outer_size(window: Handle, (width, height): (f32, f32)) -> Point {
-    const OVERLAPPED_WINDOW: u32 = 0x00cf_0000;
     let scale = scale(window);
     let mut rect = Rect { right: (width * scale) as i32, bottom: (height * scale) as i32, ..Rect::default() };
     // SAFETY: `rect` is a valid in-out parameter.
@@ -1014,12 +1105,14 @@ fn dispatch(window: Handle, event: Event) {
     let response = app().as_mut().map_or(Response::Nothing, |app| app.handle(event));
     match response {
         Response::Nothing => {}
+        Response::MoveWindow => move_window(window),
         Response::Redraw => redraw(window),
         Response::RequestAccess => restart_as_administrator(window),
         Response::OpenWebsite => open_website(window),
         Response::SettingsChanged => {
             apply_title_bar_theme(window);
             update_notification_icon(window);
+            change_window(window);
             redraw(window);
         }
     }
@@ -1102,12 +1195,15 @@ unsafe extern "system" fn window_procedure(
         }
         WM_KEYDOWN => {
             const COMMA: usize = 0xbc;
+            const T: usize = 0x54;
             const CONTROL: i32 = 0x11;
             let key = match wparam {
                 0x26 => Key::Up,
                 0x28 => Key::Down,
                 // SAFETY: no pointers involved.
                 COMMA if unsafe { GetKeyState(CONTROL) } < 0 => Key::Settings,
+                // SAFETY: as above.
+                T if unsafe { GetKeyState(CONTROL) } < 0 => Key::Small,
                 _ => return 0,
             };
             dispatch(window, Event::Key(key));
@@ -1133,7 +1229,7 @@ unsafe extern "system" fn window_procedure(
             };
             dispatch(window, event);
         }
-        WM_GETMINMAXINFO => {
+        WM_GETMINMAXINFO if !SMALL.load(Ordering::Relaxed) => {
             // SAFETY: for this message `lparam` points to a MINMAXINFO.
             unsafe { (*(lparam as *mut MinMaxInfo)).min_track = outer_size(window, MIN_SIZE) };
         }

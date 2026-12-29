@@ -38,6 +38,7 @@ pub fn host() -> Host {
         folder: Folder(os::settings_folder()),
         languages: os::languages(),
         open_at_login: os::open_at_login,
+        notifications_off: os::notifications_off,
         has_status_item: cfg!(any(target_os = "macos", windows)),
     }
 }

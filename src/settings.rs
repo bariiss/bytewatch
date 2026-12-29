@@ -3,6 +3,7 @@
 //! Both files are plain text with one `name = value` per line. Unknown names and
 //! bad values are skipped, so files of older and newer versions work too.
 
+use crate::alerts::Rules;
 use crate::i18n::Language;
 use crate::quota::{Limit, Renewal};
 use std::path::{Path, PathBuf};
@@ -12,6 +13,8 @@ use std::{fs, io};
 pub const INTERVALS: [u32; 4] = [500, 1000, 2000, 5000];
 /// Minutes that the chart covers.
 pub const SPANS: [u32; 4] = [1, 2, 5, 10];
+/// Bytes within an hour that are worth an alert.
+pub const HEAVY_USE: [u64; 4] = [500_000_000, 1_000_000_000, 2_000_000_000, 5_000_000_000];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Appearance {
@@ -53,6 +56,9 @@ pub struct Settings {
     /// Whether to ask the DNS server for the names of addresses.
     pub site_names: bool,
     pub limit: Option<Limit>,
+    pub alerts: Rules,
+    /// Whether the window is the small one that stays on top.
+    pub small_window: bool,
 }
 
 pub const TEXT_SIZES: [u32; 3] = [100, 115, 130];
@@ -70,6 +76,8 @@ impl Default for Settings {
             bits: false,
             site_names: false,
             limit: None,
+            alerts: Rules::default(),
+            small_window: false,
         }
     }
 }
@@ -97,6 +105,19 @@ impl Settings {
                 "look_up_site_names" => this.site_names = value == "yes",
                 "limit_bytes" => limit.bytes = value.parse().unwrap_or(0),
                 "limit_renews" => limit.renewal = Renewal::read(value).unwrap_or(limit.renewal),
+                "alert_new_apps" => this.alerts.new_apps = value == "yes",
+                "alert_long_uploads" => this.alerts.long_uploads = value == "yes",
+                "alert_heavy_use" => {
+                    this.alerts.heavy_use = value.parse().ok().filter(|bytes| HEAVY_USE.contains(bytes));
+                }
+                "app_limit" => {
+                    if let Some((bytes, app)) = value.split_once(' ')
+                        && let Some(bytes) = bytes.parse().ok().filter(|bytes| *bytes > 0)
+                    {
+                        this.alerts.app_limits.insert(app.to_owned(), bytes);
+                    }
+                }
+                "small_window" => this.small_window = value == "yes",
                 _ => {}
             }
         }
@@ -125,6 +146,16 @@ impl Settings {
             add("limit_bytes", &limit.bytes.to_string());
             add("limit_renews", &limit.renewal.write());
         }
+        add("alert_new_apps", yes(self.alerts.new_apps));
+        add("alert_long_uploads", yes(self.alerts.long_uploads));
+        if let Some(bytes) = self.alerts.heavy_use {
+            add("alert_heavy_use", &bytes.to_string());
+        }
+        for (app, bytes) in &self.alerts.app_limits {
+            let app: String = app.chars().filter(|c| !c.is_control()).collect();
+            add("app_limit", &format!("{bytes} {app}"));
+        }
+        add("small_window", yes(self.small_window));
         out
     }
 }
@@ -142,6 +173,7 @@ pub struct Folder(pub Option<PathBuf>);
 impl Folder {
     pub const SETTINGS: &str = "settings.txt";
     pub const USAGE: &str = "usage.txt";
+    pub const ALERTS: &str = "alerts.txt";
 
     /// Content of a file, empty if there is none.
     pub fn load(&self, name: &str) -> String {
@@ -192,6 +224,13 @@ mod tests {
             bits: true,
             site_names: true,
             limit: Some(Limit { bytes: 5_000_000_000, renewal: Renewal::Monthly(31) }),
+            alerts: Rules {
+                new_apps: true,
+                long_uploads: true,
+                heavy_use: Some(HEAVY_USE[1]),
+                app_limits: [("Some = App".to_owned(), 5), ("b".to_owned(), 6)].into(),
+            },
+            small_window: true,
         };
         assert_eq!(Settings::read(&settings.write()), settings);
         assert_eq!(Settings::read(&Settings::default().write()), Settings::default());
@@ -200,7 +239,7 @@ mod tests {
     #[test]
     fn bad_files_fall_back_to_the_defaults() {
         assert_eq!(Settings::read(""), Settings::default());
-        let text = "interval_ms = 1\nchart_minutes = x\nlanguage = xx\nfuture = 1\nlimit_bytes = -5\n\0=\0";
+        let text = "interval_ms = 1\nchart_minutes = x\nlanguage = xx\nfuture = 1\nlimit_bytes = -5\nalert_heavy_use = 7\napp_limit = 0 a\n\0=\0";
         assert_eq!(Settings::read(text), Settings::default());
     }
 

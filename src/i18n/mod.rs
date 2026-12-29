@@ -325,6 +325,37 @@ texts! {
     limit_reached,
     reset_totals,
     restore_defaults,
+
+    alerts,
+    alert_new_apps,
+    alert_new_apps_help,
+    alert_long_uploads,
+    alert_long_uploads_help,
+    alert_heavy_use,
+    off,
+    app_limits,
+    app_limits_help,
+    notifications_off,
+    set_daily_limit,
+    /// Amount used and the limit.
+    used_today,
+
+    // An app, and an amount of data.
+    new_app,
+    long_upload,
+    heavy_use,
+    app_limit_reached,
+
+    small_window,
+
+    // What slows the connection down. An app, the latency before and now.
+    nothing_slow,
+    app_fills_upload,
+    app_fills_download,
+    upload_full,
+    download_full,
+    slow_elsewhere,
+    data_lost,
 }
 
 #[cfg(test)]

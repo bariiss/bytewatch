@@ -151,6 +151,28 @@ impl Connection {
         Ok((window, gc))
     }
 
+    /// Changes some of x, y, width and height.
+    pub fn configure(&mut self, window: u32, values: [Option<i32>; 4]) -> io::Result<()> {
+        let mask = values.iter().enumerate().map(|(bit, value)| u16::from(value.is_some()) << bit).sum();
+        let request = Request::new(12, 0).u32(window).u16(mask).u16(0);
+        self.send(values.into_iter().flatten().fold(request, |r, v| r.u32(v.cast_unsigned())))?;
+        self.writer.flush()
+    }
+
+    /// Asks the window manager for something.
+    pub fn ask_manager(&mut self, window: u32, kind: u32, data: [u32; 5]) -> io::Result<()> {
+        const SUBSTRUCTURE: u32 = 1 << 19 | 1 << 20;
+        let request = Request::new(25, 0).u32(self.setup.root).u32(SUBSTRUCTURE);
+        let request = request.bytes(&[33, 32, 0, 0]).u32(window).u32(kind);
+        self.send(data.into_iter().fold(request, Request::u32))?;
+        self.writer.flush()
+    }
+
+    /// Gives up the pointer that a pressed button tied to our window.
+    pub fn release_pointer(&mut self) -> io::Result<()> {
+        self.send(Request::new(27, 0).u32(0))
+    }
+
     pub fn map_window(&mut self, window: u32) -> io::Result<()> {
         self.send(Request::new(8, 0).u32(window))?;
         self.writer.flush()

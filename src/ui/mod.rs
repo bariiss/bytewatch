@@ -7,24 +7,27 @@ mod host;
 pub mod icon;
 mod layout;
 mod lookup;
+mod notes;
 mod page;
 mod search;
+mod small;
 mod theme;
 mod view;
 
 pub use host::Host;
 pub use layout::MIN_SIZE;
 
+use crate::alerts::{Alert, Rules, Watcher};
 use crate::collect::{Notice, Pace, Update};
 use crate::geo;
 use crate::gfx::{Canvas, Color, Font, Image, Rect};
 use crate::i18n::{Language, Texts, fill};
-use crate::model::{AppId, AppTraffic, Connection, Model, Rate, Remote, SortBy};
+use crate::model::{AppId, AppTraffic, Connection, Model, Rate, Remote, SortBy, UNATTRIBUTED};
 use crate::quota::{Level, Limit, Meter, Renewal};
 use crate::settings::{Appearance, Folder, Settings};
 use crate::units::Format;
 use icon::Status;
-use layout::{CONNECTION_ROW, Layout, ROW};
+use layout::{CONNECTION_ROW, Layout, MARGIN, ROW};
 use lookup::Lookup;
 use page::{Action, Amount, Page, State};
 use search::{Match, Search};
@@ -42,6 +45,8 @@ pub const DEFAULT_SIZE: (f32, f32) = (880.0, 720.0);
 const LONGEST_QUERY: usize = 100;
 /// Longer than any amount of data.
 const LONGEST_AMOUNT: usize = 12;
+/// Alerts that wait to be closed. The oldest are dropped first.
+const MOST_ALERTS: usize = 20;
 /// Seconds between two times that the used data is stored.
 const SAVE_EVERY: f64 = 30.0;
 /// A common size of small data plans, as a start.
@@ -117,18 +122,23 @@ pub enum Key {
     Find,
     /// The system's shortcut for the settings.
     Settings,
+    /// Switches between the full and the small window.
+    Small,
 }
 
 /// Later ones include what the earlier ones ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Response {
     Nothing,
+    /// The user pressed a place that moves the window.
+    MoveWindow,
     Redraw,
     /// The user pressed the notice button (see `Notice::action`).
     RequestAccess,
     /// The user wants to see `WEBSITE`.
     OpenWebsite,
-    /// Language, colors or the menu bar item may be different now.
+    /// Language, colors, the menu bar item or the kind of window may be
+    /// different now.
     SettingsChanged,
 }
 
@@ -145,6 +155,17 @@ impl Icons {
         }
         self.known[path].as_ref()
     }
+}
+
+/// Where a click on some part of the window leads.
+#[derive(Clone, Debug, PartialEq)]
+enum Link {
+    Settings,
+    App(AppId),
+    /// To the field for the daily limit of the app that is shown.
+    AppLimit,
+    Alert,
+    CloseAlert,
 }
 
 /// The settings while they are open.
@@ -168,13 +189,16 @@ pub struct App {
     languages: Vec<Language>,
     /// Use of the data limit, if there is one.
     meter: Option<Meter>,
+    watcher: Watcher,
+    /// What the user has not closed yet, the newest last.
+    alerts: Vec<Alert>,
     /// Seconds since the used data was stored.
     unsaved: f64,
     /// Runs only while the user wants site names.
     lookup: Option<Lookup>,
     page: Option<OpenPage>,
-    /// Areas of the last frame that open the settings.
-    links: Vec<Rect>,
+    /// Areas of the last frame that lead somewhere.
+    links: Vec<(Rect, Link)>,
     /// How much larger than usual everything is.
     zoom: f32,
     icons: Icons,
@@ -193,6 +217,8 @@ pub struct App {
     connection_query: String,
     /// Whether the search field has the keyboard.
     searching: bool,
+    /// Daily limit of the shown app while it is being typed.
+    typed_limit: Option<String>,
     scroll: f32,
     pointer: Option<(f32, f32)>,
     size: (f32, f32),
@@ -214,6 +240,7 @@ impl App {
         let now = (host.now)();
         let stored = Meter::read(&host.folder.load(Folder::USAGE));
         let meter = settings.limit.map(|_| stored.unwrap_or_else(|| Meter::new(now)));
+        let watcher = Watcher::read(&host.folder.load(Folder::ALERTS));
         let mut this = Self {
             canvas,
             icons: Icons { load: host.icon, known: HashMap::new() },
@@ -224,6 +251,8 @@ impl App {
             system_language,
             languages,
             meter,
+            watcher,
+            alerts: Vec::new(),
             unsaved: 0.0,
             lookup: None,
             page: None,
@@ -240,6 +269,7 @@ impl App {
             app_query: String::new(),
             connection_query: String::new(),
             searching: false,
+            typed_limit: None,
             scroll: 0.0,
             pointer: None,
             size: DEFAULT_SIZE,
@@ -248,16 +278,23 @@ impl App {
         this
     }
 
-    /// Adds a measurement. Returns a warning when the data limit gets close.
-    pub fn update(&mut self, update: Update) -> Option<String> {
-        let mut warning = None;
+    /// Adds a measurement. Returns what the user should be told right away.
+    pub fn update(&mut self, update: Update) -> Vec<String> {
+        let mut messages = Vec::new();
+        let now = (self.host.now)();
+        self.unsaved += update.seconds;
         if let (Some(meter), Some(limit)) = (&mut self.meter, self.settings.limit) {
-            let news = meter.record(&update.reading, limit, (self.host.now)(), &self.host.boot);
-            self.unsaved += update.seconds;
-            if self.unsaved >= SAVE_EVERY || news.is_some() {
-                self.save_usage();
-            }
-            warning = news.and_then(|level| self.limit_text(level));
+            let news = meter.record(&update.reading, limit, now, &self.host.boot);
+            messages.extend(news.and_then(|level| self.limit_text(level)));
+        }
+        let rules = &self.settings.alerts;
+        let alerts = self.watcher.record(&update.reading, update.seconds, rules, now);
+        messages.extend(alerts.iter().map(|alert| notes::alert_text(alert, self.texts(), &self.units())));
+        self.alerts.extend(alerts);
+        self.alerts.drain(..self.alerts.len().saturating_sub(MOST_ALERTS));
+        let counting = self.meter.is_some() || !self.settings.alerts.app_limits.is_empty();
+        if self.watcher.take_changed() || !messages.is_empty() || (counting && self.unsaved >= SAVE_EVERY) {
+            self.save_usage();
         }
         self.live.apply(update.reading, update.seconds);
         self.notice = update.notice;
@@ -268,7 +305,7 @@ impl App {
                 frozen.name_sites(&found);
             }
         }
-        warning
+        messages
     }
 
     fn save_usage(&mut self) {
@@ -277,6 +314,14 @@ impl App {
             && let Err(error) = self.host.folder.save(Folder::USAGE, &meter.write())
         {
             eprintln!("bytewatch: cannot store the used data: {error}");
+        }
+        match self.watcher.write(&self.settings.alerts) {
+            Some(text) => {
+                if let Err(error) = self.host.folder.save(Folder::ALERTS, &text) {
+                    eprintln!("bytewatch: cannot store the alerts: {error}");
+                }
+            }
+            None => self.host.folder.delete(Folder::ALERTS),
         }
     }
 
@@ -318,6 +363,34 @@ impl App {
         self.pace.clone()
     }
 
+    /// Whether anything can happen that the user wants to be told about.
+    pub fn wants_notifications(&self) -> bool {
+        self.settings.limit.is_some() || self.settings.alerts.any()
+    }
+
+    /// Whether the window is the small one that stays on top.
+    pub fn is_small(&self) -> bool {
+        self.settings.small_window
+    }
+
+    /// Size of the small window in logical points.
+    pub fn small_size(&self) -> (f32, f32) {
+        let zoom = self.settings.text_size as f32 / 100.0;
+        (small::SIZE.0 * zoom, small::SIZE.1 * zoom)
+    }
+
+    /// Chooses the kind of window. The system has to follow.
+    pub fn show_small(&mut self, small: bool) -> Response {
+        if self.settings.small_window == small {
+            return Response::Redraw;
+        }
+        self.settings.small_window = small;
+        self.page = None;
+        self.about = false;
+        self.pointer = None;
+        self.change_settings()
+    }
+
     /// Whether to go on after the window was closed.
     pub fn keeps_running(&self) -> bool {
         self.host.has_status_item && self.settings.keep_running
@@ -353,6 +426,10 @@ impl App {
             }
             _ => {}
         }
+        self.watcher.follow(&self.settings.alerts, (self.host.now)());
+        if self.watcher.take_changed() {
+            self.save_usage();
+        }
     }
 
     fn model(&self) -> &Model {
@@ -363,7 +440,23 @@ impl App {
         let texts = self.texts();
         let widths = View::ALL.map(|view| self.canvas.text_width(view.name(texts), 12.5) + 28.0);
         let tab_width = widths.into_iter().fold(78.0, f32::max);
-        Layout::new(self.size, tab_width, self.is_rtl(), self.zoom)
+        let finding = notes::finding_height(self.finding_lines().len());
+        Layout::new(self.size, tab_width, finding, self.is_rtl(), self.zoom)
+    }
+
+    /// Why the connection is slow, for the quality view.
+    fn finding_lines(&self) -> Vec<String> {
+        if self.view != View::Quality {
+            return Vec::new();
+        }
+        let text = notes::finding_text(self.model().diagnosis.finding(), self.texts(), &self.units());
+        let room = self.size.0 - 2.0 * MARGIN - notes::FINDING_PADDING;
+        let mut lines = self.canvas.wrap(&text, notes::FINDING_TEXT, room);
+        if lines.len() > 2 {
+            let rest = lines.split_off(1).join(" ");
+            lines.push(self.canvas.elide(&rest, notes::FINDING_TEXT, room));
+        }
+        lines
     }
 
     /// From a place in the window to one in the layout.
@@ -385,8 +478,16 @@ impl App {
             Event::Scroll(by) => Event::Scroll(by / self.zoom),
             other => other,
         };
+        if self.is_small() {
+            return self.handle_small(event);
+        }
         if self.page.is_some() && !self.about {
             return self.handle_page(event);
+        }
+        if self.typed_limit.is_some()
+            && let Some(response) = self.handle_typed_limit(event)
+        {
+            return response;
         }
         match event {
             Event::PointerMoved(x, y) => self.pointer = Some((x, y)),
@@ -413,7 +514,8 @@ impl App {
                 self.about = false;
                 self.searching = true;
             }
-            Event::Key(Key::Settings) => self.show_settings(),
+            Event::Key(Key::Settings) => return self.show_settings(),
+            Event::Key(Key::Small) => return self.show_small(true),
             Event::Key(Key::Enter) => {
                 if self.searching && self.selected.is_none() {
                     self.open_row(0);
@@ -421,6 +523,82 @@ impl App {
             }
             Event::Key(Key::Up) => self.scroll_by(-self.row_height()),
             Event::Key(Key::Down) => self.scroll_by(self.row_height()),
+        }
+        Response::Redraw
+    }
+
+    /// Everything but the button moves the small window.
+    fn handle_small(&mut self, event: Event) -> Response {
+        match event {
+            Event::PointerMoved(x, y) => self.pointer = Some((x, y)),
+            Event::PointerLeft => self.pointer = None,
+            Event::Click(x, y) if small::expand_button().contains((x, y)) => return self.show_small(false),
+            Event::Click(..) => return Response::MoveWindow,
+            Event::Key(Key::Small | Key::Enter) => return self.show_small(false),
+            Event::Key(Key::Settings) => return self.show_settings(),
+            _ => return Response::Nothing,
+        }
+        Response::Redraw
+    }
+
+    /// Keys while the daily limit of an app is typed. `None` for all others.
+    fn handle_typed_limit(&mut self, event: Event) -> Option<Response> {
+        let text = self.typed_limit.as_mut()?;
+        match event {
+            Event::Key(Key::Enter) => return Some(self.finish_typed_limit()),
+            Event::Key(Key::Escape) => self.typed_limit = None,
+            Event::Key(Key::Backspace) => {
+                text.pop();
+            }
+            Event::Key(Key::Space) => type_into(text, ' '),
+            Event::Text(c) => type_into(text, c),
+            _ => return None,
+        }
+        Some(Response::Redraw)
+    }
+
+    /// Takes over the typed limit. An empty one or zero removes it, and one that
+    /// makes no sense is dropped.
+    fn finish_typed_limit(&mut self) -> Response {
+        let (Some(text), Some(app)) = (self.typed_limit.take(), &self.selected) else {
+            return Response::Nothing;
+        };
+        let limits = &mut self.settings.alerts.app_limits;
+        let bytes =
+            if text.trim().is_empty() { Some(0) } else { self.language.texts().units.parse_bytes(&text) };
+        match bytes {
+            Some(0) if limits.remove(&app.name).is_none() => Response::Redraw,
+            Some(0) => self.change_settings(),
+            Some(bytes) => {
+                limits.insert(app.name.clone(), bytes);
+                self.change_settings()
+            }
+            None => Response::Redraw,
+        }
+    }
+
+    fn follow(&mut self, link: Link) -> Response {
+        match link {
+            Link::Settings => return self.show_settings(),
+            Link::App(app) => self.select(Some(app)),
+            Link::AppLimit => {
+                let app = self.selected.as_ref();
+                let limit = app.and_then(|app| self.settings.alerts.app_limits.get(&app.name));
+                let text = limit.map(|bytes| self.units().round_bytes(*bytes as f64));
+                self.typed_limit = Some(text.unwrap_or_default());
+                self.searching = false;
+            }
+            Link::CloseAlert => {
+                self.alerts.pop();
+            }
+            Link::Alert => {
+                let name = self.alerts.pop().map(|alert| alert.app).unwrap_or_default();
+                let apps = self.model().apps.iter().filter(|(id, _)| id.name == name);
+                let app = apps.max_by_key(|(_, app)| app.series.total.sum()).map(|(id, _)| id.clone());
+                if app.is_some() {
+                    self.select(app);
+                }
+            }
         }
         Response::Redraw
     }
@@ -460,6 +638,21 @@ impl App {
     }
 
     fn click(&mut self, at: (f32, f32)) -> Response {
+        let link = self.links.iter().rev().find(|(area, _)| area.contains(at) && !self.about);
+        let link = link.map(|(_, link)| link.clone());
+        if self.typed_limit.is_some() && link == Some(Link::AppLimit) {
+            return Response::Nothing;
+        }
+        // Clicking somewhere else is the same as pressing Enter.
+        let finished = self.finish_typed_limit();
+        let response = match link {
+            Some(link) => self.follow(link),
+            None => self.click_window(at),
+        };
+        response.max(finished)
+    }
+
+    fn click_window(&mut self, at: (f32, f32)) -> Response {
         let layout = self.layout();
         if self.about {
             if layout.website_button(self.button_width(website_label())).contains(at) {
@@ -468,8 +661,10 @@ impl App {
             self.about = false;
         } else if layout.about_button().contains(at) {
             self.about = true;
-        } else if layout.settings_button().contains(at) || self.links.iter().any(|link| link.contains(at)) {
-            self.show_settings();
+        } else if layout.settings_button().contains(at) {
+            return self.show_settings();
+        } else if layout.small_window_button().contains(at) {
+            return self.show_small(true);
         } else if let Some(action) = self.notice.and_then(|notice| notice.action(self.texts()))
             && layout.footer_button(self.button_width(action)).contains(at)
         {
@@ -527,6 +722,7 @@ impl App {
         self.selected = app;
         self.connection_query.clear();
         self.searching = false;
+        self.typed_limit = None;
         self.scroll = 0.0;
     }
 
@@ -553,10 +749,13 @@ impl App {
         button_width(&self.canvas, label)
     }
 
-    pub fn show_settings(&mut self) {
+    pub fn show_settings(&mut self) -> Response {
+        let response = self.show_small(false);
         self.about = false;
         self.searching = false;
+        self.typed_limit = None;
         self.page.get_or_insert_default();
+        response
     }
 
     fn page(&self) -> Option<Page> {
@@ -574,6 +773,7 @@ impl App {
             has_status_item: self.host.has_status_item,
             used: self.meter.as_ref().map_or(0, Meter::used),
             renews_on: self.settings.limit.and_then(|limit| limit.renewal.next(today)),
+            notifications_off: (self.host.notifications_off)(),
         };
         Some(Page::new(&self.canvas, &self.layout(), &state))
     }
@@ -598,6 +798,7 @@ impl App {
                     text.pop();
                 }
             }
+            Event::Key(Key::Small) => return self.show_small(true),
             Event::Key(Key::Tab | Key::Find | Key::Settings) => return Response::Nothing,
         }
         Response::Redraw
@@ -608,11 +809,8 @@ impl App {
     }
 
     fn type_amount(&mut self, c: char) {
-        if let Some((_, text)) = self.editing()
-            && !c.is_control()
-            && text.chars().count() < LONGEST_AMOUNT
-        {
-            text.push(c);
+        if let Some((_, text)) = self.editing() {
+            type_into(text, c);
         }
     }
 
@@ -658,6 +856,12 @@ impl App {
                 self.save_usage();
                 Response::SettingsChanged
             }
+            (Amount::App(index), Some(bytes), ..) if bytes > 0 => {
+                if let Some(limit) = self.settings.alerts.app_limits.values_mut().nth(index) {
+                    *limit = bytes;
+                }
+                self.change_settings()
+            }
             _ => Response::Redraw,
         }
     }
@@ -675,6 +879,9 @@ impl App {
                 let bytes = match amount {
                     Amount::Limit => settings.limit.map_or(0, |limit| limit.bytes),
                     Amount::Used => self.meter.as_ref().map_or(0, Meter::used),
+                    Amount::App(index) => {
+                        settings.alerts.app_limits.values().nth(index).copied().unwrap_or(0)
+                    }
                 };
                 let text = self.units().bytes(bytes as f64);
                 if let Some(open) = &mut self.page {
@@ -712,9 +919,18 @@ impl App {
                     limit.renewal = renewal;
                 }
             }
-            // The limit stays, because the user typed it and it cannot be guessed.
+            Action::AlertNewApps(on) => settings.alerts.new_apps = on,
+            Action::AlertLongUploads(on) => settings.alerts.long_uploads = on,
+            Action::AlertHeavyUse(bytes) => settings.alerts.heavy_use = bytes,
+            Action::RemoveAppLimit(index) => {
+                let app = settings.alerts.app_limits.keys().nth(index).cloned();
+                app.and_then(|app| settings.alerts.app_limits.remove(&app));
+            }
+            // The limits stay, because the user typed them and they cannot be guessed.
             Action::RestoreDefaults => {
-                *settings = Settings { limit: settings.limit, ..Settings::default() };
+                let app_limits = std::mem::take(&mut settings.alerts.app_limits);
+                let alerts = Rules { app_limits, ..Rules::default() };
+                *settings = Settings { limit: settings.limit, alerts, ..Settings::default() };
             }
         }
         self.change_settings()
@@ -729,6 +945,7 @@ impl App {
     }
 
     pub fn show_about(&mut self) {
+        self.show_small(false);
         self.about = true;
     }
 
@@ -786,7 +1003,11 @@ impl App {
         let size = (width as f32 / scale, height as f32 / scale);
         // Larger text needs a larger window; everything has to stay reachable.
         let room = (size.0 / MIN_SIZE.0).min(size.1 / MIN_SIZE.1);
-        self.zoom = (self.settings.text_size as f32 / 100.0).min(room).max(1.0);
+        self.zoom = if self.is_small() {
+            (size.0 / small::SIZE.0).min(size.1 / small::SIZE.1).max(0.1)
+        } else {
+            (self.settings.text_size as f32 / 100.0).min(room).max(1.0)
+        };
         self.size = (size.0 / self.zoom, size.1 / self.zoom);
         let theme = self.theme(system_dark);
         self.canvas.rtl = self.is_rtl();
@@ -795,7 +1016,7 @@ impl App {
         self.scroll_by(0.0);
         self.scroll_page(0.0);
         let (layout, texts, units, language) = (self.layout(), self.texts(), self.units(), self.language);
-        let (page, search) = (self.page(), self.search());
+        let (page, search, finding) = (self.page(), self.search(), self.finding_lines());
         let limit = match (&self.meter, self.settings.limit) {
             (Some(meter), Some(limit)) => Some((meter, limit)),
             _ => None,
@@ -818,6 +1039,11 @@ impl App {
             figures_end: 0.0,
             links: Vec::new(),
         };
+        if self.settings.small_window {
+            frame.small(model);
+            self.links.clear();
+            return &self.canvas.pixels;
+        }
         if let (Some(page), Some(open)) = (&page, &self.page) {
             frame.page_toolbar(texts.done);
             frame.page(page, open.scroll);
@@ -830,17 +1056,25 @@ impl App {
         }
         let selected = self.selected.as_ref().and_then(|id| model.apps.get_key_value(id));
         let series = selected.map_or(&model.overall, |(_, app)| &app.series);
-        frame.tabs();
+        frame.tabs(model.diagnosis.finding().is_problem());
         let paused = self.frozen.is_some();
         match self.view {
             View::Traffic => frame.rates(series),
-            View::Quality => frame.quality(&series.quality),
+            View::Quality => {
+                frame.quality(&series.quality);
+                frame.finding(model.diagnosis.finding(), &finding);
+            }
         }
         frame.chart(series, paused);
         if let Some((id, app)) = selected {
             let text = self.connection_query.as_str();
             let rows = found_connections(app, &search, sort);
             frame.app_title(id, &app.path);
+            if id.name != UNATTRIBUTED {
+                let limit = self.settings.alerts.app_limits.get(&id.name);
+                let limit = limit.map(|limit| (self.watcher.used_today(&id.name), *limit));
+                frame.app_limit(limit, self.typed_limit.as_deref());
+            }
             frame.search(&Field { text, hint: texts.search_connections, active: self.searching });
             frame.connections(&rows, sort, self.scroll);
             if rows.is_empty() {
@@ -884,12 +1118,21 @@ impl App {
             frame.footer(self.notice, &count, help, None);
         }
         frame.chart_tooltip(series);
+        if let Some(alert) = self.alerts.last() {
+            frame.alert(alert);
+        }
         if self.about {
             frame.pointer = self.pointer;
             frame.about();
         }
         self.links = frame.links;
         &self.canvas.pixels
+    }
+}
+
+fn type_into(text: &mut String, c: char) {
+    if !c.is_control() && text.chars().count() < LONGEST_AMOUNT {
+        text.push(c);
     }
 }
 
@@ -931,6 +1174,7 @@ mod tests {
     use crate::i18n::ENGLISH;
     use crate::model::{Owner, Protocol, Quality, Reading, Remote, Traffic, Usage};
     use crate::quota::{Date, Moment};
+    use crate::settings::HEAVY_USE;
     use std::sync::Arc;
 
     fn usage(name: &str, rx: u64, tx: u64) -> Usage {
@@ -1234,11 +1478,120 @@ mod tests {
         let apps = vec![usage("a", 850, 0)];
         let reading = Reading { total: Traffic { rx: 850, tx: 0 }, apps, ..Reading::default() };
         let warning = app.update(Update { reading, seconds: 1.0, notice: None });
-        assert_eq!(warning.as_deref(), Some("85% of your data limit is used"));
+        assert_eq!(warning, ["85% of your data limit is used"]);
         app.render(860, 640, 1.0, true);
-        let area = app.links[0];
+        let area = app.links[0].0;
         click(&mut app, area);
         assert!(app.page.is_some());
+    }
+
+    fn link(app: &mut App, wanted: &Link) -> Rect {
+        app.render(860, 640, 1.0, true);
+        let found = app.links.iter().find(|(_, link)| link == wanted);
+        found.unwrap_or_else(|| panic!("{wanted:?} is missing")).0
+    }
+
+    fn measure(app: &mut App, name: &str, rx: u64) -> Vec<String> {
+        let apps = vec![usage(name, rx, 0)];
+        let reading = Reading { total: Traffic { rx, tx: 0 }, apps, complete: true, ..Reading::default() };
+        app.update(Update { reading, seconds: 1.0, notice: None })
+    }
+
+    #[test]
+    fn an_app_gets_a_daily_limit_and_reports_it() {
+        let mut app = app(&["game"]);
+        app.select(Some("game".into()));
+        let area = link(&mut app, &Link::AppLimit);
+        click(&mut app, area);
+        type_text(&mut app, "5 kb");
+        app.render(860, 640, 1.0, true);
+        assert_eq!(app.handle(Event::Key(Key::Enter)), Response::SettingsChanged);
+        assert_eq!(app.settings.alerts.app_limits["game"], 5000);
+        assert!(app.wants_notifications());
+
+        // What was used before the limit was set counts too.
+        assert_eq!(measure(&mut app, "game", 4000), ["game reached its daily limit of 5 KB"]);
+        assert!(measure(&mut app, "game", 4000).is_empty());
+        app.select(None);
+        let card = link(&mut app, &Link::Alert);
+        click(&mut app, card);
+        assert_eq!((app.selected.as_ref(), app.alerts.len()), (Some(&"game".into()), 0));
+
+        // Clicking elsewhere takes over what was typed, and nothing removes it.
+        let area = link(&mut app, &Link::AppLimit);
+        click(&mut app, area);
+        assert_eq!(app.typed_limit.as_deref(), Some("5 KB"));
+        (0..4).for_each(|_| assert_eq!(app.handle(Event::Key(Key::Backspace)), Response::Redraw));
+        assert_eq!(app.handle(Event::Click(5.0, 5.0)), Response::SettingsChanged);
+        assert!(app.settings.alerts.app_limits.is_empty());
+    }
+
+    #[test]
+    fn alerts_can_be_closed_one_by_one() {
+        let mut app = app(&["a"]);
+        app.settings.alerts.app_limits = [("a".to_owned(), 1), ("b".to_owned(), 1)].into();
+        assert_eq!(measure(&mut app, "a", 10).len() + measure(&mut app, "b", 10).len(), 2);
+        for left in [1, 0] {
+            let close = link(&mut app, &Link::CloseAlert);
+            click(&mut app, close);
+            assert_eq!(app.alerts.len(), left);
+        }
+        assert!(app.selected.is_none());
+        app.settings.alerts.app_limits.insert("c".into(), 9);
+        app.show_settings();
+        press(&mut app, Action::Edit(Amount::App(2)));
+        (0..3).for_each(|_| assert_eq!(app.handle(Event::Key(Key::Backspace)), Response::Redraw));
+        type_text(&mut app, "1 gb");
+        app.handle(Event::Key(Key::Enter));
+        assert_eq!(app.settings.alerts.app_limits["c"], 1_000_000_000);
+        press(&mut app, Action::RemoveAppLimit(0));
+        press(&mut app, Action::AlertHeavyUse(Some(HEAVY_USE[1])));
+        press(&mut app, Action::RestoreDefaults);
+        assert_eq!(app.settings.alerts.app_limits.len(), 2);
+        assert_eq!(app.settings.alerts.heavy_use, None);
+    }
+
+    #[test]
+    fn the_quality_view_explains_a_slow_connection() {
+        let mut app = app(&["a"]);
+        assert!(app.finding_lines().is_empty()); // Not in the other view.
+        app.handle(Event::Key(Key::Tab));
+        app.render(560, 460, 1.0, true);
+        let mut feed = |sent, latency| {
+            let mut sync = usage("sync", 0, sent);
+            sync.quality = Quality::new(latency, 0.0, 0, sync.traffic);
+            let reading = Reading { total: sync.traffic, apps: vec![sync], ..Reading::default() };
+            app.update(Update { reading, seconds: 1.0, notice: None });
+        };
+        (0..3).for_each(|_| feed(1_000, 0.02));
+        (0..10).for_each(|_| feed(900_000, 0.4));
+        let text = app.finding_lines().join(" ");
+        assert!(text.starts_with("sync fills your upload. Latency rose from 20"), "{text}");
+        let area = link(&mut app, &Link::App("sync".into()));
+        click(&mut app, area);
+        assert_eq!(app.selected, Some("sync".into()));
+    }
+
+    #[test]
+    fn the_small_window_can_be_moved_and_left() {
+        let mut app = app(&["a", "b", "c", "d"]);
+        let button = app.layout().small_window_button();
+        assert_eq!(click(&mut app, button), Response::SettingsChanged);
+        assert!(app.is_small());
+        let (width, height) = app.small_size();
+        for (scale, dark) in [(1.0, true), (2.0, false)] {
+            app.render((width * scale) as usize, (height * scale) as usize, scale, dark);
+        }
+        assert_eq!(app.handle(Event::Click(100.0, 60.0)), Response::MoveWindow);
+        assert_eq!(app.handle(Event::Text('x')), Response::Nothing);
+        assert_eq!(click(&mut app, small::expand_button()), Response::SettingsChanged);
+        assert!(!app.is_small());
+        app.show_small(true);
+        app.show_settings();
+        assert!(!app.is_small() && app.page.is_some());
+        app.show_small(true);
+        app.show_about();
+        assert!(!app.is_small() && app.about);
     }
 
     #[test]
@@ -1247,11 +1600,12 @@ mod tests {
         let mut app = app_on(host, &["a"]);
         app.select(Some("a".into()));
         app.render(860, 640, 1.0, true);
-        assert_eq!(app.links.len(), 1); // Offers it.
+        let offered = |app: &App| app.links.iter().any(|(_, link)| *link == Link::Settings);
+        assert!(offered(&app));
         app.settings.site_names = true;
         app.apply_settings();
         app.render(860, 640, 1.0, true);
-        assert!(app.links.is_empty());
+        assert!(!offered(&app));
         let named = |app: &App| {
             app.live.apps[&"a".into()].connections.values().any(|connection| connection.site.is_some())
         };

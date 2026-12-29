@@ -23,6 +23,8 @@ pub struct Host {
     /// Turns opening at login on or off, or only tells whether it is on.
     /// `None` when the system does not support it.
     pub open_at_login: fn(Option<bool>) -> Option<bool>,
+    /// Whether the user told the system not to show our notifications.
+    pub notifications_off: fn() -> bool,
     /// Whether the program can go on without a window.
     pub has_status_item: bool,
 }
@@ -38,6 +40,7 @@ impl Default for Host {
             folder: Folder::default(),
             languages: Vec::new(),
             open_at_login: |_| None,
+            notifications_off: || false,
             has_status_item: false,
         }
     }

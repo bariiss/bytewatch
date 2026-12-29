@@ -3,7 +3,7 @@
 use super::layout::{CONNECTION_ROW, Layout, MARGIN, ROW};
 use super::search::Match;
 use super::theme::Theme;
-use super::{AUTHOR, Icons, TITLE, View, WEBSITE, icon};
+use super::{AUTHOR, Icons, Link, TITLE, View, WEBSITE, icon};
 use crate::collect::Notice;
 use crate::geo::{self, Country};
 use crate::gfx::{Align, Canvas, Color, Rect, Style, Weight, smooth};
@@ -54,8 +54,8 @@ pub struct Frame<'a> {
     pub span: f64,
     /// Where the big numbers end. What follows them has to fit into the rest.
     pub figures_end: f32,
-    /// Areas that open the settings.
-    pub links: Vec<Rect>,
+    /// Areas that lead somewhere. Later ones are on top.
+    pub links: Vec<(Rect, Link)>,
 }
 
 /// How much of the data limit is used.
@@ -76,7 +76,7 @@ impl Frame<'_> {
     }
 
     /// Time runs from left to right in every language, so charts are never mirrored.
-    fn left_to_right(&mut self, area: Rect, draw: impl FnOnce(&mut Self, Rect)) {
+    pub fn left_to_right(&mut self, area: Rect, draw: impl FnOnce(&mut Self, Rect)) {
         let (mirror, pointer) = (self.canvas.mirror, self.pointer);
         let area = if mirror { self.canvas.flip(area) } else { area };
         if mirror {
@@ -94,8 +94,8 @@ impl Frame<'_> {
         self.label(label, center, 12.0, self.theme.text, Align::Center);
     }
 
-    /// Switch between the two views.
-    pub fn tabs(&mut self) {
+    /// Switch between the two views. A dot leads to a problem with the quality.
+    pub fn tabs(&mut self, problem: bool) {
         let t = self.theme;
         let (first, last) = (self.layout.tab(0), self.layout.tab(View::ALL.len() - 1));
         let track = Rect::new(first.x, first.y, last.right() - first.x, first.h);
@@ -112,7 +112,12 @@ impl Frame<'_> {
                 t.muted
             };
             let center = (tab.x + tab.w / 2.0, tab.y + tab.h / 2.0);
-            self.label(view.name(self.texts), center, 12.5, color, Align::Center);
+            let name = view.name(self.texts);
+            self.label(name, center, 12.5, color, Align::Center);
+            if problem && view == View::Quality && self.view != View::Quality {
+                let x = center.0 + self.canvas.text_width(name, 12.5) / 2.0 + 7.0;
+                self.canvas.circle((x, center.1 - 4.0), 3.0, t.fair);
+            }
         }
     }
 
@@ -202,10 +207,10 @@ impl Frame<'_> {
         };
         let caption = self.canvas.elide(&caption, 12.0, area.w);
         self.label(&caption, (area.x, area.y + 44.0), 12.0, t.muted, Align::Left);
-        self.links.push(area);
+        self.links.push((area, Link::Settings));
     }
 
-    fn app_name<'n>(&self, name: &'n str) -> &'n str {
+    pub fn app_name<'n>(&self, name: &'n str) -> &'n str {
         if name == UNATTRIBUTED { self.texts.unattributed } else { name }
     }
 
@@ -229,8 +234,45 @@ impl Frame<'_> {
         self.app_icon(Rect::new(x, y - ICON / 2.0, ICON, ICON), &id.name, path);
     }
 
+    /// Daily limit of the app whose connections are shown. `typed` is what the
+    /// user is typing.
+    pub fn app_limit(&mut self, limit: Option<(u64, u64)>, typed: Option<&str>) {
+        let (t, texts) = (self.theme, self.texts);
+        let text = match limit {
+            Some((used, limit)) => {
+                let (used, limit) = (self.units.bytes(used as f64), self.units.round_bytes(limit as f64));
+                fill(texts.used_today, &[&used, &limit])
+            }
+            None => texts.set_daily_limit.to_owned(),
+        };
+        let width = if typed.is_some() { 110.0 } else { self.canvas.text_width(&text, 12.0) + 22.0 };
+        let area = self.layout.app_limit(width);
+        if area.x < self.figures_end + 14.0 {
+            return;
+        }
+        self.links.push((area, Link::AppLimit));
+        let y = area.y + area.h / 2.0;
+        let Some(typed) = typed else {
+            let reached = limit.is_some_and(|(used, limit)| used >= limit);
+            let fill = if self.hovers(area) { t.grid } else { t.raised };
+            self.canvas.rounded_rect(area, area.h / 2.0, fill, 1.0);
+            let color = if reached { t.poor } else { t.text };
+            return self.label(&text, (area.x + area.w / 2.0, y), 12.0, color, Align::Center);
+        };
+        let ring = Rect::new(area.x - 1.5, area.y - 1.5, area.w + 3.0, area.h + 3.0);
+        self.canvas.rounded_rect(ring, 8.5, t.accent, 1.0);
+        self.canvas.rounded_rect(area, 7.0, t.sheet, 1.0);
+        if typed.is_empty() {
+            let example = self.units.round_bytes(5e9);
+            self.label(&example, (area.x + 12.0, y), 12.0, t.muted, Align::Left);
+        }
+        self.label(typed, (area.x + 9.0, y), 12.0, t.text, Align::Left);
+        let x = area.x + 9.5 + self.canvas.text_width(typed, 12.0);
+        self.canvas.rect(Rect::new(x, y - 7.0, 1.5, 14.0), t.accent, 1.0);
+    }
+
     /// The app's own icon, or a tile with its first letter.
-    fn app_icon(&mut self, area: Rect, name: &str, path: &str) {
+    pub fn app_icon(&mut self, area: Rect, name: &str, path: &str) {
         if let Some(icon) = self.icons.get(path) {
             return self.canvas.image(area, icon);
         }
@@ -263,10 +305,7 @@ impl Frame<'_> {
         } else {
             let clear = self.layout.search_clear();
             let color = if self.hovers(clear) { t.text } else { t.muted };
-            let (cx, cy) = (clear.x + clear.w / 2.0, clear.y + clear.h / 2.0);
-            for side in [-3.5, 3.5] {
-                self.canvas.polyline(&[(cx - 3.5, cy - side), (cx + 3.5, cy + side)], 1.6, color);
-            }
+            self.cross((clear.x + clear.w / 2.0, clear.y + clear.h / 2.0), color);
         }
         // The end of a long text stays visible, because that is where typing happens.
         let width = self.canvas.text_width(field.text, 13.0);
@@ -277,6 +316,13 @@ impl Frame<'_> {
             self.canvas.rect(Rect::new(start + width + 0.5, y - 8.0, 1.5, 16.0), t.download, 1.0);
         }
         self.canvas.clip_none();
+    }
+
+    /// An "x" that closes or clears something.
+    pub fn cross(&mut self, (x, y): (f32, f32), color: Color) {
+        for side in [-3.5, 3.5] {
+            self.canvas.polyline(&[(x - 3.5, y - side), (x + 3.5, y + side)], 1.6, color);
+        }
     }
 
     /// Place of a moment on the time axis.
@@ -464,7 +510,7 @@ impl Frame<'_> {
     }
 
     /// A floating surface with a hairline around it.
-    fn card(&mut self, area: Rect, radius: f32) {
+    pub fn card(&mut self, area: Rect, radius: f32) {
         let border = Rect::new(area.x - 1.0, area.y - 1.0, area.w + 2.0, area.h + 2.0);
         self.canvas.rounded_rect(border, radius + 1.0, self.theme.grid, 1.0);
         self.canvas.rounded_rect(area, radius, self.theme.sheet, 1.0);
@@ -513,7 +559,7 @@ impl Frame<'_> {
 
     /// Shows when an app was active. Each has its own scale; the numbers next to
     /// it tell how much it was.
-    fn small_chart(&mut self, area: Rect, series: &Series) {
+    pub fn small_chart(&mut self, area: Rect, series: &Series) {
         let history = series.recent(self.span, FEW_POINTS);
         if self.view == View::Quality {
             return self.small_latency_chart(area, &history);
@@ -728,10 +774,22 @@ impl Frame<'_> {
         self.canvas.circle((x, y), 2.2, fill);
     }
 
+    /// Round button with a small window inside a large one.
+    fn small_window_button(&mut self) {
+        let (t, button) = (self.theme, self.layout.small_window_button());
+        let (x, y) = (button.x + button.w / 2.0, button.y + button.h / 2.0);
+        let fill = if self.hovers(button) { t.grid } else { t.raised };
+        self.canvas.circle((x, y), button.w / 2.0, fill);
+        self.canvas.rounded_rect(Rect::new(x - 6.5, y - 5.0, 13.0, 10.0), 2.4, t.text, 1.0);
+        self.canvas.rounded_rect(Rect::new(x - 5.1, y - 3.6, 10.2, 7.2), 1.2, fill, 1.0);
+        self.canvas.rounded_rect(Rect::new(x - 0.6, y - 0.6, 5.0, 3.6), 0.8, t.text, 1.0);
+    }
+
     /// `offer` is the label of a button that opens the settings.
     pub fn footer(&mut self, notice: Option<Notice>, left: &str, right: &str, offer: Option<&str>) {
         let (t, footer) = (self.theme, self.layout.footer);
         self.settings_button();
+        self.small_window_button();
         let button = self.layout.about_button();
         let center = (button.x + button.w / 2.0, button.y + button.h / 2.0);
         self.canvas.circle(center, button.w / 2.0, if self.hovers(button) { t.grid } else { t.raised });
@@ -746,7 +804,7 @@ impl Frame<'_> {
                 let button = self.layout.footer_button(self.button_width(offer));
                 if button.x > start {
                     self.button(button, offer);
-                    self.links.push(button);
+                    self.links.push((button, Link::Settings));
                 }
                 return;
             }

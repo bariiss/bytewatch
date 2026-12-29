@@ -9,7 +9,7 @@ use crate::geo::Country;
 use crate::gfx::{Align, Canvas, Rect};
 use crate::i18n::{Language, Texts, fill};
 use crate::quota::{Date, Limit, Renewal};
-use crate::settings::{Appearance, INTERVALS, SPANS, Settings, TEXT_SIZES};
+use crate::settings::{Appearance, HEAVY_USE, INTERVALS, SPANS, Settings, TEXT_SIZES};
 use crate::units::Format;
 
 /// What a click on a control does.
@@ -29,6 +29,11 @@ pub enum Action {
     UseLimit(bool),
     Edit(Amount),
     Renewal(Renewal),
+    AlertNewApps(bool),
+    AlertLongUploads(bool),
+    AlertHeavyUse(Option<u64>),
+    /// By the place in the list.
+    RemoveAppLimit(usize),
     ResetTotals,
     RestoreDefaults,
 }
@@ -38,6 +43,8 @@ pub enum Action {
 pub enum Amount {
     Limit,
     Used,
+    /// Daily limit of an app, by the place in the list.
+    App(usize),
 }
 
 /// Everything the page shows.
@@ -55,6 +62,8 @@ pub struct State<'a> {
     pub has_status_item: bool,
     pub used: u64,
     pub renews_on: Option<Date>,
+    /// The system does not let us tell the user about alerts.
+    pub notifications_off: bool,
 }
 
 enum Shape {
@@ -169,6 +178,10 @@ impl Page {
         if let Some(limit) = settings.limit {
             page.limit(state, limit);
         }
+        page.close_card();
+
+        page.open_card(texts.alerts);
+        page.alerts(state);
         page.close_card();
 
         page.buttons(&[
@@ -342,8 +355,45 @@ impl Builder<'_> {
         self.amount(state, texts.used_so_far, help.as_deref(), Amount::Used, state.used);
     }
 
+    fn alerts(&mut self, state: &State<'_>) {
+        let (texts, alerts) = (state.texts, &state.settings.alerts);
+        let on = alerts.new_apps;
+        self.toggle(texts.alert_new_apps, Some(texts.alert_new_apps_help), on, Action::AlertNewApps(!on));
+        let (on, help) = (alerts.long_uploads, Some(texts.alert_long_uploads_help));
+        self.toggle(texts.alert_long_uploads, help, on, Action::AlertLongUploads(!on));
+        let choices = [None, Some(HEAVY_USE[0]), Some(HEAVY_USE[1]), Some(HEAVY_USE[2]), Some(HEAVY_USE[3])];
+        self.choice(texts.alert_heavy_use, None, choices, alerts.heavy_use, Action::AlertHeavyUse, |most| {
+            most.map_or_else(|| texts.off.to_owned(), |bytes| state.units.round_bytes(bytes as f64))
+        });
+        self.row(texts.app_limits, Some(texts.app_limits_help), 0.0);
+        for (index, (app, bytes)) in alerts.app_limits.iter().enumerate() {
+            const FIELD: f32 = 110.0;
+            const GAP: f32 = 6.0;
+            let app = self.canvas.elide(app, TEXT, self.width - 2.0 * PADDING - FIELD - GAP - CONTROL - 20.0);
+            let area = self.row(&app, None, FIELD + GAP + CONTROL);
+            self.field(state, Rect { w: FIELD, ..area }, Amount::App(index), *bytes);
+            let remove = Rect::new(area.right() - CONTROL, area.y, CONTROL, CONTROL);
+            self.add(remove, Shape::Button("×".into()), Some(Action::RemoveAppLimit(index)));
+        }
+        if state.notifications_off && alerts.any() {
+            let x = self.left + PADDING;
+            let inner = self.width - 2.0 * PADDING;
+            self.add(Rect::new(x, self.y, inner, 1.0), Shape::Line, None);
+            self.y += 10.0;
+            for line in self.canvas.wrap(texts.notifications_off, SMALL, inner) {
+                self.add(Rect::new(x, self.y, inner, 16.0), Shape::Help(line), None);
+                self.y += 16.0;
+            }
+            self.y += 10.0;
+        }
+    }
+
     fn amount(&mut self, state: &State<'_>, label: &str, help: Option<&str>, amount: Amount, bytes: u64) {
         let area = self.row(label, help, 110.0);
+        self.field(state, area, amount, bytes);
+    }
+
+    fn field(&mut self, state: &State<'_>, area: Rect, amount: Amount, bytes: u64) {
         let typed = state.editing.filter(|(editing, _)| *editing == amount);
         let text = typed.map_or_else(|| state.units.bytes(bytes as f64), |(_, text)| text.to_owned());
         self.add(area, Shape::Field(text, typed.is_some()), Some(Action::Edit(amount)));

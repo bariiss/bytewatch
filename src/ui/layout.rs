@@ -34,6 +34,8 @@ pub struct Layout {
     pub search: Rect,
     /// Middle of the line with the two big numbers.
     pub rates_y: f32,
+    /// Why the connection is slow. Empty when that is not shown.
+    pub finding: Rect,
     /// Reaches from one window edge to the other.
     pub plot: Rect,
     pub sheet: Rect,
@@ -45,17 +47,22 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// `tab_width` depends on the language.
+    /// `tab_width` depends on the language. `finding` is the height of the line
+    /// above the chart.
     /// The window buttons stay where they are when everything else is `zoom`
     /// times larger.
-    pub fn new((width, height): (f32, f32), tab_width: f32, rtl: bool, zoom: f32) -> Self {
+    pub fn new((width, height): (f32, f32), tab_width: f32, finding: f32, rtl: bool, zoom: f32) -> Self {
         let buttons = WINDOW_BUTTONS / zoom;
         let (before, after) = if rtl { (0.0, buttons) } else { (buttons, 0.0) };
         let toolbar_y = if buttons > 0.0 { TOOLBAR_Y / zoom } else { TOOLBAR_Y };
         let free = width - before - after - 2.0 * tab_width - 36.0;
         let search_width = free.clamp(120.0, 270.0);
         let search = Rect::new(width - 12.0 - after - search_width, toolbar_y - 15.0, search_width, 30.0);
-        let plot = Rect::new(0.0, HEADER, width, (height * 0.29).clamp(110.0, 280.0));
+        // The chart makes room, so the list stays where it is.
+        let taken = if finding > 0.0 { finding + 6.0 } else { 0.0 };
+        let plot_height = (height * 0.29).clamp(110.0, 280.0) - taken;
+        let plot = Rect::new(0.0, HEADER + taken, width, plot_height);
+        let finding = Rect::new(MARGIN - 6.0, HEADER - 8.0, width - 2.0 * MARGIN + 12.0, finding);
         let footer = Rect::new(0.0, height - FOOTER, width, FOOTER);
         let sheet_top = plot.bottom() + TIME_AXIS;
         let sheet =
@@ -76,6 +83,7 @@ impl Layout {
             toolbar_y,
             search,
             rates_y,
+            finding,
             plot,
             sheet,
             table_header,
@@ -160,13 +168,19 @@ impl Layout {
         Rect { x: about.x - about.w - 8.0, ..about }
     }
 
+    /// Round button that opens the small window, before the gear.
+    pub fn small_window_button(&self) -> Rect {
+        let settings = self.settings_button();
+        Rect { x: settings.x - settings.w - 8.0, ..settings }
+    }
+
     /// Button of a notice, before the round ones.
     pub fn footer_button(&self, width: f32) -> Rect {
         Rect::new(self.footer_end() - width, self.footer.y + 7.0, width, 24.0)
     }
 
     pub fn footer_end(&self) -> f32 {
-        self.settings_button().x - 12.0
+        self.small_window_button().x - 12.0
     }
 
     pub fn about_card(&self) -> Rect {
@@ -183,5 +197,10 @@ impl Layout {
     /// Leads from one app back to the list. The app's name is left of it.
     pub fn back_button(&self, width: f32) -> Rect {
         Rect::new(self.width - MARGIN - width, self.rates_y - 13.0, width, 26.0)
+    }
+
+    /// Daily limit of one app, below the way back.
+    pub fn app_limit(&self, width: f32) -> Rect {
+        Rect::new(self.width - MARGIN - width, self.rates_y + 19.0, width, 22.0)
     }
 }

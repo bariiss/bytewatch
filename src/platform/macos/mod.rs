@@ -3,6 +3,7 @@
 //! Closing the window leaves the menu bar item running. One object, the content
 //! view, also acts as delegate of the application, the window and the menu.
 
+mod notifications;
 mod text;
 
 use super::autostart;
@@ -14,6 +15,7 @@ use crate::ui::{App, DEFAULT_SIZE, Event, Key, MIN_SIZE, Response, TITLE, WEBSIT
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 type Id = *mut c_void;
@@ -128,6 +130,8 @@ static OBJECTS: OnceLock<Objects> = OnceLock::new();
 struct Objects {
     view: Id,
     window: Id,
+    /// Makes the title bar of the full window higher.
+    toolbar: Id,
     /// Shows the speeds in the menu bar.
     status_button: Id,
 }
@@ -237,8 +241,6 @@ pub fn run(state: App, hidden: bool) -> Result<(), String> {
         let policy = if hidden { ACCESSORY } else { REGULAR };
         send!(ns_app, c"setActivationPolicy:", policy => isize; i8);
 
-        // Titled, closable, miniaturizable, resizable, content below the title bar.
-        const STYLE: usize = 1 | 2 | 4 | 8 | 1 << 15;
         const TITLE_HIDDEN: isize = 1;
         const TOOLBAR_UNIFIED: isize = 3;
         const NO_SEPARATOR: isize = 1;
@@ -246,7 +248,7 @@ pub fn run(state: App, hidden: bool) -> Result<(), String> {
         let frame = rect(f64::from(DEFAULT_SIZE.0), f64::from(DEFAULT_SIZE.1));
         let window = send!(class(c"NSWindow"), c"alloc"; Id);
         let window = send!(window, c"initWithContentRect:styleMask:backing:defer:",
-            frame => RectF, STYLE => usize, BUFFERED => usize, 0 => i8; Id);
+            frame => RectF, FULL_STYLE => usize, BUFFERED => usize, 0 => i8; Id);
         if window.is_null() {
             return Err("could not create a window".into());
         }
@@ -273,14 +275,14 @@ pub fn run(state: App, hidden: bool) -> Result<(), String> {
         let minimum = Point { x: f64::from(MIN_SIZE.0), y: f64::from(MIN_SIZE.1) };
         send!(window, c"setContentMinSize:", minimum => Point; ());
         send!(window, c"center"; ());
-        send!(window, c"setFrameAutosaveName:", string("Main") => Id; i8);
+        send!(window, c"setFrameAutosaveName:", string(FULL_PLACE) => Id; i8);
         send!(window, c"makeFirstResponder:", view => Id; i8);
+        send!(ns_app, c"setDelegate:", view => Id; ());
+        let _ = OBJECTS.set(Objects { view, window, toolbar, status_button: status_item(view) });
+        apply_settings();
         if !hidden {
             send!(window, c"makeKeyAndOrderFront:", null_mut() => Id; ());
         }
-        send!(ns_app, c"setDelegate:", view => Id; ());
-        let _ = OBJECTS.set(Objects { view, window, status_button: status_item(view) });
-        apply_settings();
         if send!(main_bundle(), c"bundleIdentifier"; Id).is_null()
             && let Some(app) = app().as_mut()
         {
@@ -304,16 +306,18 @@ pub fn run(state: App, hidden: bool) -> Result<(), String> {
         send!(activity, c"retain"; Id);
 
         collect::spawn(pace, |update| {
-            if let Some(app) = app().as_mut() {
-                // The menu bar item shows warnings about the data limit.
-                app.update(update);
-            }
+            let messages = app().as_mut().map(|app| app.update(update));
+            messages.iter().flatten().for_each(|message| notifications::show(message));
             dispatch_async_f(&raw const _dispatch_main_q, null_mut(), redraw_on_main);
         });
         send!(ns_app, c"run"; ());
         objc_autoreleasePoolPop(pool);
     }
     Ok(())
+}
+
+pub fn notifications_off() -> bool {
+    notifications::are_off()
 }
 
 /// Numbers of all open files.
@@ -504,6 +508,7 @@ unsafe fn main_menu(texts: &Texts) -> Id {
         add_item(edit, texts.paste, Some(c"paste:"), "v");
         add_item(edit, texts.find, Some(c"find:"), "f");
         let window = new_menu(texts.window);
+        add_item(window, texts.small_window, Some(c"switchSize:"), "t");
         add_item(window, texts.minimize, Some(c"performMiniaturize:"), "m");
         add_item(window, texts.close, Some(c"performClose:"), "w");
         for (title, menu) in [(TITLE, application), (texts.edit, edit), (texts.window, window)] {
@@ -517,10 +522,13 @@ unsafe fn main_menu(texts: &Texts) -> Id {
 /// Brings everything outside the window in line with the settings.
 fn apply_settings() {
     let Some(objects) = OBJECTS.get() else { return };
-    let Some((texts, dark)) = app().as_ref().map(|app| (app.texts(), [false, true].map(|d| app.is_dark(d))))
-    else {
-        return;
-    };
+    let state = app()
+        .as_ref()
+        .map(|app| (app.texts(), [false, true].map(|d| app.is_dark(d)), app.wants_notifications()));
+    let Some((texts, dark, wants_notifications)) = state else { return };
+    if wants_notifications {
+        notifications::ask();
+    }
     let appearance = match dark {
         [false, false] => string("NSAppearanceNameAqua"),
         [true, true] => string("NSAppearanceNameDarkAqua"),
@@ -537,7 +545,81 @@ fn apply_settings() {
         };
         send!(objects.window, c"setAppearance:", appearance => Id; ());
     }
+    change_window();
     redraw_on_main(null_mut());
+}
+
+/// Titled, closable, miniaturizable, resizable, content below the title bar.
+const FULL_STYLE: usize = 1 | 2 | 4 | 8 | 1 << 15;
+/// The same without a way to change the size.
+const SMALL_STYLE: usize = 1 | 2 | 1 << 15;
+/// Names under which AppKit remembers where the user put the windows.
+const FULL_PLACE: &str = "Main";
+const SMALL_PLACE: &str = "Small";
+
+/// Whether the window is the small one right now.
+static SMALL: AtomicBool = AtomicBool::new(false);
+
+/// Turns the window into the full or the small one, whichever the user wants.
+fn change_window() {
+    const FULL_SCREEN: usize = 1 << 14;
+    const NORMAL: isize = 0;
+    const FLOATING: isize = 3;
+    /// On every desktop, also next to a program in full screen.
+    const EVERYWHERE: usize = 1 | 1 << 8;
+    let Some(objects) = OBJECTS.get() else { return };
+    let Some((small, size)) = app().as_ref().map(|app| (app.is_small(), app.small_size())) else { return };
+    if small == SMALL.load(Ordering::Relaxed) {
+        return;
+    }
+    let window = objects.window;
+    // SAFETY: called on the main thread with live objects; the signatures match
+    // the AppKit headers.
+    unsafe {
+        if send!(window, c"styleMask"; usize) & FULL_SCREEN != 0 {
+            // The style cannot change now. `left_full_screen` continues.
+            return send!(window, c"toggleFullScreen:", null_mut() => Id; ());
+        }
+        SMALL.store(small, Ordering::Relaxed);
+        // From here on, changes must not be remembered as the old window's place.
+        send!(window, c"setFrameAutosaveName:", string("") => Id; i8);
+        let toolbar = if small { null_mut() } else { objects.toolbar };
+        send!(window, c"setToolbar:", toolbar => Id; ());
+        let (style, place) = if small { (SMALL_STYLE, SMALL_PLACE) } else { (FULL_STYLE, FULL_PLACE) };
+        send!(window, c"setStyleMask:", style => usize; ());
+        for button in 0..3 {
+            let button = send!(window, c"standardWindowButton:", button => usize; Id);
+            send!(button, c"setHidden:", i8::from(small) => i8; ());
+        }
+        send!(window, c"setLevel:", if small { FLOATING } else { NORMAL } => isize; ());
+        let behavior = if small { EVERYWHERE } else { 0 };
+        send!(window, c"setCollectionBehavior:", behavior => usize; ());
+        let point = |(x, y): (f32, f32)| Point { x: f64::from(x), y: f64::from(y) };
+        let minimum = point(if small { size } else { MIN_SIZE });
+        send!(window, c"setContentMinSize:", minimum => Point; ());
+        let known = send!(window, c"setFrameUsingName:", string(place) => Id; i8) != 0;
+        if small || !known {
+            send!(window, c"setContentSize:", point(if small { size } else { DEFAULT_SIZE }) => Point; ());
+        }
+        if small && !known {
+            // Starts in the corner that is free most of the time.
+            const GAP: f64 = 16.0;
+            let screen = rect_of(send!(window, c"screen"; Id), c"visibleFrame");
+            let corner = Point {
+                x: screen.origin.x + screen.size.x - minimum.x - GAP,
+                y: screen.origin.y + screen.size.y - GAP,
+            };
+            send!(window, c"setFrameTopLeftPoint:", corner => Point; ());
+        } else if !known {
+            send!(window, c"center"; ());
+        }
+        send!(window, c"setFrameAutosaveName:", string(place) => Id; i8);
+        send!(window, c"makeFirstResponder:", objects.view => Id; i8);
+    }
+}
+
+extern "C" fn left_full_screen(_: Id, _: Sel, _: Id) {
+    change_window();
 }
 
 /// Registers the content view, which is also the delegate described above.
@@ -556,7 +638,11 @@ fn view_class() -> Id {
         add(c"windowWillClose:", window_closes as *const c_void, c"v@:@");
         add(c"applicationWillTerminate:", terminates as *const c_void, c"v@:@");
         add(c"menuNeedsUpdate:", fill_status_menu as *const c_void, c"v@:@");
+        add(c"windowDidExitFullScreen:", left_full_screen as *const c_void, c"v@:@");
         add(c"openWindow:", open_window as *const c_void, c"v@:@");
+        add(c"showFull:", show_full as *const c_void, c"v@:@");
+        add(c"showSmall:", show_small as *const c_void, c"v@:@");
+        add(c"switchSize:", switch_size as *const c_void, c"v@:@");
         add(c"showAbout:", show_about as *const c_void, c"v@:@");
         add(c"showSettings:", show_settings as *const c_void, c"v@:@");
         add(c"openWebsite:", open_website as *const c_void, c"v@:@");
@@ -598,6 +684,7 @@ extern "C" fn redraw_on_main(_: Id) {
 
 extern "C" fn open_window(_: Id, _: Sel, _: Id) {
     let Some(objects) = OBJECTS.get() else { return };
+    change_window();
     let ns_app = shared_application();
     // SAFETY: called on the main thread with live objects.
     unsafe {
@@ -629,6 +716,24 @@ extern "C" fn terminates(_: Id, _: Sel, _: Id) {
 extern "C" fn reopen(view: Id, selector: Sel, sender: Id, _: i8) -> i8 {
     open_window(view, selector, sender);
     0
+}
+
+extern "C" fn show_full(view: Id, selector: Sel, sender: Id) {
+    if let Some(app) = app().as_mut() {
+        app.show_small(false);
+    }
+    open_window(view, selector, sender);
+}
+
+extern "C" fn show_small(view: Id, selector: Sel, sender: Id) {
+    if let Some(app) = app().as_mut() {
+        app.show_small(true);
+    }
+    open_window(view, selector, sender);
+}
+
+extern "C" fn switch_size(view: Id, _: Sel, _: Id) {
+    dispatch(view, Event::Key(Key::Small));
 }
 
 extern "C" fn show_about(view: Id, selector: Sel, sender: Id) {
@@ -663,7 +768,7 @@ extern "C" fn fill_status_menu(view: Id, _: Sel, menu: Id) {
     unsafe { send!(menu, c"removeAllItems"; ()) };
     let heading = if busiest.is_empty() { texts.nothing_uses_network } else { texts.using_network_now };
     add_item(menu, heading, None, "");
-    let open = Some(c"openWindow:");
+    let open = Some(c"showFull:");
     let settings = Some(c"showSettings:");
     let mut items: Vec<Id> = busiest.iter().map(|app| add_item(menu, app, open, "")).collect();
     add_separator(menu);
@@ -672,6 +777,7 @@ extern "C" fn fill_status_menu(view: Id, _: Sel, menu: Id) {
         add_separator(menu);
     }
     items.push(add_item(menu, &fill(texts.open, &[TITLE]), open, ""));
+    items.push(add_item(menu, texts.small_window, Some(c"showSmall:"), ""));
     items.push(add_item(menu, &format!("{}…", texts.settings), settings, ","));
     items.push(add_item(menu, &fill(texts.about, &[TITLE]), Some(c"showAbout:"), ""));
     items.push(add_item(menu, &fill(texts.on_github, &[TITLE]), Some(c"openWebsite:"), ""));
@@ -696,9 +802,20 @@ fn dispatch(view: Id, event: Event) {
     let response = app().as_mut().map_or(Response::Nothing, |app| app.handle(event));
     match response {
         Response::Nothing => {}
+        Response::MoveWindow => move_window(),
         Response::OpenWebsite => open_website(view, null(), null_mut()),
         Response::Redraw | Response::RequestAccess => redraw(view),
         Response::SettingsChanged => apply_settings(),
+    }
+}
+
+/// Lets the pointer that was just pressed drag the window.
+fn move_window() {
+    let Some(objects) = OBJECTS.get() else { return };
+    // SAFETY: called on the main thread while a mouse event is handled.
+    unsafe {
+        let event = send!(shared_application(), c"currentEvent"; Id);
+        send!(objects.window, c"performWindowDragWithEvent:", event => Id; ());
     }
 }
 
@@ -786,20 +903,29 @@ extern "C" fn find(view: Id, _: Sel, _: Id) {
     dispatch(view, Event::Key(Key::Find));
 }
 
-fn bounds(view: Id) -> RectF {
-    // SAFETY: `bounds` returns a CGRect. Intel Macs return structs of this size
-    // through a hidden pointer, which needs the `_stret` entry point.
+/// Asks an object for a rectangle. A null object has an empty one.
+unsafe fn rect_of(object: Id, selector: &CStr) -> RectF {
+    if object.is_null() {
+        return RectF::default();
+    }
+    // SAFETY: the caller names a method that returns a CGRect. Intel Macs return
+    // structs of this size through a hidden pointer, which needs the `_stret`
+    // entry point.
     unsafe {
         #[cfg(target_arch = "x86_64")]
         {
             let function: unsafe extern "C" fn(*mut RectF, Id, Sel) =
                 std::mem::transmute(objc_msgSend_stret as unsafe extern "C" fn());
             let mut out = RectF::default();
-            function(&mut out, view, sel_registerName(c"bounds".as_ptr()));
+            function(&mut out, object, sel_registerName(selector.as_ptr()));
             out
         }
         #[cfg(not(target_arch = "x86_64"))]
-        send!(view, c"bounds"; RectF)
+        {
+            let function: unsafe extern "C" fn(Id, Sel) -> RectF =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            function(object, sel_registerName(selector.as_ptr()))
+        }
     }
 }
 
@@ -813,7 +939,8 @@ fn is_dark(view: Id) -> bool {
 }
 
 extern "C" fn draw(view: Id, _: Sel, _: RectF) {
-    let area = bounds(view);
+    // SAFETY: `bounds` returns a CGRect.
+    let area = unsafe { rect_of(view, c"bounds") };
     // SAFETY: inside drawRect: the view has a window and a current context.
     let (scale, context) = unsafe {
         let window = send!(view, c"window"; Id);

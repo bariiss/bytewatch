@@ -1,6 +1,8 @@
 //! Bytewatch: live network usage per application, with no third-party code.
 
+pub mod alerts;
 pub mod collect;
+pub mod diagnosis;
 pub mod geo;
 pub mod gfx;
 pub mod i18n;

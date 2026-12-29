@@ -33,7 +33,7 @@ impl fmt::Display for Date {
 }
 
 impl Date {
-    fn read(text: &str) -> Option<Self> {
+    pub fn read(text: &str) -> Option<Self> {
         let mut parts = text.splitn(3, '-');
         let date = Self {
             year: parts.next()?.parse().ok()?,
@@ -102,7 +102,8 @@ pub struct Moment {
 }
 
 impl Moment {
-    fn number(self) -> i64 {
+    /// Seconds since 1970, on the clock of the user.
+    pub fn number(self) -> i64 {
         self.date.number() * DAY + i64::from(self.seconds)
     }
 }

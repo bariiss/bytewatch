@@ -33,19 +33,19 @@ impl Format {
         format!("{} {}", self.number(&number), self.bytes[unit])
     }
 
+    /// An amount that a person chose, without trailing zeros.
+    pub fn round_bytes(&self, value: f64) -> String {
+        let (number, unit) = shorten(value, self.bytes.len());
+        format!("{} {}", self.number(&trim(number)), self.bytes[unit])
+    }
+
     pub fn rate(&self, bytes_per_second: f64) -> String {
         self.rate_as(bytes_per_second, |number| number)
     }
 
     /// Axis labels sit on round numbers, so trailing zeros are noise there.
     pub fn axis_rate(&self, bytes_per_second: f64) -> String {
-        self.rate_as(bytes_per_second, |number| {
-            if number.contains('.') {
-                number.trim_end_matches('0').trim_end_matches('.').to_owned()
-            } else {
-                number
-            }
-        })
+        self.rate_as(bytes_per_second, trim)
     }
 
     fn rate_as(&self, bytes_per_second: f64, tidy: impl Fn(String) -> String) -> String {
@@ -115,6 +115,11 @@ impl Format {
     }
 }
 
+/// Drops zeros after the decimal point.
+fn trim(number: String) -> String {
+    if number.contains('.') { number.trim_end_matches('0').trim_end_matches('.').to_owned() } else { number }
+}
+
 /// Turns the digits of other scripts into the ones that Rust reads.
 fn plain_digit(c: char) -> char {
     // Arabic, Persian, Devanagari, Bengali and full-width digits.
@@ -174,6 +179,7 @@ mod tests {
         assert_eq!(PLAIN.axis_rate(5_000_000.0), "5 MB/s");
         assert_eq!(PLAIN.axis_rate(2_500_000.0), "2.5 MB/s");
         assert_eq!(PLAIN.axis_rate(100_000.0), "100 KB/s");
+        assert_eq!([5e9, 2.5e9, 5e8].map(|b| PLAIN.round_bytes(b)), ["5 GB", "2.5 GB", "500 MB"]);
     }
 
     #[test]

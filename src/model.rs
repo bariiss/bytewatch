@@ -1,5 +1,6 @@
 //! Turns raw readings into rates, history and session totals.
 
+use crate::diagnosis::{Diagnosis, Strain};
 use crate::geo;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -287,6 +288,28 @@ impl Series {
         self.taken += 1;
     }
 
+    /// Average over the last `span` seconds.
+    pub fn mean(&self, span: f64) -> Rate {
+        let (mut sum, mut age) = (Rate::default(), 0.0);
+        for sample in self.history.iter().rev() {
+            if age >= span {
+                break;
+            }
+            sum.rx += sample.rate.rx * sample.seconds;
+            sum.tx += sample.rate.tx * sample.seconds;
+            age += sample.seconds;
+        }
+        if age > 0.0 { Rate { rx: sum.rx / age, tx: sum.tx / age } } else { sum }
+    }
+
+    /// The highest speed in each direction, as long as the history reaches.
+    pub fn peak(&self) -> Rate {
+        self.history.iter().fold(Rate::default(), |peak, sample| Rate {
+            rx: peak.rx.max(sample.rate.rx),
+            tx: peak.tx.max(sample.rate.tx),
+        })
+    }
+
     /// The last `span` seconds as at most about `most` points, newest first,
     /// each with its age in seconds. Neighbors are averaged when there are more.
     /// They are grouped by their number, so a group stays the same over time.
@@ -365,6 +388,22 @@ pub struct Connection {
     pub site: Option<Arc<str>>,
     /// Readings since the last traffic.
     idle: u32,
+    /// The lowest latency so far, and how often it was measured.
+    best: f64,
+    measured: u32,
+}
+
+impl Connection {
+    /// Compares the latency with the best one. The first few say little.
+    fn strain(&mut self, quality: &Quality, strain: &mut Strain) {
+        const FEW: u32 = 3;
+        let Some(latency) = quality.latency() else { return };
+        self.best = if self.measured == 0 { latency } else { self.best.min(latency) };
+        self.measured = self.measured.saturating_add(1);
+        if self.measured > FEW {
+            strain.add(quality.weight, latency, self.best);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -375,7 +414,13 @@ pub struct AppTraffic {
 }
 
 impl AppTraffic {
-    fn push(&mut self, deltas: HashMap<Option<Remote>, Delta>, sites: &Sites, seconds: f64) {
+    fn push(
+        &mut self,
+        deltas: HashMap<Option<Remote>, Delta>,
+        sites: &Sites,
+        seconds: f64,
+        strain: &mut Strain,
+    ) {
         let mut sum = Delta::default();
         for connection in self.connections.values_mut() {
             connection.rate = Rate::default();
@@ -389,6 +434,9 @@ impl AppTraffic {
                 connection.total += delta.traffic;
                 connection.quality.advance(delta.quality);
                 connection.idle = 0;
+                if remote.is_some_and(|remote| !geo::is_local(remote.address)) {
+                    connection.strain(&delta.quality, strain);
+                }
                 if connection.site.is_none() {
                     connection.site = remote.and_then(|remote| sites.names.get(&remote.address).cloned());
                 }
@@ -426,6 +474,7 @@ pub enum SortBy {
 pub struct Model {
     pub overall: Series,
     pub apps: HashMap<AppId, AppTraffic>,
+    pub diagnosis: Diagnosis,
     sites: Sites,
 }
 
@@ -461,17 +510,19 @@ impl Model {
         }
 
         self.overall.push(Delta { traffic: reading.total, quality }, seconds);
+        let mut strain = Strain::new(quality.sent, quality.resent);
         for (id, app) in &mut self.apps {
-            app.push(deltas.remove(id).unwrap_or_default(), &self.sites, seconds);
+            app.push(deltas.remove(id).unwrap_or_default(), &self.sites, seconds, &mut strain);
         }
         for (id, delta) in deltas {
             if delta.values().any(|delta| !delta.traffic.is_zero()) {
                 let path = paths.remove(&id).unwrap_or_default();
                 let mut app = AppTraffic { path, ..AppTraffic::default() };
-                app.push(delta, &self.sites, seconds);
+                app.push(delta, &self.sites, seconds, &mut strain);
                 self.apps.insert(id, app);
             }
         }
+        self.diagnosis.update(&self.overall, &self.apps, strain, seconds);
     }
 
     /// Names addresses, also those of connections that are already listed.
