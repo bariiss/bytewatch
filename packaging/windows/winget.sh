@@ -75,8 +75,8 @@ LicenseUrl: $website/blob/main/LICENSE
 ShortDescription: See which apps are using your network, live
 Description: |-
   Bytewatch shows the speed of your network, the apps that use it, and the sites,
-  countries and networks they talk to. It warns about unusual traffic. Nothing
-  leaves your computer.
+  countries and networks they talk to. It warns about unusual traffic. The app
+  itself sends nothing anywhere.
 Moniker: bytewatch
 Tags:
 - bandwidth

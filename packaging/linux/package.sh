@@ -48,8 +48,8 @@ Priority: optional
 Homepage: $website
 Description: $summary
  Bytewatch shows the speed of your network, the apps that use it, and the sites,
- countries and networks they talk to. It warns about unusual traffic. Nothing
- leaves your computer.
+ countries and networks they talk to. It warns about unusual traffic. The app
+ itself sends nothing anywhere.
 END
 dpkg-deb --root-owner-group --build -Zxz "$deb" "$to/bytewatch_$deb_arch.deb"
 
@@ -70,8 +70,8 @@ Recommends: dejavu-sans-fonts
 
 %description
 Bytewatch shows the speed of your network, the apps that use it, and the sites,
-countries and networks they talk to. It warns about unusual traffic. Nothing
-leaves your computer.
+countries and networks they talk to. It warns about unusual traffic. The app
+itself sends nothing anywhere.
 
 %install
 cp -a "$files/usr" "%{buildroot}/"
