@@ -41,6 +41,16 @@ jobs:
       - name: Measure containers
         if: runner.os == 'Linux'
         run: ./tests/containers.sh target/release/bytewatch
+      - name: Answer an assistant
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux)
+              sudo setcap cap_net_raw,cap_sys_ptrace,cap_dac_read_search=ep target/release/bytewatch
+              xvfb-run --auto-servernum python3 tests/mcp.py target/release/bytewatch ;;
+            macOS) python3 tests/mcp.py target/release/bytewatch ;;
+            Windows) python tests/mcp.py target/release/bytewatch.exe ;;
+          esac
       - name: Measure with the action
         id: action
         uses: ./
