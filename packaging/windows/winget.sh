@@ -8,7 +8,7 @@ set -euo pipefail
 
 version=$1 sums=$2 folder=$3
 id=bariiss.Bytewatch
-schema=1.28.0
+schema=1.10.0
 website=https://github.com/bariiss/bytewatch
 
 checksum() {

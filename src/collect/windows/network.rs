@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::DropGuard;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::ptr::{null, null_mut};
+use std::ptr::{NonNull, null, null_mut};
 
 use super::Guid;
 
@@ -222,6 +222,8 @@ fn cost() -> Result<u32, i32> {
     const COST_MANAGER: Guid =
         Guid(0xdcb0_0008, 0x570f, 0x4a9b, [0x8d, 0x69, 0x19, 0x9f, 0xdb, 0xa5, 0x72, 0x3b]);
     const MULTITHREADED: u32 = 0;
+    /// `E_POINTER`
+    const NO_POINTER: i32 = 0x8000_4003_u32.cast_signed();
     const ANY_SERVER: u32 = 1 | 4 | 16;
     /// The first functions of every interface are `QueryInterface`, `AddRef` and
     /// `Release`. The next one here is `GetCost`.
@@ -240,10 +242,11 @@ fn cost() -> Result<u32, i32> {
         let _started = DropGuard::new((), |()| CoUninitialize());
         let mut manager = null_mut();
         check(CoCreateInstance(&LIST_MANAGER, null_mut(), ANY_SERVER, &COST_MANAGER, &mut manager))?;
-        let functions = &**manager.cast::<*const Functions>();
-        let manager = DropGuard::new(manager, |manager| _ = (functions.release)(manager));
+        let manager = NonNull::new(manager).ok_or(NO_POINTER)?;
+        let functions = manager.cast::<NonNull<Functions>>().read().as_ref();
+        let manager = DropGuard::new(manager, |manager| _ = (functions.release)(manager.as_ptr()));
         let mut cost = 0;
-        check((functions.cost)(*manager, &mut cost, null()))?;
+        check((functions.cost)(manager.as_ptr(), &mut cost, null()))?;
         Ok(cost)
     }
 }

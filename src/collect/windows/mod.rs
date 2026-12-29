@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::DropGuard;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::ptr::{null, null_mut};
+use std::ptr::{NonNull, null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
@@ -562,13 +562,12 @@ fn physical_interfaces() -> HashMap<AdapterKey, Traffic> {
 
     let mut table: *mut u8 = null_mut();
     // SAFETY: on success the system allocates the table, freed below.
-    if unsafe { GetIfTable2(&mut table) } != 0 || table.is_null() {
-        return HashMap::new();
-    }
+    let status = unsafe { GetIfTable2(&mut table) };
+    let Some(table) = NonNull::new(table).filter(|_| status == 0) else { return HashMap::new() };
     // SAFETY: the table starts with its row count, followed by that many rows.
     let rows = unsafe {
         let count = table.cast::<u32>().read() as usize;
-        std::slice::from_raw_parts(table.add(FIRST_ROW), count * ROW_SIZE)
+        std::slice::from_raw_parts(table.add(FIRST_ROW).as_ptr(), count * ROW_SIZE)
     };
     let number = |row: &[u8], at: usize| {
         let mut bytes = [0u8; 8];
@@ -593,7 +592,7 @@ fn physical_interfaces() -> HashMap<AdapterKey, Traffic> {
         *entry = Traffic { rx: entry.rx.max(now.rx), tx: entry.tx.max(now.tx) };
     }
     // SAFETY: allocated by GetIfTable2 and not used afterwards.
-    unsafe { FreeMibTable(table) };
+    unsafe { FreeMibTable(table.as_ptr()) };
     found
 }
 
