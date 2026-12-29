@@ -1,0 +1,13 @@
+name: Try
+on: push
+permissions: { contents: read }
+jobs:
+  top:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --release --locked && ./packaging/windows/console.sh target/release/bytewatch.exe target/release/bytewatch.com
+      - run: pip install -q pywinpty pyte && python try.py
+        env: { PYTHONIOENCODING: utf-8 }
