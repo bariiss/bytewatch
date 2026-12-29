@@ -156,7 +156,9 @@ impl Diagnosis {
     fn judge(&self, overall: &Series, apps: &HashMap<AppId, AppTraffic>) -> Finding {
         let (now, longer) = (self.during(WINDOW), self.during(LOSS_WINDOW));
         if let Some(latency) = now.risen() {
-            if let Some(upload) = full_direction(overall.mean(WINDOW), overall.peak()) {
+            let (moved, seconds) = overall.moved(WINDOW);
+            let mean = Rate { rx: moved.rx / seconds, tx: moved.tx / seconds };
+            if let Some(upload) = full_direction(mean, overall.peak()) {
                 return Finding::Full { upload, app: main_app(apps, upload), latency };
             }
             // A single slow server is that server's problem.
@@ -185,18 +187,18 @@ fn full_direction(now: Rate, peak: Rate) -> Option<bool> {
 
 /// The app that moves more than all others together.
 fn main_app(apps: &HashMap<AppId, AppTraffic>, upload: bool) -> Option<AppId> {
-    let rates = apps.iter().map(|(id, app)| {
-        let rate = app.series.mean(WINDOW);
-        (id, if upload { rate.tx } else { rate.rx })
+    let moved = apps.iter().map(|(id, app)| {
+        let (moved, _) = app.series.moved(WINDOW);
+        (id, if upload { moved.tx } else { moved.rx })
     });
     let (mut sum, mut top) = (0.0, None);
-    for (id, rate) in rates {
-        sum += rate;
-        if top.is_none_or(|(_, most)| rate > most) {
-            top = Some((id, rate));
+    for (id, bytes) in moved {
+        sum += bytes;
+        if top.is_none_or(|(_, most)| bytes > most) {
+            top = Some((id, bytes));
         }
     }
-    top.filter(|(_, rate)| *rate > 0.0 && *rate >= sum / 2.0).map(|(id, _)| id.clone())
+    top.filter(|(_, bytes)| *bytes > 0.0 && *bytes >= sum / 2.0).map(|(id, _)| id.clone())
 }
 
 #[cfg(test)]

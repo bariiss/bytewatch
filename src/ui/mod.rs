@@ -384,7 +384,13 @@ impl App {
         if self.settings.small_window == small {
             return Response::Redraw;
         }
+        // Takes over what was being typed.
+        self.finish_editing();
+        self.finish_typed_limit();
         self.settings.small_window = small;
+        if small {
+            self.frozen = None; // There is nothing to continue with.
+        }
         self.page = None;
         self.about = false;
         self.pointer = None;
@@ -552,6 +558,11 @@ impl App {
             }
             Event::Key(Key::Space) => type_into(text, ' '),
             Event::Text(c) => type_into(text, c),
+            Event::Key(_) => {
+                // Other keys do what they always do, after the limit is taken over.
+                let finished = self.finish_typed_limit();
+                return Some(self.handle(event).max(finished));
+            }
             _ => return None,
         }
         Some(Response::Redraw)
@@ -1524,6 +1535,14 @@ mod tests {
         (0..4).for_each(|_| assert_eq!(app.handle(Event::Key(Key::Backspace)), Response::Redraw));
         assert_eq!(app.handle(Event::Click(5.0, 5.0)), Response::SettingsChanged);
         assert!(app.settings.alerts.app_limits.is_empty());
+
+        // So do other keys, and those still do their work.
+        let area = link(&mut app, &Link::AppLimit);
+        click(&mut app, area);
+        type_text(&mut app, "7 mb");
+        assert_eq!(app.handle(Event::Key(Key::Find)), Response::SettingsChanged);
+        assert!(app.searching && app.typed_limit.is_none());
+        assert_eq!(app.settings.alerts.app_limits["game"], 7_000_000);
     }
 
     #[test]
@@ -1586,7 +1605,9 @@ mod tests {
         assert_eq!(app.handle(Event::Text('x')), Response::Nothing);
         assert_eq!(click(&mut app, small::expand_button()), Response::SettingsChanged);
         assert!(!app.is_small());
+        app.handle(Event::Key(Key::Space));
         app.show_small(true);
+        assert!(app.frozen.is_none());
         app.show_settings();
         assert!(!app.is_small() && app.page.is_some());
         app.show_small(true);

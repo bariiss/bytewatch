@@ -288,8 +288,8 @@ impl Series {
         self.taken += 1;
     }
 
-    /// Average over the last `span` seconds.
-    pub fn mean(&self, span: f64) -> Rate {
+    /// Bytes moved in the last `span` seconds, and the seconds there are data for.
+    pub fn moved(&self, span: f64) -> (Rate, f64) {
         let (mut sum, mut age) = (Rate::default(), 0.0);
         for sample in self.history.iter().rev() {
             if age >= span {
@@ -299,7 +299,7 @@ impl Series {
             sum.tx += sample.rate.tx * sample.seconds;
             age += sample.seconds;
         }
-        if age > 0.0 { Rate { rx: sum.rx / age, tx: sum.tx / age } } else { sum }
+        (sum, age)
     }
 
     /// The highest speed in each direction, as long as the history reaches.

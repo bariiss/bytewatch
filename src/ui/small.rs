@@ -2,15 +2,15 @@
 
 use super::view::{Frame, bold};
 use crate::gfx::{Align, Rect};
-use crate::model::Model;
+use crate::model::{AppTraffic, Model};
 
 /// In logical points, before the text size of the user.
 pub const SIZE: (f32, f32) = (290.0, 154.0);
 
 const LISTED: usize = 3;
 const PADDING: f32 = 14.0;
-/// Seconds over which the list compares apps, so that it stays calm.
-const CALM: f64 = 5.0;
+/// All speeds are averages over this many seconds, so that the list stays calm.
+const CALM: f64 = 3.0;
 
 /// Leads back to the full window.
 pub fn expand_button() -> Rect {
@@ -31,15 +31,17 @@ impl Frame<'_> {
                 self.canvas.rect(edge, t.grid, 1.0);
             }
         }
-        let rate = model.overall.rate;
+        let (moved, seconds) = model.overall.moved(CALM);
+        // An app that just appeared did nothing in the seconds before.
+        let per_second = |bytes: f64| bytes / seconds.max(f64::MIN_POSITIVE);
         let y = 19.0;
         for (x, tip, color, value) in
-            [(PADDING, 5.0, t.download, rate.rx), (PADDING + 118.0, -5.0, t.upload, rate.tx)]
+            [(PADDING, 5.0, t.download, moved.rx), (PADDING + 118.0, -5.0, t.upload, moved.tx)]
         {
             let wing = y + tip * 0.2;
             self.canvas.polyline(&[(x + 4.0, y - tip), (x + 4.0, y + tip)], 2.2, color);
             self.canvas.polyline(&[(x, wing), (x + 4.0, y + tip), (x + 8.0, wing)], 2.2, color);
-            self.label(&units.rate(value), (x + 15.0, y), bold(14.0), t.text, Align::Left);
+            self.label(&units.rate(per_second(value)), (x + 15.0, y), bold(14.0), t.text, Align::Left);
         }
 
         let button = expand_button();
@@ -58,9 +60,11 @@ impl Frame<'_> {
         let chart = Rect::new(PADDING, 36.0, SIZE.0 - 2.0 * PADDING, 40.0);
         self.left_to_right(chart, |frame, area| frame.small_chart(area, &model.overall));
 
-        let speed = |rate: crate::model::Rate| rate.rx + rate.tx;
-        let mut apps: Vec<_> =
-            model.apps.iter().map(|(id, app)| (speed(app.series.mean(CALM)), id, app)).collect();
+        let speed = |app: &AppTraffic| {
+            let (moved, _) = app.series.moved(CALM);
+            per_second(moved.rx + moved.tx)
+        };
+        let mut apps: Vec<_> = model.apps.iter().map(|(id, app)| (speed(app), id, app)).collect();
         apps.retain(|(speed, ..)| *speed >= 1.0);
         apps.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
         if apps.is_empty() {
