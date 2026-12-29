@@ -27,8 +27,12 @@
 - 16 languages, and settings for how often to measure, how it looks and more
 - The current speed in the macOS menu bar, the Windows notification area or the panel
   of your Linux desktop
-- `bytewatch run` tells you how much of the network one command used, and can fail
-  if it was too much
+- `bytewatch top` shows it all in the terminal, for example on a server over SSH
+- **Docker, Podman and Kubernetes**: on Linux, the name of the container behind each app
+- `bytewatch run` tells you how much of the network one command used, what changed since
+  the last time, and can fail if it was too much
+- A [GitHub Action](#in-pull-requests) that tells you when a pull request makes your build
+  download more
 - Runs on macOS, Linux and Windows
 - **No dependencies.** The window, the text, the drawing and the measuring are
   all in this repository and talk directly to the operating system.
@@ -105,7 +109,39 @@ StatusNotifierItem. GNOME needs the extension
 [AppIndicator](https://extensions.gnome.org/extension/615/appindicator-support/), which
 Ubuntu already has. Where there is no icon, closing the window quits Bytewatch.
 
-`bytewatch --text` prints the same numbers to the terminal.
+### In the terminal
+
+`bytewatch top` shows the same numbers in the terminal, for example on a server without a
+desktop:
+
+```text
+ Bytewatch                                                      75.8 MB since the start
+ Download 3.32 MB/s                         Upload 173 KB/s
+                          ▂▅▇▆▃                                       ▁▁▂▁▃
+                        ▃▇█████▆▄▁                                   ▅█████▇▅▃
+                       ▆██████████▇▅▃                              ▃▆██████████▆▄▂
+
+ App                                 Download ▼      Upload       Total  Countries
+ node via my-api container            3.13 MB/s    120 KB/s     34.7 MB  US DE
+ postgres via db container            7.64 KB/s   11.9 KB/s     43.8 KB
+ curl via install.sh, sshd                    -           -     29.0 MB  US CA GB
+ 1 Apps   2 Countries   3 Networks   Enter connections   s sort: download   p pause   q quit
+```
+
+The arrow keys choose an app and `Enter` shows its connections. Set `NO_COLOR=1` to turn off
+the colors. `bytewatch --text` prints a plain list every second instead, for scripts.
+
+### Containers
+
+On Linux, Bytewatch names the container that an app runs in: `node via my-api container`.
+This works with Docker, Podman, LXC and containers that Kubernetes starts, where it shows
+the name of the pod. It needs all three rights [described below](#what-each-system-allows).
+
+Containers mostly have a network of their own, so Bytewatch also watches the bridges that
+lead to them. It only counts what leaves the computer, not what containers send to each
+other, and shows no latency for them. The traffic of Podman without root belongs to
+`pasta` or `slirp4netns`, the programs that carry it. On macOS and Windows, containers run
+in a virtual machine, whose traffic belongs to the program that runs it.
 
 ### Small window
 
@@ -311,6 +347,53 @@ bytewatch run --max-download 200MB --max-upload 10MB --json usage.json -- npm ci
 The command always runs to its end; Bytewatch does not cut the connection. In a
 container, add `--cap-add NET_RAW --cap-add SYS_PTRACE`.
 
+To see what changed since an earlier run, give Bytewatch the JSON file of that run:
+
+```sh
+bytewatch run --compare usage.json -- npm ci
+```
+
+```text
+Compared with usage.json
+  Download  210 MB instead of 40.0 MB: +170 MB, 5.2 times as much
+  Upload    312 KB instead of 298 KB: about the same
+  New       binaries.example.com: 168 MB
+```
+
+`--markdown FILE` writes all of this as a report in Markdown.
+
+### In pull requests
+
+This repository is also a GitHub Action. It measures a command, and comments on a pull
+request how that differs from the main branch:
+
+```yaml
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write # For the comment.
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: bariiss/bytewatch@v0.7.0
+        with:
+          command: npm ci
+          max-download: 200MB # Optional: fail above this.
+```
+
+It compares with the last run on the main branch, so it needs to run there once first.
+Give each measurement a `name` when there are several in one repository. Pull requests from
+forks may not write comments; for them, the report is only on the page of the run.
+[`action.yml`](action.yml) lists all options. The action works on Linux, macOS and Windows,
+and saves the numbers in the cache of your repository. Nothing is sent anywhere else.
+
 ## What each system allows
 
 | System | Source of per-app numbers | Rights needed |
@@ -380,7 +463,9 @@ src/
   diagnosis.rs why the connection is slow
   settings.rs what the user chose
   i18n/       the texts in each language
-  run.rs      the "run" command
+  run/        the "run" command
+  top.rs      the live screen in the terminal
+  json.rs     reads and writes JSON
   gfx/        shapes, TrueType text, PNG
   ui/         layout, input and drawing, independent of the system
   platform/   native windows: AppKit, Win32, X11

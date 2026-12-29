@@ -5,7 +5,7 @@ const INTERPRETERS: [&str; 7] = ["node", "nodejs", "python", "ruby", "perl", "ph
 const SHELLS: [&str; 9] = ["sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "tcsh", "csh"];
 
 /// Programs that start others as a formality. Naming them explains nothing.
-const PLUMBING: [&str; 42] = [
+const PLUMBING: [&str; 45] = [
     // Shells and wrappers
     "cmd",
     "powershell",
@@ -30,6 +30,9 @@ const PLUMBING: [&str; 42] = [
     "runc",
     "containerd-shim",
     "containerd-shim-runc-v2",
+    "conmon",
+    "crun",
+    "catatonit",
     "gnome-shell",
     "gnome-session-binary",
     "gnome-session-service",

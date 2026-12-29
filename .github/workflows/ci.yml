@@ -38,6 +38,28 @@ jobs:
       - name: Measure a real download
         shell: bash
         run: ./tests/measure.sh target/release/bytewatch
+      - name: Measure containers
+        if: runner.os == 'Linux'
+        run: ./tests/containers.sh target/release/bytewatch
+      - name: Measure with the action
+        id: action
+        uses: ./
+        with:
+          command: |
+            curl --silent --fail --output /dev/null "https://speed.cloudflare.com/__down?bytes=10000000"
+            echo done
+          name: action test
+          max-download: 20MB
+          comment: false
+          program: target/release/bytewatch
+      - name: Check the numbers of the action
+        shell: bash
+        run: |
+          test "$DOWNLOAD" -gt 9900000 && test "$DOWNLOAD" -lt 11500000
+          grep -q '"complete": true' "$JSON"
+        env:
+          DOWNLOAD: ${{ steps.action.outputs.download-bytes }}
+          JSON: ${{ steps.action.outputs.json }}
       - name: Draw the window in several languages
         shell: bash
         run: |

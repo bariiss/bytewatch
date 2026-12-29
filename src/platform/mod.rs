@@ -13,6 +13,7 @@ mod os;
 
 #[cfg(unix)]
 mod autostart;
+pub mod terminal;
 
 use crate::collect::site_name;
 use crate::settings::Folder;

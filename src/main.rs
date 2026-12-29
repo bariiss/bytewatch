@@ -4,7 +4,7 @@ use bytewatch::gfx::Font;
 use bytewatch::i18n::ENGLISH;
 use bytewatch::model::{Model, SortBy};
 use bytewatch::units::PLAIN;
-use bytewatch::{collect, platform, run, ui};
+use bytewatch::{collect, platform, run, top, ui};
 use std::cell::RefCell;
 use std::process::ExitCode;
 
@@ -12,9 +12,11 @@ const HELP: &str = "\
 Bytewatch: see which apps are using your network, live.
 
 Usage: bytewatch [OPTION]
-       bytewatch run [LIMIT...] [--json FILE] [--] COMMAND [ARGUMENT...]
+       bytewatch top
+       bytewatch run [OPTION...] [--] COMMAND [ARGUMENT...]
 
   (no option)    Open the window
+  top            Show live usage in the terminal, also without a desktop
   run            Run a command, then print how much of the network it used
   --hidden       Start in the menu bar or notification area
   --text         Print live usage to the terminal
@@ -25,6 +27,8 @@ Options of run:
   --max-download SIZE   Exit with code 3 if the command downloads more
   --max-upload SIZE     Exit with code 3 if the command uploads more
   --json FILE           Also write the result to a file, for scripts
+  --compare FILE        Show what changed since the run that wrote this JSON file
+  --markdown FILE       Also write a report in Markdown, for example for a pull request
 
   A SIZE looks like 200MB or 1.5GB. The command always runs to its end. If it
   fails, its own exit code is returned. Exit code 4 means that a limit could not
@@ -55,6 +59,15 @@ fn main() -> ExitCode {
         },
         Some("--text") => {
             print_usage();
+            ExitCode::SUCCESS
+        }
+        Some("top") => {
+            let ended = top::run();
+            collect::shutdown();
+            if let Err(error) = ended {
+                eprintln!("bytewatch: 'top' needs a terminal; use --text instead ({error})");
+                return ExitCode::FAILURE;
+            }
             ExitCode::SUCCESS
         }
         Some("run") => {

@@ -1,0 +1,95 @@
+name: Bytewatch
+description: Measures how much of the network a command uses, and tells a pull request what changed.
+author: Baris Dogu
+branding:
+  icon: activity
+  color: blue
+
+inputs:
+  command:
+    description: What to measure. Runs in Bash, stops at the first error, and can have several lines.
+    required: true
+  name:
+    description: Tells several measurements of one repository apart.
+    default: build
+  max-download:
+    description: Fails when the command downloads more, for example 200MB.
+    default: ""
+  max-upload:
+    description: Fails when the command uploads more.
+    default: ""
+  comment:
+    description: 'Whether to comment on pull requests. Needs the permission "pull-requests: write".'
+    default: "true"
+  working-directory:
+    description: Where to run the command.
+    default: .
+  token:
+    description: Writes the comment.
+    default: ${{ github.token }}
+  program:
+    description: Path of a Bytewatch to use instead of downloading the version of this action.
+    default: ""
+
+outputs:
+  download-bytes:
+    description: Downloaded bytes.
+    value: ${{ steps.measure.outputs.download-bytes }}
+  upload-bytes:
+    description: Uploaded bytes.
+    value: ${{ steps.measure.outputs.upload-bytes }}
+  json:
+    description: Path of a file with all numbers.
+    value: ${{ steps.measure.outputs.json }}
+
+runs:
+  using: composite
+  steps:
+    - id: install
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/packaging/action/install.sh"'
+      env:
+        NAME: ${{ inputs.name }}
+        PROGRAM: ${{ inputs.program }}
+
+    # The last measurement of the main branch. Pull requests can read what it saved.
+    - id: before
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.install.outputs.folder }}/usage.json
+        key: ${{ steps.install.outputs.key }}${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.install.outputs.key }}
+
+    - id: measure
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: '"$GITHUB_ACTION_PATH/packaging/action/measure.sh"'
+      env:
+        BYTEWATCH: ${{ steps.install.outputs.program }}
+        FOLDER: ${{ steps.install.outputs.folder }}
+        COMMAND: ${{ inputs.command }}
+        MAX_DOWNLOAD: ${{ inputs.max-download }}
+        MAX_UPLOAD: ${{ inputs.max-upload }}
+
+    - shell: bash
+      run: '"$GITHUB_ACTION_PATH/packaging/action/report.sh"'
+      env:
+        FOLDER: ${{ steps.install.outputs.folder }}
+        NAME: ${{ inputs.name }}
+        COMMENT: ${{ inputs.comment }}
+        PULL_REQUEST: ${{ github.event.pull_request.number }}
+        GH_TOKEN: ${{ inputs.token }}
+
+    - if: >-
+        steps.measure.outputs.code == '0' &&
+        contains(fromJSON('["push", "schedule", "workflow_dispatch"]'), github.event_name) &&
+        github.ref_name == github.event.repository.default_branch
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.install.outputs.folder }}/usage.json
+        key: ${{ steps.install.outputs.key }}${{ github.run_id }}-${{ github.run_attempt }}
+
+    - shell: bash
+      run: exit "$CODE"
+      env:
+        CODE: ${{ steps.measure.outputs.code }}

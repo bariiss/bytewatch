@@ -1,6 +1,6 @@
 //! What `/proc` and `/sys` say about sockets, processes and interfaces.
 
-use super::{Inode, Port, TCP, UDP};
+use super::{Inode, Port, Side, TCP, UDP, containers};
 use crate::collect::owners::{Owners, Process};
 use crate::collect::routes::Addresses;
 use crate::model::{Owner, Route, Traffic};
@@ -24,11 +24,12 @@ fn has_ptrace(status: &str) -> bool {
     rights.and_then(|rights| u64::from_str_radix(rights.trim(), 16).ok()).unwrap_or(0) & SYS_PTRACE != 0
 }
 
-/// Open sockets by protocol and local port.
-pub fn open_ports() -> HashMap<Port, Vec<Inode>> {
+/// Open sockets by protocol and local port. `folder` is "/proc/net", or that of a
+/// process with a network of its own.
+pub fn open_ports(folder: &str) -> HashMap<Port, Vec<Inode>> {
     let mut found: HashMap<_, Vec<_>> = HashMap::new();
     for (file, protocol) in [("tcp", TCP), ("tcp6", TCP), ("udp", UDP), ("udp6", UDP)] {
-        let table = fs::read_to_string(format!("/proc/net/{file}")).unwrap_or_default();
+        let table = fs::read_to_string(format!("{folder}/{file}")).unwrap_or_default();
         for (port, inode) in table.lines().skip(1).filter_map(socket_line) {
             found.entry((protocol, port)).or_default().push(inode);
         }
@@ -44,19 +45,23 @@ fn socket_line(line: &str) -> Option<(u16, Inode)> {
     (inode != 0).then_some((port, inode))
 }
 
+pub fn process_ids() -> impl Iterator<Item = u32> {
+    let entries = fs::read_dir("/proc").into_iter().flatten().flatten();
+    entries.filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+}
+
 /// Owners by socket inode, for every process we may look into.
 pub fn socket_owners(owners: &mut Owners) -> HashMap<Inode, Arc<Owner>> {
     owners.forget_ended(process);
     let mut found = HashMap::new();
-    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse().ok()) else { continue };
+    for pid in process_ids() {
         let mut owner = None;
-        for descriptor in fs::read_dir(entry.path().join("fd")).into_iter().flatten().flatten() {
+        for descriptor in fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten() {
             let Ok(target) = fs::read_link(descriptor.path()) else { continue };
             let inode = target.to_str().and_then(|target| target.strip_circumfix("socket:[", ']'));
             let inode = inode.and_then(|inode| inode.parse::<Inode>().ok());
             if let Some(inode) = inode {
-                owner = owner.or_else(|| owners.find(pid, process, arguments));
+                owner = owner.or_else(|| owners.find(pid, process, arguments, containers::name));
                 found.extend(owner.clone().map(|owner| (inode, owner)));
             }
         }
@@ -101,7 +106,9 @@ fn interface_names() -> Vec<String> {
         .filter(|name| fs::exists(format!("/sys/class/net/{name}/device")).unwrap_or(false))
         .collect();
     if physical.is_empty() {
-        return all; // Containers only have virtual interfaces.
+        // Inside a container there are only virtual interfaces.
+        let attached = |name: &str| fs::exists(format!("/sys/class/net/{name}/master")).unwrap_or(false);
+        return all.into_iter().filter(|name| !attached(name) && !leads_to_containers(name)).collect();
     }
     // Cloud machines can expose one card twice, with the fast path attached to
     // the main interface. The main one already counts both.
@@ -126,14 +133,41 @@ pub fn interfaces() -> Vec<(String, Traffic)> {
         .collect()
 }
 
+/// Whether an interface connects this machine with containers on it: a bridge, or
+/// one end of a virtual cable, unless our own way out is through it.
+fn leads_to_containers(name: &str) -> bool {
+    let read = |file: &str| fs::read_to_string(format!("/sys/class/net/{name}/{file}")).unwrap_or_default();
+    let has = |file: &str| fs::exists(format!("/sys/class/net/{name}/{file}")).unwrap_or(false);
+    // Whatever is attached to a bridge is counted there.
+    if has("device") || has("master") || has("tun_flags") {
+        return false;
+    }
+    let cable = read("ifindex") != read("iflink") && !read("uevent").contains("DEVTYPE=");
+    let routes = fs::read_to_string("/proc/net/route").unwrap_or_default();
+    (has("bridge") || cable) && !is_way_out(&routes, name)
+}
+
+/// Whether `/proc/net/route` has a default route through this interface.
+fn is_way_out(routes: &str, name: &str) -> bool {
+    routes.lines().any(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        fields.next() == Some(name) && fields.next() == Some("00000000")
+    })
+}
+
 /// Interfaces whose packets belong to apps, by index: those that lead off this
-/// machine, and the tunnels, where the packets of apps can still be told apart.
-pub fn watched_interfaces() -> HashMap<i32, Option<Route>> {
+/// machine or to containers, and the tunnels, where the packets of apps can still be
+/// told apart.
+pub fn watched_interfaces() -> HashMap<i32, Side> {
     let index =
         |name: &str| fs::read_to_string(format!("/sys/class/net/{name}/ifindex")).ok()?.trim().parse().ok();
-    let tunnels = all_interfaces().into_iter().filter(|name| route(name) == Some(Route::Vpn));
-    let watched = interface_names().into_iter().chain(tunnels);
-    watched.filter_map(|name| Some((index(&name)?, route(&name)))).collect()
+    let all = all_interfaces();
+    let tunnels = all.iter().filter(|name| route(name) == Some(Route::Vpn)).cloned();
+    let outside = interface_names().into_iter().chain(tunnels);
+    let outside = outside.map(|name| (index(&name), Side::Outside(route(&name))));
+    let containers = all.iter().filter(|name| leads_to_containers(name));
+    let containers = containers.map(|name| (index(name), Side::Containers));
+    containers.chain(outside).filter_map(|(index, side)| Some((index?, side))).collect()
 }
 
 /// How an interface leads to the network. What is not clear, such as a bridge or a
@@ -219,6 +253,13 @@ mod tests {
         assert_eq!(addresses().get(&Ipv4Addr::LOCALHOST.into()), Some(&None));
         assert_eq!(route("not there"), None);
         assert!(!watched_interfaces().is_empty());
+    }
+
+    #[test]
+    fn the_way_out_does_not_lead_to_containers() {
+        let routes = "Iface\tDestination\tGateway\neth0\t00000000\t010011AC\ndocker0\t000011AC\t00000000\n";
+        assert!(is_way_out(routes, "eth0") && !is_way_out(routes, "docker0") && !is_way_out("", "eth0"));
+        assert!(!leads_to_containers("lo"));
     }
 
     #[test]

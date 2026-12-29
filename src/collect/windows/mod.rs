@@ -153,7 +153,7 @@ impl Collector {
         let mut owner = |pid: u32, unknown: &str| {
             const SYSTEM: u32 = 4;
             let process = |pid: u32| self.started.get(&pid).cloned().or_else(|| process(pid));
-            let found = self.owners.find(pid, process, arguments);
+            let found = self.owners.find(pid, process, arguments, |_| None);
             found.unwrap_or_else(|| Arc::new(Owner::from(if pid <= SYSTEM { "System" } else { unknown })))
         };
         let listeners = tcp::listening().into_iter();

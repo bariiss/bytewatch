@@ -5,7 +5,7 @@
 //! not overflow a socket buffer and no system call per packet is needed.
 
 use super::sockets::TcpSocket;
-use super::{Inode, Port, SOCK_DGRAM, TCP, UDP, open_socket, proc};
+use super::{Inode, Port, SOCK_DGRAM, Side, Socket, TCP, UDP, containers, open_socket, proc};
 use crate::collect::owners::Owners;
 use crate::model::{Owner, Protocol, Quality, Remote, Route, Traffic, Usage};
 use std::collections::{HashMap, HashSet};
@@ -45,9 +45,93 @@ struct PollEntry {
 struct State {
     traffic: HashMap<(Port, Remote), (Traffic, Option<Route>)>,
     owners: HashMap<Port, Arc<Owner>>,
+    /// The same for the networks of containers.
+    inside: HashMap<(Socket, Remote), Traffic>,
+    inside_owners: HashMap<Socket, Arc<Owner>>,
+    /// Other ends seen before the last sample, because a packet can be counted on one
+    /// side just before a sample and on the other side just after it.
+    before: Ends,
     /// Ports already looked up since the last sample, found or not.
-    looked_up: HashSet<Port>,
+    looked_up: HashSet<(Option<IpAddr>, Port)>,
     lookup_wanted: bool,
+}
+
+/// Which other ends the connections had on each side.
+#[derive(Default)]
+struct Ends {
+    outside: HashSet<Remote>,
+    inside: HashSet<Remote>,
+}
+
+impl State {
+    fn add(&mut self, side: Side, packet: &Packet) {
+        let Some(Header { protocol, source, destination }) = packet.header else { return };
+        // What goes out to a container is what the container receives.
+        let sent = packet.outgoing == (side != Side::Containers);
+        let ((address, port), (remote, remote_port), traffic) = if sent {
+            (source, destination, Traffic { rx: 0, tx: packet.bytes })
+        } else {
+            (destination, source, Traffic { rx: packet.bytes, tx: 0 })
+        };
+        let port = (protocol, port);
+        let protocol = if protocol == TCP { Protocol::Tcp } else { Protocol::Udp };
+        let remote = Remote { address: remote, port: remote_port, protocol };
+        let (key, known) = match side {
+            Side::Outside(route) => {
+                let entry = self.traffic.entry((port, remote)).or_default();
+                entry.0 += traffic;
+                entry.1 = route;
+                ((None, port), self.owners.contains_key(&port))
+            }
+            Side::Containers => {
+                let socket = (address, port);
+                *self.inside.entry((socket, remote)).or_default() += traffic;
+                ((Some(address), port), self.inside_owners.contains_key(&socket))
+            }
+        };
+        if !known && self.looked_up.insert(key) {
+            self.lookup_wanted = true;
+        }
+    }
+
+    /// The traffic of containers passes twice: with their own address, and with that
+    /// of this computer. Only the first tells whose it is, and only the second that it
+    /// leaves the computer.
+    fn take(&mut self) -> Vec<(Port, Usage)> {
+        let (outside, inside) = (std::mem::take(&mut self.traffic), std::mem::take(&mut self.inside));
+        let routes: HashMap<Remote, Option<Route>> =
+            outside.iter().map(|((_, remote), (_, route))| (*remote, *route)).collect();
+        let ends = Ends {
+            outside: routes.keys().copied().collect(),
+            inside: inside.keys().map(|(_, remote)| *remote).collect(),
+        };
+        let mut found = Vec::new();
+        let mut add = |owner: &Arc<Owner>, port, remote, route, traffic| {
+            let (owner, remote) = (Arc::clone(owner), Some(remote));
+            found.push((port, Usage { owner, remote, route, traffic, quality: Quality::default() }));
+        };
+        let mut counted = HashSet::new();
+        for ((socket, remote), traffic) in inside {
+            let leaves = ends.outside.contains(&remote) || self.before.outside.contains(&remote);
+            if leaves && let Some(owner) = self.inside_owners.get(&socket) {
+                counted.insert((socket.1, remote));
+                let route = routes.get(&remote).copied().flatten();
+                add(owner, socket.1, remote, route, traffic);
+            }
+        }
+        for ((port, remote), (traffic, route)) in outside {
+            let Some(owner) = self.owners.get(&port) else { continue };
+            // Docker keeps the public port of a container open with this program, even
+            // though the packets go straight to the container.
+            let forwarded = owner.app.name == "docker-proxy"
+                && (ends.inside.contains(&remote) || self.before.inside.contains(&remote));
+            if !forwarded && !counted.contains(&(port, remote)) {
+                add(owner, port, remote, route, traffic);
+            }
+        }
+        self.before = ends;
+        found
+    }
 }
 
 #[derive(Default)]
@@ -84,21 +168,18 @@ impl Capture {
         let open = self.0.resolve();
         let mut state = self.0.state();
         let state = &mut *state;
-        let traffic = std::mem::take(&mut state.traffic);
         state.looked_up.clear();
-        let apps = traffic
-            .iter()
-            .filter_map(|(key, (traffic, route))| {
-                let (port, remote) = key;
-                let quality = qualities.get(key).copied().unwrap_or_default();
-                let owner = Arc::clone(state.owners.get(port)?);
-                Some(Usage { owner, remote: Some(*remote), route: *route, traffic: *traffic, quality })
-            })
-            .collect();
-        let active: HashSet<Port> = traffic.into_keys().map(|(port, _)| port).collect();
+        let active: HashSet<Port> = state.traffic.keys().map(|(port, _)| *port).collect();
+        let active_inside: HashSet<Socket> = state.inside.keys().map(|(socket, _)| *socket).collect();
+        let mut apps = state.take();
+        for (port, usage) in &mut apps {
+            let quality = usage.remote.and_then(|remote| qualities.get(&(*port, remote)));
+            usage.quality = quality.copied().unwrap_or_default();
+        }
         // Keep the owner of a closed port while its last bytes trickle in.
-        state.owners.retain(|port, _| open.contains(port) || active.contains(port));
-        apps
+        state.owners.retain(|port, _| open.ports.contains(port) || active.contains(port));
+        state.inside_owners.retain(|at, _| open.sockets.contains(at) || active_inside.contains(at));
+        apps.into_iter().map(|(_, usage)| usage).collect()
     }
 }
 
@@ -117,15 +198,8 @@ impl Shared {
             }
             let mut state = self.state();
             while let Some(packet) = ring.next() {
-                if let Some(route) = watched.get(&packet.interface)
-                    && let Some((port, remote, bytes)) = packet.traffic
-                {
-                    let entry = state.traffic.entry((port, remote)).or_default();
-                    entry.0 += bytes;
-                    entry.1 = *route;
-                    if !state.owners.contains_key(&port) && state.looked_up.insert(port) {
-                        state.lookup_wanted = true;
-                    }
+                if let Some(side) = watched.get(&packet.interface) {
+                    state.add(*side, &packet);
                 }
             }
             if state.lookup_wanted {
@@ -155,27 +229,43 @@ impl Shared {
     }
 
     /// Updates the owners of all open ports and returns those ports.
-    fn resolve(&self) -> HashSet<Port> {
-        let active: Vec<Port> = self.state().traffic.keys().map(|(port, _)| *port).collect();
-        let sockets = proc::open_ports();
+    fn resolve(&self) -> Open {
+        let (active, active_inside) = {
+            let state = self.state();
+            let active: Vec<Port> = state.traffic.keys().map(|(port, _)| *port).collect();
+            let inside: Vec<Socket> = state.inside.keys().map(|(socket, _)| *socket).collect();
+            (active, inside)
+        };
+        let ports = proc::open_ports("/proc/net");
+        let sockets = if active_inside.is_empty() { HashMap::new() } else { containers::open_sockets() };
         let mut processes = self.processes.lock().unwrap_or_else(PoisonError::into_inner);
         let unknown = |inodes: &Vec<Inode>| !inodes.iter().any(|inode| processes.sockets.contains_key(inode));
-        if active.iter().any(|port| sockets.get(port).is_some_and(unknown)) {
+        if active.iter().any(|port| ports.get(port).is_some_and(unknown))
+            || active_inside.iter().any(|socket| sockets.get(socket).is_some_and(unknown))
+        {
             processes.sockets = proc::socket_owners(&mut processes.owners);
         }
+        let owner =
+            |inodes: &Vec<Inode>| inodes.iter().find_map(|inode| processes.sockets.get(inode)).cloned();
         let mut state = self.state();
-        for (port, inodes) in &sockets {
-            if let Some(owner) = inodes.iter().find_map(|inode| processes.sockets.get(inode)) {
-                state.owners.insert(*port, Arc::clone(owner));
-            }
-        }
-        sockets.into_keys().collect()
+        state.owners.extend(ports.iter().filter_map(|(port, inodes)| Some((*port, owner(inodes)?))));
+        let inside = sockets.iter().filter_map(|(socket, inodes)| Some((*socket, owner(inodes)?)));
+        state.inside_owners.extend(inside);
+        Open { ports: ports.into_keys().collect(), sockets: sockets.into_keys().collect() }
     }
+}
+
+struct Open {
+    ports: HashSet<Port>,
+    sockets: HashSet<Socket>,
 }
 
 struct Packet {
     interface: i32,
-    traffic: Option<(Port, Remote, Traffic)>,
+    outgoing: bool,
+    bytes: u64,
+    /// `None` for anything but TCP and UDP.
+    header: Option<Header>,
 }
 
 /// A `TPACKET_V2` receive ring.
@@ -281,17 +371,12 @@ fn read_frame(frame: &[u8; Ring::FRAME]) -> Packet {
     let word = |at: usize| u32::from_ne_bytes([frame[at], frame[at + 1], frame[at + 2], frame[at + 3]]);
     let start = usize::from(u16::from_ne_bytes([frame[PACKET_START], frame[PACKET_START + 1]]));
     let end = start.saturating_add(word(CAPTURED) as usize).min(frame.len());
-    let bytes = u64::from(word(LENGTH));
-    let traffic = frame.get(start..end).and_then(read_header).map(|header| {
-        let (local, (address, port), traffic) = if frame[DIRECTION] == OUTGOING {
-            (header.source, header.destination, Traffic { rx: 0, tx: bytes })
-        } else {
-            (header.destination, header.source, Traffic { rx: bytes, tx: 0 })
-        };
-        let protocol = if header.protocol == TCP { Protocol::Tcp } else { Protocol::Udp };
-        ((header.protocol, local.1), Remote { address, port, protocol }, traffic)
-    });
-    Packet { interface: word(INTERFACE).cast_signed(), traffic }
+    Packet {
+        interface: word(INTERFACE).cast_signed(),
+        outgoing: frame[DIRECTION] == OUTGOING,
+        bytes: u64::from(word(LENGTH)),
+        header: frame.get(start..end).and_then(read_header),
+    }
 }
 
 /// The interesting parts of an IP packet.
@@ -367,10 +452,75 @@ mod tests {
         frame[96..100].copy_from_slice(&[9, 9, 9, 9]);
         frame[100..104].copy_from_slice(&[0x13, 0x88, 0x01, 0xbb]);
         let packet = read_frame(&frame);
-        assert_eq!(packet.interface, 2);
-        let remote = Remote { address: [9, 9, 9, 9].into(), port: 443, protocol: Protocol::Udp };
-        assert_eq!(packet.traffic, Some(((UDP, 5000), remote, Traffic { rx: 0, tx: 1500 })));
+        assert_eq!((packet.interface, packet.outgoing, packet.bytes), (2, true, 1500));
+        let header = packet.header.unwrap();
+        assert_eq!((header.protocol, header.source.1), (UDP, 5000));
+        assert_eq!(header.destination, ([9, 9, 9, 9].into(), 443));
         frame[14..16].copy_from_slice(&u16::MAX.to_ne_bytes());
-        assert_eq!(read_frame(&frame).traffic, None);
+        assert_eq!(read_frame(&frame).header, None);
+    }
+
+    /// A state in which one program is known on each side.
+    fn state(host: (u16, &str), container: (Socket, &str)) -> State {
+        let owner = |name: &str| Arc::new(Owner::from(name));
+        State {
+            owners: HashMap::from([((TCP, host.0), owner(host.1))]),
+            inside_owners: HashMap::from([(container.0, owner(container.1))]),
+            ..State::default()
+        }
+    }
+
+    fn taken(state: &mut State) -> Vec<(String, Traffic, Option<Route>)> {
+        let mut found: Vec<_> = state
+            .take()
+            .into_iter()
+            .map(|(_, usage)| (usage.owner.app.name.clone(), usage.traffic, usage.route))
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found
+    }
+
+    const HERE: [u8; 4] = [192, 168, 1, 5];
+    const CONTAINER: [u8; 4] = [172, 17, 0, 2];
+    const THERE: ([u8; 4], u16) = ([9, 9, 9, 9], 443);
+
+    fn packet(from: ([u8; 4], u16), to: ([u8; 4], u16), outgoing: bool) -> Packet {
+        let end = |(address, port): ([u8; 4], u16)| (IpAddr::from(address), port);
+        let header = Header { protocol: TCP, source: end(from), destination: end(to) };
+        Packet { interface: 1, outgoing, bytes: 100, header: Some(header) }
+    }
+
+    #[test]
+    fn containers_are_counted_once_and_by_name() {
+        let out = Side::Outside(Some(Route::Cable));
+        let mut state = state((4000, "stale"), ((CONTAINER.into(), (TCP, 4000)), "node"));
+        // A request leaves the container, then the computer. The answer comes back.
+        state.add(Side::Containers, &packet((CONTAINER, 4000), THERE, false));
+        state.add(out, &packet((HERE, 4000), THERE, true));
+        state.add(out, &packet(THERE, (HERE, 4000), false));
+        state.add(Side::Containers, &packet(THERE, (CONTAINER, 4000), true));
+        let both = Traffic { rx: 100, tx: 100 };
+        assert_eq!(taken(&mut state), [("node".into(), both, Some(Route::Cable))]);
+        // Just after a sample, only one side was seen so far.
+        state.add(Side::Containers, &packet(THERE, (CONTAINER, 4000), true));
+        assert_eq!(taken(&mut state), [("node".into(), Traffic { rx: 100, tx: 0 }, None)]);
+        assert!(taken(&mut state).is_empty());
+        // What stays on this computer is not network use.
+        state.add(Side::Containers, &packet((CONTAINER, 4000), ([10, 96, 0, 1], 80), false));
+        assert!(taken(&mut state).is_empty());
+    }
+
+    #[test]
+    fn a_published_port_belongs_to_the_container() {
+        let out = Side::Outside(None);
+        let mut state = state((8080, "docker-proxy"), ((CONTAINER.into(), (TCP, 80)), "nginx"));
+        state.add(out, &packet(THERE, (HERE, 8080), false));
+        state.add(Side::Containers, &packet(THERE, (CONTAINER, 80), true));
+        let received = Traffic { rx: 100, tx: 0 };
+        assert_eq!(taken(&mut state), [("nginx".into(), received, None)]);
+        // Sometimes the program really passes the data on.
+        let other = ([8, 8, 4, 4], 5000);
+        state.add(out, &packet(other, (HERE, 8080), false));
+        assert_eq!(taken(&mut state), [("docker-proxy".into(), received, None)]);
     }
 }

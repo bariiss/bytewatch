@@ -4,6 +4,7 @@
 //! socket statistics are used, which miss UDP and very short connections.
 //! Either way, whatever cannot be tied to an app is reported as unattributed.
 
+mod containers;
 mod listeners;
 mod lookups;
 mod metered;
@@ -16,7 +17,7 @@ use super::metered::Metered;
 use super::owners::Owners;
 use super::routes::Routes;
 use super::{Counters, Notice};
-use crate::model::{Owner, Reading, Usage};
+use crate::model::{Owner, Reading, Route, Usage};
 use listeners::Listeners;
 use lookups::Lookups;
 use packets::Capture;
@@ -24,6 +25,7 @@ use sockets::{SocketCounters, TcpSocket};
 use std::collections::HashMap;
 use std::ffi::c_int;
 use std::io;
+use std::net::IpAddr;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::Arc;
 
@@ -39,6 +41,16 @@ const UDP: u8 = 17;
 type Inode = u64;
 /// Protocol and local port.
 type Port = (u8, u16);
+/// An end of a connection in the network of a container.
+type Socket = (IpAddr, Port);
+
+/// What is on the other side of a network interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Outside(Option<Route>),
+    /// Their addresses only mean something on this computer.
+    Containers,
+}
 
 enum Source {
     /// Without `lookups` only the names of sites are missing.

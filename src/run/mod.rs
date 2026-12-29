@@ -1,11 +1,15 @@
 //! `bytewatch run`: measures the network use of one command.
 
+mod compare;
+
 use crate::collect::{self, Session};
 use crate::geo;
 use crate::i18n::ENGLISH;
+use crate::json::quoted;
 use crate::model::{Quality, Reading, Traffic};
 use crate::platform;
 use crate::units::PLAIN;
+use compare::Before;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -26,6 +30,8 @@ struct Options {
     max_download: Option<u64>,
     max_upload: Option<u64>,
     json: Option<PathBuf>,
+    markdown: Option<PathBuf>,
+    compare: Option<PathBuf>,
 }
 
 impl Options {
@@ -55,7 +61,8 @@ impl Options {
                 Some((name, value)) => (name, Some(OsString::from(value))),
                 None => (&*text, None),
             };
-            if !["--max-download", "--max-upload", "--json"].contains(&name) {
+            let known = ["--max-download", "--max-upload", "--json", "--markdown", "--compare"];
+            if !known.contains(&name) {
                 return Err(format!("unknown option '{name}' for 'run'"));
             }
             let value = match value {
@@ -69,7 +76,9 @@ impl Options {
             match name {
                 "--max-download" => options.max_download = Some(size(name, &value)?),
                 "--max-upload" => options.max_upload = Some(size(name, &value)?),
-                _ => options.json = Some(value.into()),
+                "--json" => options.json = Some(value.into()),
+                "--markdown" => options.markdown = Some(value.into()),
+                _ => options.compare = Some(value.into()),
             }
         }
         if rest.is_empty() {
@@ -110,6 +119,14 @@ pub fn run(arguments: &[OsString]) -> i32 {
             return 2;
         }
     };
+    // Before the command runs, because it may take long and may replace the file.
+    let before = match options.compare.as_deref().map(Before::read).transpose() {
+        Ok(before) => before,
+        Err(message) => {
+            eprintln!("bytewatch: {message}");
+            return 2;
+        }
+    };
     let (program, arguments) = (&command[0], &command[1..]);
     let (ready, is_ready) = channel();
     let (steps, wait_for) = channel();
@@ -137,8 +154,12 @@ pub fn run(arguments: &[OsString]) -> i32 {
         Ok(status) => {
             let name = program.to_string_lossy();
             eprint!("\n{}", used.report(&name, elapsed));
-            let exceeded = options.exceeded(used.total);
-            for (_, message) in &exceeded {
+            if let (Some(before), Some(path)) = (&before, &options.compare) {
+                eprint!("{}", before.report(&used, path));
+            }
+            let exceeded: Vec<_> =
+                options.exceeded(used.total).into_iter().map(|(_, message)| message).collect();
+            for message in &exceeded {
                 eprintln!("bytewatch: {message}");
             }
             let code = exit_code(status);
@@ -148,11 +169,15 @@ pub fn run(arguments: &[OsString]) -> i32 {
                     "bytewatch: the limit was not checked, because part of the traffic was not visible"
                 );
             }
-            if let Some(path) = &options.json
-                && let Err(error) = std::fs::write(path, used.json(&name, code, elapsed, &options))
-            {
-                eprintln!("bytewatch: cannot write {}: {error}", path.display());
-                failed = 1;
+            let json = options.json.as_ref().map(|path| (path, used.json(&name, code, elapsed, &options)));
+            let markdown = options.markdown.as_ref();
+            let markdown =
+                markdown.map(|path| (path, compare::markdown(&used, before.as_ref(), elapsed, &exceeded)));
+            for (path, text) in json.into_iter().chain(markdown) {
+                if let Err(error) = std::fs::write(path, text) {
+                    eprintln!("bytewatch: cannot write {}: {error}", path.display());
+                    failed = 1;
+                }
             }
             if code == 0 { failed } else { code }
         }
@@ -353,23 +378,23 @@ fn rows(group: &HashMap<String, Traffic>) -> Vec<(&str, Traffic)> {
     group.iter().map(|(name, traffic)| (name.as_str(), *traffic)).collect()
 }
 
-/// Text as JSON writes it.
-fn quoted(text: &str) -> String {
-    let mut out = String::from("\"");
-    for c in text.chars() {
-        match c {
-            '"' | '\\' => out.extend(['\\', c]),
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What programs downloaded, each from an address with a name.
+    pub fn used(rows: &[(&str, [u8; 4], &str, u64)]) -> Used {
+        let mut used = Used { complete: true, ..Used::default() };
+        for (program, address, site, rx) in rows {
+            let owner = Arc::new(Owner { app: (*program).into(), processes: vec![1], ..Owner::default() });
+            let remote = Remote { address: (*address).into(), port: 443, protocol: Protocol::Tcp };
+            let traffic = Traffic { rx: *rx, tx: 0 };
+            let apps = vec![Usage { owner, remote: Some(remote), traffic, ..Usage::default() }];
+            let sites = vec![((*address).into(), (*site).into())];
+            used.add(&Reading { apps, sites, ..Reading::default() }, 1);
+        }
+        used
+    }
 
     #[test]
     fn programs_come_from_the_search_path_only() {

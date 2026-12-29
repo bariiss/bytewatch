@@ -268,7 +268,7 @@ extern "C" fn on_description(block: *const Block, properties: Ref) {
     }
     let id = id_of(block);
     let mut state = state();
-    let owner = state.owners.find(owner_id(api, properties), process, arguments);
+    let owner = state.owners.find(owner_id(api, properties), process, arguments, |_| None);
     if let Some(source) = state.sources.get_mut(&id).filter(|source| source.owner.is_none()) {
         source.owner = owner;
     }
@@ -316,7 +316,7 @@ extern "C" fn on_counts(block: *const Block, properties: Ref) {
         Some(owner) => Arc::clone(owner),
         None => {
             let id = owner_id(api, properties);
-            let owner = state.owners.find(id, process, arguments).unwrap_or_else(|| {
+            let owner = state.owners.find(id, process, arguments, |_| None).unwrap_or_else(|| {
                 let name = string(properties, api.key_process_name).unwrap_or_else(|| format!("PID {id}"));
                 Arc::new(Owner::from(name.replace(char::is_control, "\u{fffd}").as_str()))
             });
