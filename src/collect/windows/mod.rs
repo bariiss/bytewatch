@@ -16,6 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 const ERROR_ACCESS_DENIED: u32 = 5;
 const EVENT_TRACE_CONTROL_STOP: u32 = 1;
@@ -183,6 +184,18 @@ impl Collector {
         // between the two is only meaningful when there are no events at all.
         let (complete, metered) = (self.sees_apps(), self.metered.get());
         Reading { total, apps, complete, interfaces, sites, listeners, metered }
+    }
+
+    /// Ends the session, which makes Windows hand over the events that it still holds.
+    /// Otherwise they can take seconds to arrive. `false` if that did not work out.
+    pub fn finish(&mut self) -> bool {
+        const LONGEST: Duration = Duration::from_secs(10);
+        shutdown();
+        let end = Instant::now() + LONGEST;
+        while self.sees_apps() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        !self.sees_apps()
     }
 
     /// Other programs can end the session, and then no more events arrive.

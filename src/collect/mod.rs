@@ -119,6 +119,14 @@ impl Session {
         Update { reading, seconds, notice: self.collector.notice() }
     }
 
+    /// Ends the measurement and returns what was not reported yet.
+    pub fn finish(mut self) -> Update {
+        let notice = self.collector.notice();
+        #[cfg(windows)]
+        let notice = if self.collector.finish() { notice } else { Some(Notice::WindowsTotalsOnly) };
+        Update { notice, ..self.sample() }
+    }
+
     /// Whether traffic can be tied to processes at all.
     pub fn sees_apps(&self) -> bool {
         self.collector.sees_apps()

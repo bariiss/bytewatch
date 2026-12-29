@@ -2,7 +2,7 @@
 
 mod compare;
 
-use crate::collect::{self, Session};
+use crate::collect::{self, Session, Update};
 use crate::geo;
 use crate::i18n::ENGLISH;
 use crate::json::quoted;
@@ -230,8 +230,8 @@ fn exit_code(status: ExitStatus) -> i32 {
 /// `root` is dropped.
 fn measure(ready: &Sender<Result<(), &'static str>>, root: &Receiver<u32>) -> Used {
     const INTERVAL: Duration = Duration::from_millis(500);
-    // The last bytes are reported with a delay, on Windows of up to a second.
-    const SETTLE: Duration = Duration::from_millis(if cfg!(windows) { 1300 } else { 300 });
+    // The last bytes are reported with a delay.
+    const SETTLE: Duration = Duration::from_millis(300);
 
     let mut session = Session::start();
     if !session.sees_apps() {
@@ -246,19 +246,18 @@ fn measure(ready: &Sender<Result<(), &'static str>>, root: &Receiver<u32>) -> Us
     let _ = ready.send(Ok(()));
     let mut used = Used { complete: session.notice().is_none(), ..Used::default() };
     let Ok(id) = root.recv() else { return used };
-    let mut add_sample = || {
-        let update = session.sample();
+    let mut add = |update: Update| {
         used.add(&update.reading, id);
         // The measurement can break off while the command runs.
         used.complete &= update.notice.is_none();
     };
     while root.recv_timeout(INTERVAL) == Err(RecvTimeoutError::Timeout) {
-        add_sample();
+        add(session.sample());
     }
-    for _ in 0..2 {
-        std::thread::sleep(SETTLE);
-        add_sample();
-    }
+    std::thread::sleep(SETTLE);
+    add(session.sample());
+    std::thread::sleep(SETTLE);
+    add(session.finish());
     used
 }
 
