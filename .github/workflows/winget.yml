@@ -3,7 +3,6 @@ name: winget
 # Writes the files for winget and installs Bytewatch with them. Sending them to
 # github.com/microsoft/winget-pkgs is up to the maintainer.
 on:
-  pull_request:
   workflow_call:
     inputs:
       version:
@@ -25,19 +24,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
+        os: [windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     defaults:
       run:
         shell: bash
     env:
-      VERSION: 0.5.0
+      VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v7
       - run: |
           curl -fsSLO "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/SHA256SUMS"
-          echo "$(printf %064d 0)  bytewatch-aarch64-pc-windows-msvc.zip" >> SHA256SUMS
           ./packaging/windows/winget.sh "$VERSION" SHA256SUMS manifests
       - name: Install and start
         shell: pwsh
