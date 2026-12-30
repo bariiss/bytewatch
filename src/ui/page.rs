@@ -20,6 +20,7 @@ pub enum Action {
     Appearance(Appearance),
     TextSize(u32),
     OpenAtLogin(bool),
+    NewVersions(bool),
     KeepRunning(bool),
     MenuBarSpeeds(bool),
     Interval(u32),
@@ -73,6 +74,8 @@ pub struct State<'a> {
     pub renews_on: Option<Date>,
     /// The system does not let us tell the user about alerts.
     pub notifications_off: bool,
+    /// The window shows another computer, so what belongs to this one is missing.
+    pub is_remote: bool,
 }
 
 enum Shape {
@@ -146,6 +149,10 @@ impl Page {
         if let Some(on) = state.open_at_login {
             page.toggle(texts.open_at_login, None, on, Action::OpenAtLogin(!on));
         }
+        if !state.is_remote {
+            let (on, help) = (settings.new_versions, Some(texts.new_versions_help));
+            page.toggle(texts.new_versions, help, on, Action::NewVersions(!on));
+        }
         if state.has_status_item {
             let choices = [true, false];
             page.choice(
@@ -164,11 +171,13 @@ impl Page {
         page.close_card();
 
         page.open_card(texts.measurement);
-        let help = Some(texts.update_every_help);
-        page.choice(texts.update_every, help, INTERVALS, settings.interval, Action::Interval, |interval| {
-            let seconds = (f64::from(interval) / 1000.0).to_string();
-            fill(texts.seconds, &[&state.units.number(&seconds)])
-        });
+        if !state.is_remote {
+            let help = Some(texts.update_every_help);
+            page.choice(texts.update_every, help, INTERVALS, settings.interval, Action::Interval, |every| {
+                let seconds = (f64::from(every) / 1000.0).to_string();
+                fill(texts.seconds, &[&state.units.number(&seconds)])
+            });
+        }
         page.choice(texts.chart_shows, None, SPANS, settings.span, Action::Span, |minutes| {
             fill(texts.minutes, &[&minutes.to_string()])
         });
@@ -181,25 +190,9 @@ impl Page {
         page.toggle(texts.site_names, Some(texts.site_names_help), on, Action::SiteNames(!on));
         page.close_card();
 
-        page.open_card(texts.data_limit);
-        let on = settings.limit.is_some();
-        page.toggle(texts.use_data_limit, Some(texts.data_limit_help), on, Action::UseLimit(!on));
-        if let Some(limit) = settings.limit {
-            page.limit(state, limit);
+        if !state.is_remote {
+            page.this_computer(state);
         }
-        page.close_card();
-
-        page.open_card(texts.alerts);
-        page.alerts(state);
-        page.close_card();
-
-        page.open_card(texts.assistants);
-        let (on, help) = (settings.assistants, Some(texts.assistants_help));
-        page.toggle(texts.assistants_answer, help, on, Action::AnswerAssistants(!on));
-        let help = Some(texts.connect_assistant_help);
-        page.button(texts.connect_assistant, help, texts.show_steps, Action::ShowSteps);
-        page.close_card();
-
         page.buttons(&[
             (texts.reset_totals, Action::ResetTotals),
             (texts.restore_defaults, Action::RestoreDefaults),
@@ -311,6 +304,29 @@ impl Builder<'_> {
             self.add(segment, Shape::Segment(name, choice == chosen), Some(action(choice)));
             x += width;
         }
+    }
+
+    /// What does not apply to a window about another computer.
+    fn this_computer(&mut self, state: &State<'_>) {
+        let (settings, texts) = (state.settings, state.texts);
+        self.open_card(texts.data_limit);
+        let on = settings.limit.is_some();
+        self.toggle(texts.use_data_limit, Some(texts.data_limit_help), on, Action::UseLimit(!on));
+        if let Some(limit) = settings.limit {
+            self.limit(state, limit);
+        }
+        self.close_card();
+
+        self.open_card(texts.alerts);
+        self.alerts(state);
+        self.close_card();
+
+        self.open_card(texts.assistants);
+        let (on, help) = (settings.assistants, Some(texts.assistants_help));
+        self.toggle(texts.assistants_answer, help, on, Action::AnswerAssistants(!on));
+        let help = Some(texts.connect_assistant_help);
+        self.button(texts.connect_assistant, help, texts.show_steps, Action::ShowSteps);
+        self.close_card();
     }
 
     fn languages(&mut self, state: &State<'_>) {

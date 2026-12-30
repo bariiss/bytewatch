@@ -16,11 +16,13 @@ mod autostart;
 pub mod channel;
 mod origin;
 pub mod terminal;
+mod update;
 
 use crate::collect::site_name;
 use crate::origin::Source;
 use crate::settings::Folder;
 use crate::ui::{App, Host};
+use std::process::Command;
 
 /// Starts without a window where a menu bar or notification area icon leads to
 /// it. This is how Bytewatch starts at login.
@@ -52,7 +54,46 @@ pub fn host() -> Host {
             _ => cfg!(target_os = "macos"),
         },
         hides_system_ports: cfg!(target_os = "macos"),
+        file,
+        newest: update::newest,
+        update_command: update::command(),
+        remote: None,
     }
+}
+
+/// Where the user finds a program, if it still exists.
+fn file(path: &str) -> Option<String> {
+    #[cfg(windows)]
+    let path = &os::with_drive_letter(path)?;
+    let file = std::path::Path::new(path);
+    (file.is_absolute() && file.exists()).then(|| path.to_owned())
+}
+
+/// The program that connects to other computers.
+pub fn remote_shell() -> Command {
+    Command::new(cfg_select! {
+        windows => system_program(r"OpenSSH\ssh.exe"),
+        _ => "ssh",
+    })
+}
+
+/// A program of Windows. The name alone would also find one in our own folder.
+#[cfg(windows)]
+fn system_program(name: &str) -> std::path::PathBuf {
+    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    std::path::PathBuf::from(windows).join("System32").join(name)
+}
+
+/// Keeps Windows from opening a terminal window for a program.
+pub fn hide_console(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
 }
 
 /// Date and time where the user is.

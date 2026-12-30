@@ -38,6 +38,9 @@ jobs:
       - name: Measure a real download
         shell: bash
         run: ./tests/measure.sh target/release/bytewatch
+      - name: Send measurements to another computer
+        shell: bash
+        run: ./tests/stream.sh target/release/bytewatch
       - name: Measure containers
         if: runner.os == 'Linux'
         run: ./tests/containers.sh target/release/bytewatch
@@ -92,6 +95,9 @@ jobs:
           light vpn fr
           light call es
           dark ways tr
+          light menu en
+          dark version vi
+          dark remote en
           EOF
       - uses: actions/upload-artifact@v7
         with:

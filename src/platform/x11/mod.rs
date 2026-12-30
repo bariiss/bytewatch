@@ -8,12 +8,12 @@ mod text;
 mod tray;
 
 use super::{HIDDEN, autostart};
-use crate::collect::{self, Update};
+use crate::collect::Update;
 use crate::gfx::DrawText;
 use crate::i18n::fill;
-use crate::ui::{App, DEFAULT_SIZE, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
+use crate::ui::{App, DEFAULT_SIZE, DOWNLOAD, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
 use notifier::Notifier;
-use protocol::{Connection, Message, read_message, u16_at, u32_at};
+use protocol::{Connection, Content, Message, SelectionRequest, read_message, u16_at, u32_at};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -106,11 +106,12 @@ pub fn run(mut app: App, hidden: bool) -> Result<(), String> {
     let (sender, inputs) = mpsc::channel();
     let look = Look { icons: [24, 32, 48, 64].map(|size| app.icon(size)).into(), ..look(&app) };
     let news = sender.clone();
-    let tray = match Tray::start(look, !hidden, move |new| news.send(Input::Tray(new)).is_ok()) {
-        Ok(Start::Running(tray)) => Some(tray),
-        Ok(Start::Elsewhere) => return Ok(()),
+    let start = || Tray::start(look, !hidden, move |new| news.send(Input::Tray(new)).is_ok());
+    let tray = match (!app.is_remote()).then(start) {
+        Some(Ok(Start::Running(tray))) => Some(tray),
+        Some(Ok(Start::Elsewhere)) => return Ok(()),
         // Without a message bus there is no icon, but everything else works.
-        Err(_) => None,
+        Some(Err(_)) | None => None,
     };
     let window = Window::open(app, tray, hidden);
     window.and_then(|window| window.run(sender, &inputs)).map_err(|error| error.to_string())
@@ -171,6 +172,8 @@ struct Window {
     size: (u16, u16),
     scale: f32,
     dark: bool,
+    /// What other programs get from us when they paste.
+    copied: String,
 }
 
 /// Names that window managers understand.
@@ -181,6 +184,12 @@ struct Atoms {
     decorations: u32,
     move_resize: u32,
     active: u32,
+    clipboard: u32,
+    /// The formats that a program can ask for.
+    targets: u32,
+    text: u32,
+    /// Where we want to receive what we paste.
+    pasted: u32,
 }
 
 /// What the event loop does after a message.
@@ -203,8 +212,15 @@ impl Window {
         let (utf8, net_name) = (x.atom("UTF8_STRING")?, x.atom("_NET_WM_NAME")?);
         let keys = x.key_symbols()?;
         let (window, gc) = x.create_window(size.0, size.1)?;
-        x.set_text(window, protocol::WM_NAME, protocol::STRING, TITLE)?;
-        x.set_text(window, net_name, utf8, TITLE)?;
+        // The old property does not know all letters.
+        let title = app.title();
+        x.set_text(
+            window,
+            protocol::WM_NAME,
+            protocol::STRING,
+            &title.replace(|c: char| !c.is_ascii(), "-"),
+        )?;
+        x.set_text(window, net_name, utf8, &title)?;
         x.set_text(window, protocol::WM_CLASS, protocol::STRING, "bytewatch\0bytewatch\0")?;
         x.set_values(window, protocols, protocol::ATOM, &[delete_window])?;
         const ICON: usize = 64;
@@ -219,6 +235,10 @@ impl Window {
             decorations: x.atom("_MOTIF_WM_HINTS")?,
             move_resize: x.atom("_NET_WM_MOVERESIZE")?,
             active: x.atom("_NET_ACTIVE_WINDOW")?,
+            clipboard: x.atom("CLIPBOARD")?,
+            targets: x.atom("TARGETS")?,
+            text: utf8,
+            pasted: x.atom("BYTEWATCH_PASTED")?,
         };
         let mut this = Self {
             app,
@@ -238,6 +258,7 @@ impl Window {
             size,
             scale,
             dark: prefers_dark(),
+            copied: String::new(),
         };
         this.set_size_limits()?;
         if this.app.is_small() {
@@ -357,7 +378,7 @@ impl Window {
             }
             let _ = events.send(Input::Disconnected);
         });
-        collect::spawn(self.app.pace(), move |update| {
+        self.app.source().spawn(move |update| {
             let _ = sender.send(Input::Measured(update));
         });
 
@@ -382,7 +403,7 @@ impl Window {
     }
 
     fn handle(&mut self, input: Input) -> io::Result<Next> {
-        let head = match input {
+        let message = match input {
             Input::Disconnected => return Ok(Next::Quit),
             Input::Measured(update) => {
                 self.app.update(update).into_iter().for_each(|message| self.notifier.show(message));
@@ -400,8 +421,9 @@ impl Window {
                 return Ok(Next::Redraw);
             }
             Input::Tray(News::Chosen(choice)) => return self.choose(choice),
-            Input::Server(message) => message.head,
+            Input::Server(message) => message,
         };
+        let head = message.head;
         let scale = self.scale;
         let point = || {
             let coordinate = |at| f32::from(u16_at(&head, at).cast_signed()) / scale;
@@ -422,8 +444,17 @@ impl Window {
                     0xff09 => Event::Key(Key::Tab),
                     0xff0d | 0xff8d => Event::Key(Key::Enter),
                     0xff1b => Event::Key(Key::Escape),
+                    0xff51 => Event::Key(Key::Left),
                     0xff52 => Event::Key(Key::Up),
+                    0xff53 => Event::Key(Key::Right),
                     0xff54 => Event::Key(Key::Down),
+                    0xff67 => Event::Key(Key::Menu),
+                    0x63 if modifiers & CONTROL != 0 => Event::Key(Key::Copy),
+                    0x76 if modifiers & CONTROL != 0 => {
+                        let Atoms { clipboard, text, pasted, .. } = self.atoms;
+                        self.x.request_selection(self.window, clipboard, text, pasted)?;
+                        return Ok(Next::Wait);
+                    }
                     0x66 if modifiers & CONTROL != 0 => Event::Key(Key::Find),
                     0x2c if modifiers & CONTROL != 0 => Event::Key(Key::Settings),
                     0x74 if modifiers & CONTROL != 0 => Event::Key(Key::Small),
@@ -434,10 +465,37 @@ impl Window {
                 }
             }
             (4, 1) => Event::Click(point().0, point().1),
+            (4, 3) => Event::RightClick(point().0, point().1),
             (4, 4) => Event::Scroll(-56.0),
             (4, 5) => Event::Scroll(56.0),
             (6, _) => Event::PointerMoved(point().0, point().1),
             (8, _) => Event::PointerLeft,
+            // The only replies are those to `take_property`.
+            (1, _) => {
+                let text = message.text();
+                let typed = text.trim().chars().filter(|c| !c.is_control()).take(200);
+                for c in typed {
+                    self.app.handle(Event::Text(c));
+                }
+                return Ok(Next::Redraw);
+            }
+            (30, _) => {
+                let (request, atoms) = (SelectionRequest::read(&head), &self.atoms);
+                let formats = [atoms.targets, atoms.text];
+                let content = match request.format() {
+                    format if format == atoms.text => Some(Content::Text(&self.copied)),
+                    format if format == atoms.targets => Some(Content::Formats(&formats)),
+                    _ => None,
+                };
+                self.x.answer(&request, content)?;
+                return Ok(Next::Wait);
+            }
+            (31, _) => {
+                if u32_at(&head, 20) == self.atoms.pasted {
+                    self.x.take_property(self.window, self.atoms.pasted)?;
+                }
+                return Ok(Next::Wait);
+            }
             (12, _) => return Ok(Next::Redraw),
             (22, _) => {
                 let size = (u16_at(&head, 20), u16_at(&head, 22));
@@ -473,6 +531,21 @@ impl Window {
             Response::OpenWebsite => {
                 open(WEBSITE);
                 Next::Wait
+            }
+            Response::OpenDownload => {
+                open(DOWNLOAD);
+                Next::Wait
+            }
+            Response::Copy => {
+                self.app.subject().clone_into(&mut self.copied);
+                self.x.own_selection(self.window, self.atoms.clipboard)?;
+                Next::Redraw
+            }
+            Response::ShowInFolder => {
+                if let Some(folder) = Path::new(self.app.subject()).parent() {
+                    open(folder);
+                }
+                Next::Redraw
             }
             Response::OpenSteps => {
                 if let Some(steps) = self.app.steps() {

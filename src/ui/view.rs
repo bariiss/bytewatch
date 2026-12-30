@@ -13,6 +13,7 @@ use crate::model::{
     AppId, Connection, Destination, Flow, OpenPort, Quality, Rate, Rating, Reach, Remote, Route, Sample,
     Series, SortBy, Traffic, UNATTRIBUTED,
 };
+use crate::newest::{State, Version};
 use crate::origin::Origin;
 use crate::quota::Level;
 use crate::units::Format;
@@ -59,6 +60,32 @@ pub struct Frame<'a> {
     pub figures_end: f32,
     /// Areas that lead somewhere. Later ones are on top.
     pub links: Vec<(Rect, Link)>,
+    /// The row that the keyboard has chosen.
+    pub cursor: Option<usize>,
+    /// A version that is newer than this one.
+    pub newer: Option<Version>,
+}
+
+/// What the "about" card says about new versions.
+#[derive(Clone, Copy)]
+pub struct News {
+    /// `None` while the user does not want to know.
+    pub state: Option<State>,
+    /// What to type for the newest version, if that is possible.
+    pub command: &'static str,
+    pub copied: bool,
+}
+
+impl News {
+    /// How much larger the card is.
+    pub fn height(news: Option<Self>) -> f32 {
+        match news {
+            None => 0.0,
+            Some(Self { state: Some(State::Available(_)), command, .. }) if !command.is_empty() => 84.0,
+            Some(Self { state: Some(State::Available(_)), .. }) => 62.0,
+            Some(_) => 36.0,
+        }
+    }
 }
 
 /// How much of the data limit is used.
@@ -97,6 +124,18 @@ impl Frame<'_> {
         self.canvas.rounded_rect(area, area.h / 2.0, fill, 1.0);
         let center = (area.x + area.w / 2.0, area.y + area.h / 2.0);
         self.label(label, center, 12.0, self.theme.text, Align::Center);
+    }
+
+    /// Shows whether a row is chosen or under the pointer. Returns whether the pointer
+    /// is there.
+    fn highlight(&mut self, row: Rect, index: usize, leads: bool) -> bool {
+        let hovered = self.hovers(row) && self.hovers(self.layout.rows);
+        if self.cursor == Some(index) {
+            self.canvas.rounded_rect(row, 10.0, self.theme.tint, 1.0);
+        } else if hovered && leads {
+            self.canvas.rounded_rect(row, 10.0, self.theme.raised, 0.7);
+        }
+        hovered
     }
 
     /// Switch between the views. A dot leads to a problem with the quality.
@@ -222,6 +261,20 @@ impl Frame<'_> {
         let caption = self.canvas.elide(&caption, 12.0, area.w);
         self.label(&caption, (area.x, area.y + 44.0), 12.0, t.muted, Align::Left);
         self.links.push((area, Link::Settings));
+    }
+
+    /// Which computer this is about, in the place of the data limit.
+    pub fn other_computer(&mut self, name: &str) {
+        let (t, texts, area) = (self.theme, self.texts, self.layout.limit());
+        let end = area.right();
+        let room = end - self.figures_end - 24.0;
+        if room < 60.0 {
+            return;
+        }
+        let name = self.canvas.elide(name, bold(14.0), room);
+        self.label(&name, (end, self.layout.rates_y), bold(14.0), t.text, Align::Right);
+        let caption = self.canvas.elide(texts.over_ssh, 12.0, room);
+        self.label(&caption, (end, self.layout.rates_y + 27.0), 12.0, t.muted, Align::Right);
     }
 
     pub fn app_name<'n>(&self, name: &'n str) -> &'n str {
@@ -619,10 +672,7 @@ impl Frame<'_> {
             let app = &*entry.app;
             let row = layout.row(index, ROW, scroll);
             let y = row.y + row.h / 2.0;
-            let hovered = self.hovers(row) && self.hovers(layout.rows);
-            if hovered {
-                self.canvas.rounded_rect(row, 10.0, t.raised, 0.7);
-            }
+            let hovered = self.highlight(row, index, true);
             let is_below = entry.place == Place::Below;
             if is_below {
                 // A line from the icon of the program along all of its ways.
@@ -740,9 +790,7 @@ impl Frame<'_> {
         for (index, (destination, flow)) in visible(rows, ROW, scroll, layout.rows) {
             let row = layout.row(index, ROW, scroll);
             let y = row.y + row.h / 2.0;
-            if self.hovers(row) && self.hovers(layout.rows) {
-                self.canvas.rounded_rect(row, 10.0, t.raised, 0.7);
-            }
+            self.highlight(row, index, true);
             let name = destination_name(destination, self.language);
             let flag = Rect::new(row.x + 9.0, y - 7.0, 22.0, 14.0);
             match destination {
@@ -791,9 +839,7 @@ impl Frame<'_> {
         for (index, (open, leads)) in visible(rows, ROW, scroll, layout.rows) {
             let row = layout.row(index, ROW, scroll);
             let y = row.y + row.h / 2.0;
-            if *leads && self.hovers(row) && self.hovers(layout.rows) {
-                self.canvas.rounded_rect(row, 10.0, t.raised, 0.7);
-            }
+            self.highlight(row, index, *leads);
             self.app_icon(Rect::new(row.x + 9.0, y - 11.0, 22.0, 22.0), &open.app.name, &open.path);
             let x = row.x + 41.0;
             let name = self.canvas.elide(self.app_name(&open.app.name), 13.0, room);
@@ -885,6 +931,7 @@ impl Frame<'_> {
         self.canvas.clip(layout.rows);
         for (index, (remote, connection)) in visible(rows, CONNECTION_ROW, scroll, layout.rows) {
             let row = layout.row(index, CONNECTION_ROW, scroll);
+            self.highlight(row, index, false);
             let Description { title, detail, country } = self.describe(*remote, connection);
             let flag = Rect::new(row.x + 10.0, row.y + row.h / 2.0 - 7.0, 22.0, 14.0);
             match country {
@@ -1084,7 +1131,10 @@ impl Frame<'_> {
     /// Says what the round button under the pointer does.
     fn button_names(&mut self) {
         let layout = self.layout;
-        let about = fill(self.texts.about, &[TITLE]);
+        let about = match self.newer {
+            Some(version) => fill(self.texts.version_available, &[&version.to_string()]),
+            None => fill(self.texts.about, &[TITLE]),
+        };
         let names = [
             (layout.small_window_button(), self.texts.small_window),
             (layout.settings_button(), self.texts.settings),
@@ -1107,6 +1157,11 @@ impl Frame<'_> {
         let center = (button.x + button.w / 2.0, button.y + button.h / 2.0);
         self.canvas.circle(center, button.w / 2.0, if self.hovers(button) { t.grid } else { t.raised });
         self.label("i", center, bold(12.0), t.text, Align::Center);
+        if self.newer.is_some() {
+            let dot = (center.0 + 8.0, center.1 - 8.0);
+            self.canvas.circle(dot, 5.5, t.surface);
+            self.canvas.circle(dot, 4.0, t.accent);
+        }
         self.button_names();
 
         let y = footer.y + footer.h / 2.0 + 0.5;
@@ -1136,8 +1191,9 @@ impl Frame<'_> {
         self.label(&text, (MARGIN, y), 12.0, t.text, Align::Left);
     }
 
-    pub fn about(&mut self) {
-        let (t, texts, card) = (self.theme, self.texts, self.layout.about_card());
+    pub fn about(&mut self, news: Option<News>) {
+        let more = News::height(news);
+        let (t, texts, card) = (self.theme, self.texts, self.layout.about_card(more));
         self.canvas.rect(Rect::new(0.0, 0.0, self.layout.width, self.layout.footer.bottom()), t.surface, 0.8);
         self.card(card, 20.0);
 
@@ -1146,17 +1202,50 @@ impl Frame<'_> {
         self.label(TITLE, (center, card.y + 118.0), bold(20.0), t.text, Align::Center);
         let version = fill(texts.version, &[env!("CARGO_PKG_VERSION")]);
         self.label(&version, (center, card.y + 142.0), 12.0, t.muted, Align::Center);
+        if let Some(news) = news {
+            self.news(news, (center, card.y + 155.0), card.w - 24.0);
+        }
+        let below = card.y + more;
         let tagline = self.canvas.elide(texts.tagline, TAGLINE, card.w - 24.0);
-        self.label(&tagline, (center, card.y + 168.0), TAGLINE, t.text, Align::Center);
+        self.label(&tagline, (center, below + 168.0), TAGLINE, t.text, Align::Center);
         let made_by = fill(texts.made_by, &[AUTHOR]);
-        self.label(&made_by, (center, card.y + 190.0), 12.0, t.muted, Align::Center);
+        self.label(&made_by, (center, below + 190.0), 12.0, t.muted, Align::Center);
         let link = website_label();
-        self.button(self.layout.website_button(self.button_width(link)), link);
+        self.button(self.layout.website_button(self.button_width(link), more), link);
         let credit = format!("{}, {}", geo::CREDIT, geo::edition());
         for (line, text) in [credit.as_str(), geo::NAMES_CREDIT, texts.license].into_iter().enumerate() {
-            let y = card.y + 262.0 + line as f32 * 17.0;
+            let y = below + 262.0 + line as f32 * 17.0;
             self.label(text, (center, y), 11.0, t.muted, Align::Center);
         }
+    }
+
+    /// Whether there is a new version, and how to get it.
+    fn news(&mut self, news: News, (center, y): (f32, f32), room: f32) {
+        let (t, texts) = (self.theme, self.texts);
+        let button = |frame: &mut Self, y: f32, label: &str, link| {
+            let width = frame.button_width(label);
+            let area = Rect::new(center - width / 2.0, y, width, 26.0);
+            frame.button(area, label);
+            frame.links.push((area, link));
+        };
+        let text = match news.state {
+            None => return button(self, y + 2.0, texts.check_new_versions, Link::CheckVersions),
+            Some(State::Available(version)) => {
+                let text = fill(texts.version_available, &[&version.to_string()]);
+                self.label(&text, (center, y + 12.0), bold(13.0), t.on_tint, Align::Center);
+                if news.command.is_empty() {
+                    return button(self, y + 27.0, texts.open_download, Link::OpenDownload);
+                }
+                let command = self.canvas.elide(news.command, 11.5, room);
+                self.label(&command, (center, y + 33.0), 11.5, t.muted, Align::Center);
+                let label = if news.copied { texts.copied } else { texts.copy_command };
+                return button(self, y + 48.0, label, Link::CopyCommand);
+            }
+            Some(State::Checking) => texts.checking,
+            Some(State::Current) => texts.newest_version,
+            Some(State::Failed) => texts.no_answer,
+        };
+        self.label(text, (center, y + 13.0), 12.0, t.muted, Align::Center);
     }
 
     pub fn button_width(&self, label: &str) -> f32 {

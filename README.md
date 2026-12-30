@@ -33,10 +33,14 @@
 - 16 languages, and settings for how often to measure, how it looks and more
 - The current speed in the macOS menu bar, the Windows notification area or the panel
   of your Linux desktop
-- `bytewatch top` shows it all in the terminal, for example on a server over SSH
+- **Watch a server from your desktop**: `bytewatch --host server1` opens its traffic in the
+  same window, over [your own SSH](#another-computer)
+- `bytewatch top` shows it all in the terminal
 - **Docker, Podman and Kubernetes**: on Linux, the name of the container behind each app
 - `bytewatch run` tells you how much of the network one command used, what changed since
   the last time, and can fail if it was too much
+- The right mouse button copies addresses, sites and paths or shows a program in its folder,
+  and every row can be reached with the keyboard
 - **Ask your AI assistant**: with [`bytewatch mcp`](#ai-assistants), Claude, Codex, Cursor
   and others can tell you what is using your network
 - A [GitHub Action](#in-pull-requests) that tells you when a pull request makes your build
@@ -49,10 +53,12 @@
 
 Bytewatch only counts bytes. It does not read, store or send what your apps
 transfer. It makes no network connections itself: countries and networks come
-from a database inside the app, so no address leaves your computer. The only
-exception is [looking up site names](#site-names), which is off until you turn it
-on. An [AI assistant](#ai-assistants) that you connect yourself sends what it reads to
-the company behind it.
+from a database inside the app, so no address leaves your computer. There are two
+exceptions, both off until you turn them on: [looking up site names](#site-names), and
+asking GitHub for [new versions](#new-versions). A window about
+[another computer](#another-computer) uses the SSH connection that you ask for. An
+[AI assistant](#ai-assistants) that you connect yourself sends what it reads to the
+company behind it.
 
 ## Install
 
@@ -104,6 +110,9 @@ cargo install --git https://github.com/bariiss/bytewatch
 | Click a column title | Sort by it; click again to reverse |
 | `Tab` | Switch between **Traffic**, **Quality** and **Ports** |
 | Start typing | Search; `Enter` opens the first result, `Esc` clears |
+| `↑` `↓`, then `Enter` | Choose a row and open it; `→` and `←` list the ways an app was started |
+| Right click, or the menu key (`Ctrl+Enter` on a Mac) | Copy the address, site, name or path of a row, or show the program in its folder |
+| `Cmd+C` (`Ctrl+C`) | Copy the name or address of the chosen row |
 | Point at the chart | Read the values for that second |
 | `Space` | Pause the display (measuring continues) |
 | Click the gear, or `Cmd+,` (`Ctrl+,`) | Open the [settings](#settings) |
@@ -140,6 +149,32 @@ desktop:
 
 The arrow keys choose an app and `Enter` shows its connections. Set `NO_COLOR=1` to turn off
 the colors. `bytewatch --text` prints a plain list every second instead, for scripts.
+
+### Another computer
+
+![The window with the traffic of a server; its name is in the upper right corner (sample data)](docs/remote.png)
+
+```sh
+bytewatch --host server1
+```
+
+This opens the traffic of `server1` in a window on your desktop, with its apps, connections,
+quality and open ports. The name can be anything that you would give to `ssh`, such as
+`me@10.0.0.7` or a name from your SSH configuration.
+
+- Bytewatch must be installed on both computers, in version 0.10 or newer. The other one can
+  run Linux or macOS, and needs no desktop.
+- It starts `bytewatch --stream` there through the `ssh` program of your system, with your
+  keys and settings. No port is opened, and nothing keeps running there after you close the
+  window.
+- What the window can show depends on [the rights](#what-each-system-allows) that Bytewatch
+  has on the other computer.
+- When the connection breaks, the last numbers stay and Bytewatch tries again. It cannot ask
+  for a password then, so use a key or an SSH agent.
+- The data limit, alerts and assistants are always about your own computer. The window about
+  the other one leaves them out, and has settings of its own.
+
+Open as many of these windows as you like, also next to the normal one.
 
 ### Containers
 
@@ -327,6 +362,16 @@ Settings, the use of the data limit and what the alerts remember are text files 
 `~/Library/Application Support/Bytewatch`, `%APPDATA%\Bytewatch` or
 `~/.config/bytewatch`.
 
+### New versions
+
+Turn on **Tell me about new versions** in the settings, or click **Check for new versions**
+behind the **i**. Bytewatch then asks GitHub once a day which version is the newest. A dot on
+the **i** means that there is one, and a click shows how to get it: the command for Homebrew
+or Cargo, or the download page. Bytewatch never installs anything by itself.
+
+GitHub sees your address, as with every website, but no name or number that belongs to you.
+While this is off, Bytewatch never contacts GitHub.
+
 ### Connection quality
 
 ![The Quality view: a rating, latency over time and the numbers of each app (sample data)](docs/quality.png)
@@ -473,7 +518,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: bariiss/bytewatch@v0.9.1
+      - uses: bariiss/bytewatch@v0.10.0
         with:
           command: npm ci
           max-download: 200MB # Optional: fail above this.
@@ -523,8 +568,9 @@ the command after each update.
 - Traffic between programs on the same computer is not counted.
 - NetworkStatistics is not a public macOS interface. If Apple removes it,
   Bytewatch falls back to showing the total only.
-- On Linux, the search field cannot paste, and the link in the **i** card opens
-  through `xdg-open`.
+- On Linux, links and folders open through `xdg-open`, and what you copied is gone when
+  Bytewatch quits, unless your desktop keeps it.
+- Looking for new versions uses the `curl` of your system, on Linux also `wget`.
 - Linux needs X11 or XWayland and a TrueType font. For Arabic, Bengali, Chinese,
   Hindi, Japanese, Marathi and Urdu it also needs Pango, which every desktop has,
   and the build for `linux-gnu`, which Homebrew installs. The `linux-musl` build
@@ -559,6 +605,8 @@ src/
   run/        the "run" command
   top.rs      the live screen in the terminal
   mcp/        answers for AI assistants
+  remote/     the numbers of another computer, over SSH
+  newest.rs   whether there is a new version
   json.rs     reads and writes JSON
   gfx/        shapes, TrueType text, PNG
   ui/         layout, input and drawing, independent of the system

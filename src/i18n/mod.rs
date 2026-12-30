@@ -426,6 +426,28 @@ texts! {
     alert_new_countries_help,
     /// An app and a country.
     new_country,
+
+    /// In the menu bar of the Mac.
+    copy,
+    copy_address,
+    copy_site,
+    copy_name,
+    copy_path,
+    show_connections,
+    show_in_folder,
+    show_apps,
+    new_versions,
+    new_versions_help,
+    check_new_versions,
+    checking,
+    newest_version,
+    no_answer,
+    version_available,
+    copy_command,
+    copied,
+    open_download,
+    connection_lost,
+    over_ssh,
 }
 
 #[cfg(test)]

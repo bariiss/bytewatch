@@ -20,12 +20,15 @@ mod os;
 #[path = "windows/mod.rs"]
 mod os;
 
+pub use names::remove_control_characters;
+#[cfg(target_os = "macos")]
+pub use os::arguments;
 pub use reverse::site_name;
 
 /// What a program is called, without looking at the script it may run.
 pub fn program_name(path: &str) -> Option<String> {
     let mut name = names::from_path(path)?;
-    names::remove_control_characters(&mut name);
+    remove_control_characters(&mut name);
     Some(name)
 }
 
@@ -35,13 +38,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Why per-app data is limited.
+/// Why the numbers are not complete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Notice {
     MacTotalsOnly,
     WindowsNeedsAdmin,
     WindowsTotalsOnly,
     LinuxLimited,
+    /// To the computer that is watched. The numbers are the last ones it sent.
+    ConnectionLost,
 }
 
 impl Notice {
@@ -51,6 +56,7 @@ impl Notice {
             Self::WindowsNeedsAdmin => texts.windows_needs_admin,
             Self::WindowsTotalsOnly => texts.windows_totals_only,
             Self::LinuxLimited => texts.linux_limited,
+            Self::ConnectionLost => texts.connection_lost,
         }
     }
 
@@ -158,7 +164,7 @@ pub fn run(pace: &Pace, on_update: impl Fn(Update)) {
 
 /// A name in lower case if it can be one of a site. Names come from the network,
 /// so anything else in them is suspicious.
-fn clean_name(name: &str) -> Option<String> {
+pub fn clean_name(name: &str) -> Option<String> {
     let name = name.trim_end_matches('.');
     let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
     let good = name.contains('.')

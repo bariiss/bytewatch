@@ -11,7 +11,7 @@ use crate::collect;
 use crate::gfx::{DrawText, Image};
 use crate::i18n::{Texts, fill};
 use crate::platform::HIDDEN;
-use crate::ui::{App, DEFAULT_SIZE, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
+use crate::ui::{App, DEFAULT_SIZE, DOWNLOAD, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::mem::DropGuard;
 use std::path::PathBuf;
@@ -133,7 +133,8 @@ struct Objects {
     window: Id,
     /// Makes the title bar of the full window higher.
     toolbar: Id,
-    /// Shows the speeds in the menu bar.
+    /// Shows the speeds in the menu bar. A window about another computer does without
+    /// it, so this and the menu are null.
     status_button: Id,
     status_menu: Id,
 }
@@ -225,14 +226,14 @@ pub fn open_at_login(on: Option<bool>) -> Option<bool> {
     }))
 }
 
-pub fn run(state: App, hidden: bool) -> Result<(), String> {
-    let pace = state.pace();
+pub fn run(mut state: App, hidden: bool) -> Result<(), String> {
+    let (source, title, is_remote) = (state.source(), state.title(), state.is_remote());
     *app() = Some(state);
     // SAFETY: called on the main thread; every selector and signature below
     // matches the AppKit headers.
     unsafe {
         let pool = objc_autoreleasePoolPush();
-        if already_running() {
+        if !is_remote && already_running() {
             let center = send!(class(c"NSDistributedNotificationCenter"), c"defaultCenter"; Id);
             send!(center, c"postNotificationName:object:userInfo:deliverImmediately:",
                 string(OPEN_NOTIFICATION) => Id, null_mut() => Id, null_mut() => Id, 1 => i8; ());
@@ -263,7 +264,7 @@ pub fn run(state: App, hidden: bool) -> Result<(), String> {
 
         send!(window, c"setReleasedWhenClosed:", 0 => i8; ());
         send!(window, c"setDelegate:", view => Id; ());
-        send!(window, c"setTitle:", string(TITLE) => Id; ());
+        send!(window, c"setTitle:", string(&title) => Id; ());
         send!(window, c"setTitleVisibility:", TITLE_HIDDEN => isize; ());
         send!(window, c"setTitlebarAppearsTransparent:", 1 => i8; ());
         // An empty toolbar makes the title bar as high as our first row, which
@@ -276,10 +277,11 @@ pub fn run(state: App, hidden: bool) -> Result<(), String> {
         let minimum = Point { x: f64::from(MIN_SIZE.0), y: f64::from(MIN_SIZE.1) };
         send!(window, c"setContentMinSize:", minimum => Point; ());
         send!(window, c"center"; ());
-        send!(window, c"setFrameAutosaveName:", string(FULL_PLACE) => Id; i8);
+        send!(window, c"setFrameAutosaveName:", string(full_place(is_remote)) => Id; i8);
         send!(window, c"makeFirstResponder:", view => Id; i8);
         send!(ns_app, c"setDelegate:", view => Id; ());
-        let (status_button, status_menu) = status_item(view);
+        let (status_button, status_menu) =
+            if is_remote { (null_mut(), null_mut()) } else { status_item(view) };
         let _ = OBJECTS.set(Objects { view, window, toolbar, status_button, status_menu });
         apply_settings();
         if !hidden {
@@ -292,10 +294,12 @@ pub fn run(state: App, hidden: bool) -> Result<(), String> {
             let logo = ns_image(&app.icon(256), 256.0);
             send!(ns_app, c"setApplicationIconImage:", logo => Id; ());
         }
-        let center = send!(class(c"NSDistributedNotificationCenter"), c"defaultCenter"; Id);
-        send!(center, c"addObserver:selector:name:object:", view => Id,
-            sel_registerName(c"openWindow:".as_ptr()) => Sel, string(OPEN_NOTIFICATION) => Id,
-            null_mut() => Id; ());
+        if !is_remote {
+            let center = send!(class(c"NSDistributedNotificationCenter"), c"defaultCenter"; Id);
+            send!(center, c"addObserver:selector:name:object:", view => Id,
+                sel_registerName(c"openWindow:".as_ptr()) => Sel, string(OPEN_NOTIFICATION) => Id,
+                null_mut() => Id; ());
+        }
         if !hidden {
             send!(ns_app, c"activateIgnoringOtherApps:", 1 => i8; ());
         }
@@ -307,7 +311,7 @@ pub fn run(state: App, hidden: bool) -> Result<(), String> {
             KEEP_SAMPLING => u64, string("Measuring network traffic") => Id; Id);
         send!(activity, c"retain"; Id);
 
-        collect::spawn(pace, |update| {
+        source.spawn(|update| {
             let messages = app().as_mut().map(|app| app.update(update));
             messages.iter().flatten().for_each(|message| notifications::show(message));
             dispatch_async_f(&raw const _dispatch_main_q, null_mut(), redraw_on_main);
@@ -392,7 +396,8 @@ fn main_bundle() -> Id {
     unsafe { send!(class(c"NSBundle"), c"mainBundle"; Id) }
 }
 
-/// Whether another Bytewatch is in the menu bar already.
+/// Whether another Bytewatch is in the menu bar already. Windows about other computers
+/// do not count.
 fn already_running() -> bool {
     // SAFETY: plain queries; the array holds NSRunningApplication objects.
     unsafe {
@@ -405,7 +410,8 @@ fn already_running() -> bool {
         let count = send!(running, c"count"; usize);
         (0..count).any(|index| {
             let other = send!(running, c"objectAtIndex:", index => usize; Id);
-            send!(other, c"processIdentifier"; i32).cast_unsigned() != std::process::id()
+            let id = send!(other, c"processIdentifier"; i32).cast_unsigned();
+            id != std::process::id() && !collect::arguments(id).iter().any(|argument| argument == "--host")
         })
     }
 }
@@ -507,6 +513,7 @@ unsafe fn main_menu(texts: &Texts) -> Id {
         add_item(application, &fill(texts.hide, &[TITLE]), Some(c"hide:"), "h");
         add_item(application, &fill(texts.quit, &[TITLE]), Some(c"terminate:"), "q");
         let edit = new_menu(texts.edit);
+        add_item(edit, texts.copy, Some(c"copy:"), "c");
         add_item(edit, texts.paste, Some(c"paste:"), "v");
         add_item(edit, texts.find, Some(c"find:"), "f");
         let window = new_menu(texts.window);
@@ -556,8 +563,12 @@ const FULL_STYLE: usize = 1 | 2 | 4 | 8 | 1 << 15;
 /// The same without a way to change the size.
 const SMALL_STYLE: usize = 1 | 2 | 1 << 15;
 /// Names under which AppKit remembers where the user put the windows.
-const FULL_PLACE: &str = "Main";
 const SMALL_PLACE: &str = "Small";
+
+/// Each kind of full window has its own place, so they do not cover each other.
+fn full_place(is_remote: bool) -> &'static str {
+    if is_remote { "Remote" } else { "Main" }
+}
 
 /// Whether the window is the small one right now.
 static SMALL: AtomicBool = AtomicBool::new(false);
@@ -570,7 +581,8 @@ fn change_window() {
     /// On every desktop, also next to a program in full screen.
     const EVERYWHERE: usize = 1 | 1 << 8;
     let Some(objects) = OBJECTS.get() else { return };
-    let Some((small, size)) = app().as_ref().map(|app| (app.is_small(), app.small_size())) else { return };
+    let state = app().as_ref().map(|app| (app.is_small(), app.small_size(), app.is_remote()));
+    let Some((small, size, is_remote)) = state else { return };
     if small == SMALL.load(Ordering::Relaxed) {
         return;
     }
@@ -587,7 +599,8 @@ fn change_window() {
         send!(window, c"setFrameAutosaveName:", string("") => Id; i8);
         let toolbar = if small { null_mut() } else { objects.toolbar };
         send!(window, c"setToolbar:", toolbar => Id; ());
-        let (style, place) = if small { (SMALL_STYLE, SMALL_PLACE) } else { (FULL_STYLE, FULL_PLACE) };
+        let (style, place) =
+            if small { (SMALL_STYLE, SMALL_PLACE) } else { (FULL_STYLE, full_place(is_remote)) };
         send!(window, c"setStyleMask:", style => usize; ());
         for button in 0..3 {
             let button = send!(window, c"standardWindowButton:", button => usize; Id);
@@ -655,10 +668,12 @@ fn view_class() -> Id {
         // The invisible title bar would keep the clicks on our first row to itself.
         add(c"mouseDownCanMoveWindow", always_no as *const c_void, c"c@:");
         add(c"mouseDown:", mouse_down as *const c_void, c"v@:@");
+        add(c"rightMouseDown:", right_mouse_down as *const c_void, c"v@:@");
         add(c"mouseMoved:", mouse_moved as *const c_void, c"v@:@");
         add(c"mouseDragged:", mouse_moved as *const c_void, c"v@:@");
         add(c"mouseExited:", mouse_exited as *const c_void, c"v@:@");
         add(c"scrollWheel:", scroll as *const c_void, c"v@:@");
+        add(c"copy:", copy as *const c_void, c"v@:@");
         add(c"paste:", paste as *const c_void, c"v@:@");
         add(c"find:", find as *const c_void, c"v@:@");
         add(c"keyDown:", key_down as *const c_void, c"v@:@");
@@ -680,6 +695,9 @@ extern "C" fn redraw_on_main(_: Id) {
     const SCALE: f32 = 2.0;
     let Some(objects) = OBJECTS.get() else { return };
     redraw(objects.view);
+    if objects.status_button.is_null() {
+        return;
+    }
     let Some(speeds) = app().as_mut().map(|app| app.status_image(SCALE)) else { return };
     // SAFETY: the button lives as long as the process and retains the image.
     unsafe {
@@ -764,9 +782,13 @@ extern "C" fn show_settings(view: Id, selector: Sel, sender: Id) {
 }
 
 extern "C" fn open_website(_: Id, _: Sel, _: Id) {
-    // SAFETY: called on the main thread; WEBSITE is a valid address.
+    open_address(WEBSITE);
+}
+
+fn open_address(address: &str) {
+    // SAFETY: called on the main thread; both of our addresses are valid.
     unsafe {
-        let url = send!(class(c"NSURL"), c"URLWithString:", string(WEBSITE) => Id; Id);
+        let url = send!(class(c"NSURL"), c"URLWithString:", string(address) => Id; Id);
         let workspace = send!(class(c"NSWorkspace"), c"sharedWorkspace"; Id);
         send!(workspace, c"openURL:", url => Id; i8);
     }
@@ -779,6 +801,32 @@ fn open_file(path: &str) {
         let url = send!(class(c"NSURL"), c"fileURLWithPath:", string(path) => Id; Id);
         let workspace = send!(class(c"NSWorkspace"), c"sharedWorkspace"; Id);
         send!(workspace, c"openURL:", url => Id; i8);
+    }
+}
+
+/// Shows a program in Finder. Inside of an app, that is the app, because Finder does not
+/// open apps like folders.
+fn show_in_folder(path: &str) {
+    let path = path.find(".app/").map_or(path, |end| &path[..end + ".app".len()]);
+    // SAFETY: called on the main thread; Finder ignores files that do not exist.
+    unsafe {
+        let workspace = send!(class(c"NSWorkspace"), c"sharedWorkspace"; Id);
+        send!(workspace, c"selectFile:inFileViewerRootedAtPath:", string(path) => Id, string("") => Id; i8);
+    }
+}
+
+const PLAIN_TEXT: &str = "public.utf8-plain-text";
+
+fn clipboard() -> Id {
+    // SAFETY: returns the pasteboard singleton.
+    unsafe { send!(class(c"NSPasteboard"), c"generalPasteboard"; Id) }
+}
+
+fn copy_text(pasteboard: Id, text: &str) {
+    // SAFETY: called on the main thread; the pasteboard copies the text.
+    unsafe {
+        send!(pasteboard, c"clearContents"; isize);
+        send!(pasteboard, c"setString:forType:", string(text) => Id, string(PLAIN_TEXT) => Id; i8);
     }
 }
 
@@ -894,7 +942,17 @@ fn dispatch(view: Id, event: Event) {
             redraw(view);
             move_window();
         }
-        Response::OpenWebsite => open_website(view, null(), null_mut()),
+        Response::OpenWebsite => open_address(WEBSITE),
+        Response::OpenDownload => open_address(DOWNLOAD),
+        Response::Copy | Response::ShowInFolder => {
+            let subject = app().as_ref().map_or_default(|app| app.subject().to_owned());
+            if response == Response::Copy {
+                copy_text(clipboard(), &subject)
+            } else {
+                show_in_folder(&subject)
+            }
+            redraw(view);
+        }
         Response::OpenSteps => {
             let steps = app().as_ref().and_then(App::steps);
             if let Some(steps) = steps.as_ref().and_then(|steps| steps.to_str()) {
@@ -950,9 +1008,18 @@ fn position(view: Id, event: Id) -> (f32, f32) {
     (point.x as f32, point.y as f32)
 }
 
-extern "C" fn mouse_down(view: Id, _: Sel, event: Id) {
+extern "C" fn mouse_down(view: Id, selector: Sel, event: Id) {
+    // SAFETY: AppKit passes a valid NSEvent to event handlers.
+    if unsafe { send!(event, c"modifierFlags"; usize) } & CONTROL != 0 {
+        return right_mouse_down(view, selector, event);
+    }
     let (x, y) = position(view, event);
     dispatch(view, Event::Click(x, y));
+}
+
+extern "C" fn right_mouse_down(view: Id, _: Sel, event: Id) {
+    let (x, y) = position(view, event);
+    dispatch(view, Event::RightClick(x, y));
 }
 
 extern "C" fn mouse_moved(view: Id, _: Sel, event: Id) {
@@ -974,22 +1041,27 @@ extern "C" fn scroll(view: Id, _: Sel, event: Id) {
     dispatch(view, Event::Scroll(-points as f32));
 }
 
+const CONTROL: usize = 1 << 18;
+const COMMAND: usize = 1 << 20;
+
 extern "C" fn key_down(view: Id, _: Sel, event: Id) {
-    const CONTROL_OR_COMMAND: usize = 1 << 18 | 1 << 20;
     // SAFETY: AppKit passes a valid NSEvent to event handlers.
     let (code, modifiers, text) = unsafe {
         let text = send!(event, c"characters"; Id);
         (send!(event, c"keyCode"; u16), send!(event, c"modifierFlags"; usize), text)
     };
     let key = match code {
+        36 | 76 if modifiers & CONTROL != 0 => Key::Menu,
         36 | 76 => Key::Enter,
         48 => Key::Tab,
         49 => Key::Space,
         51 => Key::Backspace,
         53 => Key::Escape,
+        123 => Key::Left,
+        124 => Key::Right,
         125 => Key::Down,
         126 => Key::Up,
-        _ if modifiers & CONTROL_OR_COMMAND == 0 => return type_text(view, text),
+        _ if modifiers & (CONTROL | COMMAND) == 0 => return type_text(view, text),
         _ => return,
     };
     dispatch(view, Event::Key(key));
@@ -1012,12 +1084,17 @@ fn type_text(view: Id, text: Id) {
 }
 
 extern "C" fn paste(view: Id, _: Sel, _: Id) {
-    // SAFETY: called on the main thread; the result may be null.
-    let text = unsafe {
-        let pasteboard = send!(class(c"NSPasteboard"), c"generalPasteboard"; Id);
-        send!(pasteboard, c"stringForType:", string("public.utf8-plain-text") => Id; Id)
-    };
-    type_text(view, text);
+    type_text(view, text_in(clipboard()));
+}
+
+/// An NSString, or null when something else was copied.
+fn text_in(pasteboard: Id) -> Id {
+    // SAFETY: called on the main thread; the type is a live NSString.
+    unsafe { send!(pasteboard, c"stringForType:", string(PLAIN_TEXT) => Id; Id) }
+}
+
+extern "C" fn copy(view: Id, _: Sel, _: Id) {
+    dispatch(view, Event::Key(Key::Copy));
 }
 
 extern "C" fn find(view: Id, _: Sel, _: Id) {
@@ -1094,5 +1171,25 @@ extern "C" fn draw(view: Id, _: Sel, _: RectF) {
         CGImageRelease(image);
         CGDataProviderRelease(provider);
         CGColorSpaceRelease(space);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copied_text_can_be_pasted() {
+        // SAFETY: a pasteboard of our own, so the one of the user stays as it is.
+        let text = unsafe {
+            let pasteboard = send!(class(c"NSPasteboard"), c"pasteboardWithUniqueName"; Id);
+            copy_text(pasteboard, "old");
+            copy_text(pasteboard, "/Applications/Müzik.app");
+            let text = CStr::from_ptr(send!(text_in(pasteboard), c"UTF8String"; *const c_char));
+            let text = text.display().to_string();
+            send!(pasteboard, c"releaseGlobally"; ());
+            text
+        };
+        assert_eq!(text, "/Applications/Müzik.app");
     }
 }

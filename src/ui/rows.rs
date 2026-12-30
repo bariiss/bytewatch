@@ -2,7 +2,7 @@
 //! which opens to show each of them.
 
 use super::search::{Match, Search};
-use crate::model::{self, AppId, AppTraffic, Model, Rate, SortBy};
+use crate::model::{self, AppId, AppTraffic, Destination, Model, Rate, Remote, SortBy};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
@@ -13,6 +13,15 @@ pub enum Choice {
     Program(String),
     /// The program only as far as it was started this way.
     Way(AppId),
+}
+
+/// What a row of any list stands for, wherever it is right now.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    App(Choice),
+    Connection(Option<Remote>),
+    Port(AppId, u16),
+    Destination(Destination),
 }
 
 impl From<&str> for Choice {

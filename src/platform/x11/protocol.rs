@@ -44,6 +44,21 @@ pub struct Connection {
     next_id: u32,
 }
 
+/// Another program that wants to read what we copied.
+pub struct SelectionRequest([u32; 5]);
+
+impl SelectionRequest {
+    /// From the event with number 30.
+    pub fn read(event: &[u8; 32]) -> Self {
+        Self([u32_at(event, 4), u32_at(event, 12), u32_at(event, 16), u32_at(event, 20), u32_at(event, 24)])
+    }
+
+    /// The format that the program wants.
+    pub fn format(&self) -> u32 {
+        self.0[3]
+    }
+}
+
 /// A 32-byte event or reply header plus any extra reply data.
 pub struct Message {
     pub head: [u8; 32],
@@ -200,6 +215,51 @@ impl Connection {
         self.send(values.iter().fold(request, |r, v| r.u32(*v)))
     }
 
+    /// Tells everybody that we have what was copied last.
+    pub fn own_selection(&mut self, window: u32, selection: u32) -> io::Result<()> {
+        self.send(Request::new(22, 0).u32(window).u32(selection).u32(0))?;
+        self.writer.flush()
+    }
+
+    /// Gives another program what it wants. `content` is `None` when we do not have it.
+    pub fn answer(&mut self, request: &SelectionRequest, content: Option<Content>) -> io::Result<()> {
+        const SELECTION_NOTIFY: u8 = 31;
+        let SelectionRequest([time, window, selection, format, property]) = *request;
+        // Very old programs name no place for the answer.
+        let property = if property == 0 { format } else { property };
+        match content {
+            Some(Content::Text(text)) => self.set_text(window, property, format, text)?,
+            Some(Content::Formats(formats)) => self.set_values(window, property, ATOM, formats)?,
+            None => {}
+        }
+        let property = if content.is_some() { property } else { 0 };
+        let request = Request::new(25, 0).u32(window).u32(0).bytes(&[SELECTION_NOTIFY, 0, 0, 0]);
+        let request = [time, window, selection, format, property].into_iter().fold(request, Request::u32);
+        self.send(request.bytes(&[0; 8]))?;
+        self.writer.flush()
+    }
+
+    /// Asks for what was copied last. It arrives in `property`, which an event tells.
+    pub fn request_selection(
+        &mut self,
+        window: u32,
+        selection: u32,
+        format: u32,
+        property: u32,
+    ) -> io::Result<()> {
+        let request = Request::new(24, 0).u32(window).u32(selection).u32(format).u32(property).u32(0);
+        self.send(request)?;
+        self.writer.flush()
+    }
+
+    /// Asks for the first part of a property and deletes it. The event loop gets the reply.
+    pub fn take_property(&mut self, window: u32, property: u32) -> io::Result<()> {
+        const DELETE: u8 = 1;
+        const LONGEST: u32 = 256;
+        self.send(Request::new(20, DELETE).u32(window).u32(property).u32(0).u32(0).u32(LONGEST))?;
+        self.writer.flush()
+    }
+
     /// Copies 0x00RRGGBB pixels to the window, split to fit the request limit.
     pub fn put_image(&mut self, window: u32, gc: u32, width: usize, pixels: &[u32]) -> io::Result<()> {
         const HEADER: usize = 24;
@@ -226,6 +286,22 @@ impl Connection {
             self.send(request)?;
         }
         self.writer.flush()
+    }
+}
+
+/// An answer to a program that wants to paste.
+#[derive(Clone, Copy)]
+pub enum Content<'a> {
+    Text(&'a str),
+    Formats(&'a [u32]),
+}
+
+impl Message {
+    /// Text in the reply about a property.
+    pub fn text(&self) -> String {
+        const BYTES: u8 = 8;
+        let length = if self.head[1] == BYTES { u32_at(&self.head, 16) as usize } else { 0 };
+        String::from_utf8_lossy(self.extra.get(..length).unwrap_or_default()).into_owned()
     }
 }
 

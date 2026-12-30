@@ -1,6 +1,7 @@
 //! What the window needs from the system it runs on.
 
 use crate::gfx::{DrawText, Image};
+use crate::newest::Version;
 use crate::origin::Source;
 use crate::quota::Moment;
 use crate::settings::Folder;
@@ -36,6 +37,35 @@ pub struct Host {
     pub status_item_has_text: bool,
     /// The system does not say which ports its own services keep open.
     pub hides_system_ports: bool,
+    /// Path of a program in the form that the user knows, or `None` when it cannot be
+    /// shown in its folder.
+    pub file: fn(&str) -> Option<String>,
+    /// Asks GitHub for the newest version, which can take seconds.
+    pub newest: fn() -> Option<Version>,
+    /// What to type for the newest version. Empty when it has to be downloaded.
+    pub update_command: &'static str,
+    /// The other computer, if the window shows one.
+    pub remote: Option<String>,
+}
+
+impl Host {
+    /// For a window about another computer. Paths, icons and makers of programs would be
+    /// those of this one, and alerts, limits and assistants belong to its own window.
+    pub fn watching(self, computer: &str, hides_system_ports: bool) -> Self {
+        let nothing = Self::default();
+        Self {
+            icon: nothing.icon,
+            origins: nothing.origins,
+            program: nothing.program,
+            open_at_login: nothing.open_at_login,
+            has_status_item: false,
+            status_item_has_text: false,
+            file: nothing.file,
+            remote: Some(computer.to_owned()),
+            hides_system_ports,
+            ..self
+        }
+    }
 }
 
 impl Default for Host {
@@ -55,6 +85,10 @@ impl Default for Host {
             has_status_item: false,
             status_item_has_text: false,
             hides_system_ports: false,
+            file: |_| None,
+            newest: || None,
+            update_command: "",
+            remote: None,
         }
     }
 }

@@ -163,9 +163,9 @@ impl Layout {
         Rect::new(self.rows.x, self.rows.y + index as f32 * height - scroll, self.rows.w, height)
     }
 
-    /// App row under a point.
-    pub fn row_at(&self, point: (f32, f32), scroll: f32) -> Option<usize> {
-        self.rows.contains(point).then_some(((point.1 - self.rows.y + scroll) / ROW) as usize)
+    /// Row under a point.
+    pub fn row_at(&self, point: (f32, f32), height: f32, scroll: f32) -> Option<usize> {
+        self.rows.contains(point).then_some(((point.1 - self.rows.y + scroll) / height) as usize)
     }
 
     pub fn max_scroll(&self, count: usize, height: f32) -> f32 {
@@ -198,15 +198,16 @@ impl Layout {
         self.small_window_button().x - 12.0
     }
 
-    pub fn about_card(&self) -> Rect {
-        let (w, h) = (380.0, 324.0);
+    /// `news` is the height of what it says about new versions.
+    pub fn about_card(&self, news: f32) -> Rect {
+        let (w, h) = (380.0, 324.0 + news);
         Rect::new((self.width - w) / 2.0, (self.footer.bottom() - h) / 2.0, w, h)
     }
 
     /// Link in the "about" card.
-    pub fn website_button(&self, width: f32) -> Rect {
-        let card = self.about_card();
-        Rect::new(card.x + (card.w - width) / 2.0, card.y + 212.0, width, 26.0)
+    pub fn website_button(&self, width: f32, news: f32) -> Rect {
+        let card = self.about_card(news);
+        Rect::new(card.x + (card.w - width) / 2.0, card.y + 212.0 + news, width, 26.0)
     }
 
     /// Leads from one app back to the list. The app's name is left of it.

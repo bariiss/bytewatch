@@ -3,7 +3,7 @@
 //! Usage: cargo run --example preview -- OUT.png [light|dark] [WIDTHxHEIGHT] [VIEW] [LANGUAGE]
 //!
 //! VIEW is one of: apps app quality app-quality search about settings languages limit
-//! alerts alert slow small ports vpn vpn-app countries networks call ways
+//! alerts alert slow small ports vpn vpn-app countries networks call ways menu version remote
 
 use bytewatch::collect::{Notice, Update};
 use bytewatch::gfx::{Font, png};
@@ -35,8 +35,14 @@ fn main() {
     let settings = "limit_bytes = 50000000000\nlimit_renews = monthly 1\nkeep_running = yes\n\
         alert_new_apps = yes\nalert_long_uploads = yes\nalert_heavy_use = 2000000000\n\
         app_limit = 5000000000 Safari\napp_limit = 2000000000 Photos\n";
-    let small = if view == "small" { "small_window = yes\n" } else { "" };
-    std::fs::write(folder.join(Folder::SETTINGS), format!("{settings}{small}")).expect("could not write");
+    let more = match view.as_str() {
+        "small" => "small_window = yes\n",
+        "version" => "look_for_new_versions = yes\n",
+        _ => "",
+    };
+    std::fs::write(folder.join(Folder::SETTINGS), format!("{settings}{more}")).expect("could not write");
+    let version = format!("newest = 99.0.0\nasked = {}\n", now().number());
+    std::fs::write(folder.join(Folder::VERSION), version).expect("could not write");
     // New apps are not reported on the first day.
     let used = if view == "alert" { 1_950_000_000u64 } else { 400_000_000 };
     let alerts = format!(
@@ -50,12 +56,30 @@ fn main() {
         folder: Folder(Some(folder.clone())),
         languages: vec![language],
         origins: Source { stamp: |_| None, origin },
-        now: || Moment { date: Date { year: 2026, month: 12, day: 26 }, seconds: 0 },
+        now,
         open_at_login: |_| Some(true),
         has_status_item: true,
+        newest: || None,
+        update_command: "brew update && brew upgrade bytewatch",
         ..platform::host()
     };
+    let host = if view == "remote" { host.watching("web-1.example.com", false) } else { host };
     let mut app = App::new(Font::system().expect("no usable TrueType font found"), host);
+    // Programs of a server instead of those of a desktop.
+    let on_server = |name: &'static str| match name {
+        _ if view != "remote" => name,
+        "Safari" => "nginx",
+        "FaceTime" => "wireguard",
+        "Photos" => "restic",
+        "npm (node)" => "node",
+        "Music" => "redis-server",
+        "Xcode" => "postgres",
+        "Mail" => "postfix",
+        "Maps" => "prometheus",
+        "Printer" => "chronyd",
+        "Terminal" => "sshd",
+        name => name,
+    };
     // Name, what started it, download, upload, and how it uses the network.
     let profile: [(&str, &[&str], f64, f64, Habit); 14] = [
         ("Safari", &[], 5.2e6, 1.9e5, Habit::Pages),
@@ -86,14 +110,15 @@ fn main() {
         let mut total = Traffic::default();
         let mut apps = Vec::new();
         for (i, (name, via, rx, tx, habit)) in profile.iter().enumerate() {
+            let shown = on_server(name);
             let wave = habit.level(i as u32, second);
             // At the end, one app uploads as fast as it can.
             let slow = matches!(view.as_str(), "slow" | "call") && second > 110;
             let tx = if slow && *name == "Photos" { 6e6 } else { tx * wave };
             let delta = Traffic { rx: (rx * wave) as u64, tx: tx as u64 };
             total += delta;
-            let via = via.iter().map(|starter| (*starter).to_owned()).collect();
-            let app = AppId { name: (*name).to_owned(), via };
+            let via = via.iter().map(|starter| on_server(starter).to_owned()).collect();
+            let app = AppId { name: shown.to_owned(), via };
             let owner = Arc::new(Owner { path: program(name), app, ..Owner::default() });
             for (nth, mut remote) in remotes.into_iter().enumerate() {
                 match (*name, nth) {
@@ -164,7 +189,7 @@ fn main() {
     if view == "ways" {
         app.show_ways("git");
     }
-    if view == "about" {
+    if view == "about" || view == "version" {
         app.show_about();
     }
     let page = matches!(view.as_str(), "settings" | "languages" | "limit" | "alerts");
@@ -184,6 +209,13 @@ fn main() {
     if !page && view != "small" {
         app.handle(Event::PointerMoved(width as f32 * 0.62, 180.0));
     }
+    if view == "menu" {
+        app.render(width, height, 1.0, dark);
+        let x = width as f32 * 0.3;
+        app.handle(Event::RightClick(x, height as f32 * 0.68));
+        let inside = if app.is_rtl() { x - 40.0 } else { x + 40.0 };
+        app.handle(Event::PointerMoved(inside, height as f32 * 0.68 + 45.0));
+    }
 
     let pixels = app.render(width * 2, height * 2, 2.0, dark);
     let rgba: Vec<u8> =
@@ -191,6 +223,10 @@ fn main() {
     std::fs::write(&path, png::encode(width as u32 * 2, height as u32 * 2, &rgba)).expect("could not write");
     let _ = std::fs::remove_dir_all(folder);
     println!("wrote {path}");
+}
+
+fn now() -> Moment {
+    Moment { date: Date { year: 2026, month: 12, day: 26 }, seconds: 0 }
 }
 
 const PORTS: [(&str, &str, u16); 9] = [

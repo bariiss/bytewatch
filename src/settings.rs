@@ -61,6 +61,8 @@ pub struct Settings {
     pub small_window: bool,
     /// Whether AI assistants of this user may ask the app.
     pub assistants: bool,
+    /// Whether to ask GitHub for the newest version.
+    pub new_versions: bool,
 }
 
 pub const TEXT_SIZES: [u32; 3] = [100, 115, 130];
@@ -81,6 +83,7 @@ impl Default for Settings {
             alerts: Rules::default(),
             small_window: false,
             assistants: false,
+            new_versions: false,
         }
     }
 }
@@ -128,6 +131,7 @@ impl Settings {
                 "alert_new_countries" => this.alerts.new_countries = value == "yes",
                 "small_window" => this.small_window = value == "yes",
                 "answer_assistants" => this.assistants = value == "yes",
+                "look_for_new_versions" => this.new_versions = value == "yes",
                 _ => {}
             }
         }
@@ -174,6 +178,7 @@ impl Settings {
         add("alert_new_countries", yes(self.alerts.new_countries));
         add("small_window", yes(self.small_window));
         add("answer_assistants", yes(self.assistants));
+        add("look_for_new_versions", yes(self.new_versions));
         out
     }
 }
@@ -192,6 +197,10 @@ impl Folder {
     pub const SETTINGS: &str = "settings.txt";
     pub const USAGE: &str = "usage.txt";
     pub const ALERTS: &str = "alerts.txt";
+    /// What GitHub said about the newest version.
+    pub const VERSION: &str = "version.txt";
+    /// Settings of windows that show another computer.
+    pub const REMOTE_SETTINGS: &str = "remote-settings.txt";
     /// How to connect an assistant, for the user to read.
     pub const STEPS: &str = "mcp-setup.txt";
 
@@ -256,6 +265,7 @@ mod tests {
             },
             small_window: true,
             assistants: true,
+            new_versions: true,
         };
         assert_eq!(Settings::read(&settings.write()), settings);
         assert_eq!(Settings::read(&Settings::default().write()), Settings::default());

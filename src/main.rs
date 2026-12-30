@@ -4,7 +4,7 @@ use bytewatch::gfx::Font;
 use bytewatch::i18n::ENGLISH;
 use bytewatch::model::{Model, SortBy};
 use bytewatch::units::PLAIN;
-use bytewatch::{collect, mcp, platform, run, top, ui};
+use bytewatch::{collect, mcp, platform, remote, run, top, ui};
 use std::cell::RefCell;
 use std::process::ExitCode;
 
@@ -21,6 +21,9 @@ Usage: bytewatch [OPTION]
   run            Run a command, then print how much of the network it used
   mcp            Answer the questions of an AI assistant, which starts this itself
   mcp --setup    Show how to connect an assistant
+  --host NAME    Open a window about another computer, over SSH. NAME is what you
+                 would give to ssh, and Bytewatch must be installed there as well
+  --stream       Print measurements for a window on another computer
   --hidden       Start in the menu bar or notification area
   --text         Print live usage to the terminal
   --version      Print the version
@@ -53,17 +56,24 @@ fn main() -> ExitCode {
         platform::attach_console();
     }
     match argument.as_deref() {
-        None | Some(platform::HIDDEN) => match open_window(hidden) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(message) => {
-                platform::fail(&message);
-                ExitCode::FAILURE
-            }
-        },
+        None | Some(platform::HIDDEN) => open_window(|font| ui::App::new(font, platform::host()), hidden),
         Some("--text") => {
             print_usage();
             ExitCode::SUCCESS
         }
+        Some("--host") => {
+            let hosts: Vec<_> =
+                std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
+            let [host] = hosts.as_slice() else {
+                eprintln!("bytewatch: '--host' needs the name of one computer");
+                return ExitCode::from(2);
+            };
+            watch(host)
+        }
+        Some("--stream") => match remote::stream() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE, // Nobody reads what we print.
+        },
         Some("top") => {
             let ended = top::run();
             collect::shutdown();
@@ -96,9 +106,33 @@ fn main() -> ExitCode {
     }
 }
 
-fn open_window(hidden: bool) -> Result<(), String> {
-    let font = Font::system().ok_or("no usable TrueType font found; install one such as DejaVu Sans")?;
-    platform::run(ui::App::new(font, platform::host()), hidden)
+fn open_window(app: impl FnOnce(Font) -> ui::App, hidden: bool) -> ExitCode {
+    let ended = match Font::system() {
+        Some(font) => platform::run(app(font), hidden),
+        None => Err("no usable TrueType font found; install one such as DejaVu Sans".into()),
+    };
+    match ended {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            platform::fail(&message);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Connects first, because `ssh` may have questions that need the terminal.
+fn watch(host: &str) -> ExitCode {
+    if !remote::is_host(host) {
+        eprintln!("bytewatch: '{host}' is not the name of a computer");
+        return ExitCode::from(2);
+    }
+    match remote::Feed::connect(host) {
+        Ok(feed) => open_window(|font| ui::App::watching(font, platform::host(), feed), false),
+        Err(message) => {
+            eprintln!("bytewatch: {message}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn print_usage() {

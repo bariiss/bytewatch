@@ -6,6 +6,7 @@
 mod host;
 pub mod icon;
 mod layout;
+mod menu;
 mod notes;
 mod page;
 mod rows;
@@ -28,24 +29,28 @@ use crate::mcp::{self, Desk, Facts, LimitUse};
 use crate::model::{
     AppId, AppTraffic, Connection, Destination, Flow, Grouping, Model, OpenPort, Remote, SortBy, UNATTRIBUTED,
 };
+use crate::newest::{Newest, State as NewestState};
 use crate::origin::{self, Origins};
 use crate::quota::{Level, Limit, Meter, Renewal};
+use crate::remote::{Feed, Source};
 use crate::settings::{Appearance, Folder, Settings};
 use crate::units::Format;
 use icon::Status;
 use layout::{CONNECTION_ROW, Layout, MARGIN, ROW};
+use menu::{Command, Item, Menu};
 use page::{Action, Amount, Page, State};
-use rows::{Choice, Row, found_apps, programs};
+use rows::{Choice, Row, Target, found_apps, programs};
 use search::{Match, Search, destination_name, destination_query};
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 use theme::Theme;
-use view::{Field, Frame, Usage, button_width, website_label};
+use view::{Field, Frame, News, Usage, button_width, website_label};
 
 pub const TITLE: &str = "Bytewatch";
 pub const WEBSITE: &str = env!("CARGO_PKG_REPOSITORY");
+pub const DOWNLOAD: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest");
 pub const AUTHOR: &str = "Baris Dogu";
 pub const DEFAULT_SIZE: (f32, f32) = (880.0, 720.0);
 
@@ -142,6 +147,8 @@ pub enum Event {
     PointerMoved(f32, f32),
     PointerLeft,
     Click(f32, f32),
+    /// With the button that opens a menu.
+    RightClick(f32, f32),
     /// Positive values move towards the end of the list.
     Scroll(f32),
     Key(Key),
@@ -155,6 +162,8 @@ pub enum Key {
     Escape,
     Up,
     Down,
+    Left,
+    Right,
     Enter,
     Backspace,
     /// Switches between the views.
@@ -165,6 +174,10 @@ pub enum Key {
     Settings,
     /// Switches between the full and the small window.
     Small,
+    /// The system's shortcut for copying.
+    Copy,
+    /// Opens the menu of the chosen row.
+    Menu,
 }
 
 /// Later ones include what the earlier ones ask for.
@@ -178,8 +191,14 @@ pub enum Response {
     RequestAccess,
     /// The user wants to see `WEBSITE`.
     OpenWebsite,
+    /// The user wants to see `DOWNLOAD`.
+    OpenDownload,
     /// The user wants to read the file at `App::steps`.
     OpenSteps,
+    /// The user wants `App::subject` in the clipboard.
+    Copy,
+    /// The user wants to see the file `App::subject` in its folder.
+    ShowInFolder,
     /// Language, colors, the menu bar item or the kind of window may be
     /// different now.
     SettingsChanged,
@@ -214,6 +233,9 @@ enum Link {
     Group(Group),
     Alert,
     CloseAlert,
+    CheckVersions,
+    CopyCommand,
+    OpenDownload,
 }
 
 /// The settings while they are open.
@@ -248,6 +270,10 @@ pub struct App {
     origins: Origins,
     /// Takes the questions of AI assistants while the user allows it.
     desk: Option<Desk>,
+    /// Looks for new versions while the user wants that.
+    newest: Option<Newest>,
+    /// The connection to another computer, until measuring starts.
+    feed: Option<Feed>,
     page: Option<OpenPage>,
     /// Areas of the last frame that lead somewhere.
     links: Vec<(Rect, Link)>,
@@ -271,6 +297,15 @@ pub struct App {
     /// Programs whose ways to start are listed.
     open: BTreeSet<String>,
     about: bool,
+    /// Whether the command in the "about" card was just copied.
+    copied: bool,
+    /// The row that the keyboard or the right button chose.
+    cursor: Option<Target>,
+    /// What was chosen before an app was opened.
+    list_cursor: Option<Target>,
+    menu: Option<Menu>,
+    /// What the last response is about.
+    subject: String,
     /// Search words for the app list and for the connections of one app.
     app_query: String,
     connection_query: String,
@@ -296,7 +331,17 @@ impl App {
         let system_language = Language::best(&host.languages);
         let system_language =
             if languages.contains(&system_language) { system_language } else { Language::English };
-        let mut settings = Settings::read(&host.folder.load(Folder::SETTINGS));
+        let settings_file = settings_file(&host);
+        let mut stored_settings = host.folder.load(settings_file);
+        if stored_settings.is_empty() {
+            stored_settings = host.folder.load(Folder::SETTINGS);
+        }
+        let mut settings = Settings::read(&stored_settings);
+        if host.remote.is_some() {
+            // The window about this computer takes care of these.
+            (settings.limit, settings.alerts) = (None, Rules::default());
+            (settings.assistants, settings.new_versions, settings.small_window) = (false, false, false);
+        }
         settings.language = settings.language.filter(|language| languages.contains(language));
         let now = (host.now)();
         let stored = Meter::read(&host.folder.load(Folder::USAGE));
@@ -318,6 +363,8 @@ impl App {
             unsaved: 0.0,
             lookup: None,
             desk: None,
+            newest: None,
+            feed: None,
             page: None,
             links: Vec::new(),
             zoom: 1.0,
@@ -333,6 +380,11 @@ impl App {
             selected: None,
             open: BTreeSet::new(),
             about: false,
+            copied: false,
+            cursor: None,
+            list_cursor: None,
+            menu: None,
+            subject: String::new(),
             app_query: String::new(),
             connection_query: String::new(),
             searching: false,
@@ -346,9 +398,36 @@ impl App {
         this
     }
 
+    /// A window about another computer.
+    pub fn watching(font: Font, host: Host, feed: Feed) -> Self {
+        let host = host.watching(feed.host(), feed.hides_system_ports());
+        Self { feed: Some(feed), ..Self::new(font, host) }
+    }
+
+    /// Whether the window shows another computer.
+    pub fn is_remote(&self) -> bool {
+        self.host.remote.is_some()
+    }
+
+    /// Of the window.
+    pub fn title(&self) -> String {
+        self.host.remote.as_ref().map_or_else(|| TITLE.to_owned(), |computer| format!("{computer} – {TITLE}"))
+    }
+
+    /// Where the measurements come from.
+    pub fn source(&mut self) -> Source {
+        self.feed.take().map_or_else(|| Source::ThisComputer(self.pace.clone()), Source::Other)
+    }
+
     /// Adds a measurement. Returns what the user should be told right away.
     pub fn update(&mut self, update: Update) -> Vec<String> {
         let mut messages = Vec::new();
+        // Administrator rights here do not help over there.
+        let helps = |notice: &Notice| !self.is_remote() || notice.action(self.texts()).is_none();
+        self.notice = update.notice.filter(helps);
+        if self.notice == Some(Notice::ConnectionLost) {
+            return messages; // The last numbers stay.
+        }
         let now = (self.host.now)();
         self.unsaved += update.seconds;
         self.metered = update.reading.metered;
@@ -371,7 +450,7 @@ impl App {
             messages.push(notes::alert_text(&alert, self.language, &self.units()));
             self.alerts.push(alert);
         }
-        self.notice = update.notice;
+        self.look_for_new_version(now.number());
         if let Some(lookup) = &self.lookup {
             let found = lookup.found();
             self.live.name_sites(&found);
@@ -383,6 +462,16 @@ impl App {
             desk.answer(|| self.facts());
         }
         messages
+    }
+
+    fn look_for_new_version(&mut self, now: i64) {
+        if let Some(newest) = &mut self.newest
+            && newest.update(now)
+            && let Some(text) = newest.write()
+            && let Err(error) = self.host.folder.save(Folder::VERSION, &text)
+        {
+            eprintln!("bytewatch: cannot store the newest version: {error}");
+        }
     }
 
     /// What assistants can ask about.
@@ -404,6 +493,9 @@ impl App {
     }
 
     fn save_usage(&mut self) {
+        if self.is_remote() {
+            return; // The files are about this computer.
+        }
         self.unsaved = 0.0;
         if let Some(meter) = &self.meter
             && let Err(error) = self.host.folder.save(Folder::USAGE, &meter.write())
@@ -454,11 +546,6 @@ impl App {
         Format { bits: self.settings.bits, ..self.texts().units }
     }
 
-    /// Decides when to measure.
-    pub fn pace(&self) -> Pace {
-        self.pace.clone()
-    }
-
     /// Whether anything can happen that the user wants to be told about.
     pub fn wants_notifications(&self) -> bool {
         self.settings.limit.is_some() || self.settings.alerts.any()
@@ -503,6 +590,7 @@ impl App {
         }
         self.page = None;
         self.about = false;
+        self.menu = None;
         self.pointer = None;
         self.change_settings()
     }
@@ -537,6 +625,17 @@ impl App {
         match (&self.desk, self.settings.assistants, &self.host.folder.0) {
             (None, true, Some(folder)) => self.desk = Some(Desk::open(folder)),
             (_, false, _) => self.desk = None,
+            _ => {}
+        }
+        match (&self.newest, self.settings.new_versions) {
+            (None, true) => {
+                self.newest = Some(Newest::new(self.host.newest, &self.host.folder.load(Folder::VERSION)));
+                self.look_for_new_version((self.host.now)().number());
+            }
+            (Some(_), false) => {
+                self.newest = None;
+                self.host.folder.delete(Folder::VERSION);
+            }
             _ => {}
         }
         match (&self.meter, self.settings.limit) {
@@ -595,7 +694,7 @@ impl App {
     /// Whether a click there moves the window. Only macOS needs that from us, where
     /// our first row is in the title bar.
     fn is_title_bar(&self, at: (f32, f32)) -> bool {
-        if !cfg!(target_os = "macos") || self.is_small() || self.about {
+        if !cfg!(target_os = "macos") || self.is_small() || self.about || self.menu.is_some() {
             return false;
         }
         let layout = self.layout();
@@ -618,6 +717,10 @@ impl App {
                 let (x, y) = self.locate(x, y);
                 Event::Click(x, y)
             }
+            Event::RightClick(x, y) => {
+                let (x, y) = self.locate(x, y);
+                Event::RightClick(x, y)
+            }
             Event::Scroll(by) => Event::Scroll(by / self.zoom),
             other => other,
         }
@@ -635,10 +738,17 @@ impl App {
         {
             return response;
         }
+        if let Some(menu) = self.menu.take()
+            && let Some(response) = self.handle_menu(menu, event)
+        {
+            return response;
+        }
         match event {
             Event::PointerMoved(x, y) => self.pointer = Some((x, y)),
             Event::PointerLeft => self.pointer = None,
             Event::Click(x, y) => return self.click((x, y)),
+            Event::RightClick(..) if self.about => return Response::Nothing,
+            Event::RightClick(x, y) => return self.right_click((x, y)),
             Event::Scroll(by) => self.scroll_by(by),
             Event::Text(c) => self.type_text(c),
             Event::Key(Key::Space) if self.searching => self.type_text(' '),
@@ -647,11 +757,12 @@ impl App {
             }
             Event::Key(Key::Escape) if self.about => self.about = false,
             Event::Key(Key::Escape) if self.searching || !self.query().is_empty() => self.clear_search(),
-            Event::Key(Key::Escape) => self.select(None),
+            Event::Key(Key::Escape) if self.selected.is_some() => self.select(None),
+            Event::Key(Key::Escape) => self.cursor = None,
             Event::Key(Key::Tab) => self.show(self.view.next()),
             Event::Key(Key::Backspace) => {
                 self.query_mut().pop();
-                self.scroll = 0.0;
+                self.start_list();
             }
             Event::Key(Key::Find) => {
                 self.about = false;
@@ -659,15 +770,206 @@ impl App {
             }
             Event::Key(Key::Settings) => return self.show_settings(),
             Event::Key(Key::Small) => return self.show_small(true),
+            Event::Key(_) if self.about => return Response::Nothing,
             Event::Key(Key::Enter) => {
-                if self.searching && self.selected.is_none() {
+                if let Some((_, target)) = self.chosen() {
+                    return self.open(target);
+                } else if self.searching && self.selected.is_none() {
                     self.open_row(0);
                 }
             }
-            Event::Key(Key::Up) => self.scroll_by(-self.row_height()),
-            Event::Key(Key::Down) => self.scroll_by(self.row_height()),
+            Event::Key(Key::Up) => self.step(false),
+            Event::Key(Key::Down) => self.step(true),
+            Event::Key(Key::Left) => self.open_ways(self.is_rtl()),
+            Event::Key(Key::Right) => self.open_ways(!self.is_rtl()),
+            Event::Key(Key::Copy) => {
+                let name = self.chosen().and_then(|(_, target)| self.name_of(&target));
+                return name.map_or(Response::Nothing, |name| self.hand_over(name, Response::Copy));
+            }
+            Event::Key(Key::Menu) => {
+                let Some((index, target)) = self.chosen() else { return Response::Nothing };
+                let row = self.layout().row(index, self.row_height(), self.scroll);
+                return self.open_menu(Some(&target), (row.x + 41.0, row.bottom()));
+            }
         }
         Response::Redraw
+    }
+
+    /// The menu keeps the keyboard and the next click. `None` when it is closed and the
+    /// event does what it always does.
+    fn handle_menu(&mut self, mut menu: Menu, event: Event) -> Option<Response> {
+        match event {
+            Event::PointerMoved(x, y) => {
+                self.pointer = Some((x, y));
+                menu.point_at((x, y));
+            }
+            Event::PointerLeft => self.pointer = None,
+            Event::Key(Key::Up) => menu.step(false),
+            Event::Key(Key::Down) => menu.step(true),
+            Event::Click(x, y) => {
+                menu.point_at((x, y));
+                return Some(self.run(menu.into_chosen()));
+            }
+            Event::Key(Key::Enter | Key::Space) => return Some(self.run(menu.into_chosen())),
+            Event::Key(Key::Escape | Key::Menu) => return Some(Response::Redraw),
+            _ => return None,
+        }
+        self.menu = Some(menu);
+        Some(Response::Redraw)
+    }
+
+    fn run(&mut self, command: Option<Command>) -> Response {
+        match command {
+            Some(Command::Open(target)) => self.open(target).max(Response::Redraw),
+            Some(Command::Copy(text)) => self.hand_over(text, Response::Copy),
+            Some(Command::ShowInFolder(path)) => self.hand_over(path, Response::ShowInFolder),
+            None => Response::Redraw,
+        }
+    }
+
+    fn hand_over(&mut self, subject: String, response: Response) -> Response {
+        self.subject = subject;
+        response
+    }
+
+    /// What to copy, or the file to show.
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    fn right_click(&mut self, at: (f32, f32)) -> Response {
+        let finished = self.finish_typed_limit();
+        let index = self.layout().row_at(at, self.row_height(), self.scroll);
+        let target = index.and_then(|index| self.targets().into_iter().nth(index));
+        if target.is_some() {
+            self.cursor.clone_from(&target);
+        }
+        self.open_menu(target.as_ref(), at).max(finished)
+    }
+
+    /// Without a row, the menu is about the app that is shown.
+    fn open_menu(&mut self, target: Option<&Target>, at: (f32, f32)) -> Response {
+        let shown = self.selected.clone().map(Target::App);
+        let items = target.or(shown.as_ref()).map_or_default(|target| self.items(target));
+        if !items.is_empty() {
+            self.menu = Some(Menu::new(&self.canvas, self.size, at, items));
+        }
+        Response::Redraw
+    }
+
+    /// What can be done with a row.
+    fn items(&self, target: &Target) -> Vec<Item> {
+        let (texts, model) = (self.texts(), self.model());
+        let copy = |name, text: String| Item { name, command: Command::Copy(text) };
+        let open = |name| Item { name, command: Command::Open(target.clone()) };
+        let mut items = Vec::new();
+        let path = match target {
+            Target::App(choice) => {
+                if self.selected.is_none() {
+                    items.push(open(texts.show_connections));
+                }
+                choice.find(model).map_or_default(|(_, app)| app.path().to_owned())
+            }
+            Target::Port(app, port) => {
+                if model.apps.contains_key(app) {
+                    items.push(open(texts.show_connections));
+                }
+                let open = model.ports.iter().find(|open| open.app == *app && open.port == *port);
+                open.map_or_default(|open| open.path.clone())
+            }
+            Target::Destination(_) => {
+                items.push(open(texts.show_apps));
+                String::new()
+            }
+            Target::Connection(remote) => {
+                let Some(remote) = remote else { return items };
+                items.push(copy(texts.copy_address, remote.address.to_string()));
+                let app = self.selected.as_ref().and_then(|app| app.find(model));
+                let connection = app.as_ref().and_then(|(_, app)| app.connections.get(&Some(*remote)));
+                if let Some(site) = connection.and_then(|connection| connection.site.as_deref()) {
+                    items.push(copy(texts.copy_site, site.to_owned()));
+                }
+                return items;
+            }
+        };
+        items.extend(self.name_of(target).map(|name| copy(texts.copy_name, name)));
+        if !path.is_empty() {
+            let file = (self.host.file)(&path);
+            items.push(copy(texts.copy_path, file.clone().unwrap_or(path)));
+            let show = |file| Item { name: texts.show_in_folder, command: Command::ShowInFolder(file) };
+            items.extend(file.map(show));
+        }
+        items
+    }
+
+    /// What the shortcut copies.
+    fn name_of(&self, target: &Target) -> Option<String> {
+        let app = |name: &str| if name == UNATTRIBUTED { self.texts().unattributed } else { name }.to_owned();
+        match target {
+            Target::App(choice) => Some(app(choice.name())),
+            Target::Port(id, _) => Some(app(&id.name)),
+            Target::Destination(destination) => Some(destination_name(destination, self.language).to_owned()),
+            Target::Connection(remote) => remote.map(|remote| remote.address.to_string()),
+        }
+    }
+
+    /// What the rows of the list stand for, in display order.
+    fn targets(&self) -> Vec<Target> {
+        let (model, search, sort) = (self.model(), self.search(), (self.sort, self.descending));
+        if let Some((_, app)) = self.selected.as_ref().and_then(|app| app.find(model)) {
+            let rows = found_connections(&app, &search, sort);
+            return rows.into_iter().map(|(remote, _)| Target::Connection(remote)).collect();
+        }
+        if let Some(grouping) = self.grouping() {
+            let (rows, _) = found_destinations(model, &search, grouping, self.language, sort);
+            return rows.into_iter().map(|(destination, _)| Target::Destination(destination)).collect();
+        }
+        if self.view == View::Ports {
+            let rows = found_ports(model, &search, sort);
+            return rows.into_iter().map(|(open, _)| Target::Port(open.app.clone(), open.port)).collect();
+        }
+        let rows = found_apps(model, &search, sort, &self.open);
+        rows.into_iter().map(|row| Target::App(row.choice)).collect()
+    }
+
+    /// The chosen row, if it is still in the list.
+    fn chosen(&self) -> Option<(usize, Target)> {
+        let cursor = self.cursor.as_ref()?;
+        self.targets().into_iter().enumerate().find(|(_, target)| target == cursor)
+    }
+
+    /// Chooses the next or the previous row and brings it into view. It starts with
+    /// what is visible.
+    fn step(&mut self, forward: bool) {
+        let rows = self.targets();
+        let (height, visible) = (self.row_height(), self.layout().rows.h);
+        let index = match self.cursor.as_ref().and_then(|cursor| rows.iter().position(|row| row == cursor)) {
+            Some(index) if forward => index + 1,
+            Some(index) => index.saturating_sub(1),
+            None if forward => (self.scroll / height).ceil() as usize,
+            None => (((self.scroll + visible) / height) as usize).saturating_sub(1),
+        };
+        let index = index.min(rows.len().saturating_sub(1));
+        self.cursor = rows.into_iter().nth(index);
+        let top = index as f32 * height;
+        self.scroll = self.scroll.min(top).max(top + height - visible);
+    }
+
+    /// Shows or hides the ways that the chosen program was started.
+    fn open_ways(&mut self, open: bool) {
+        let Some((_, Target::App(choice))) = self.chosen() else { return };
+        let name = choice.name().to_owned();
+        let ways = self.model().apps.keys().filter(|id| id.name == name).count();
+        if open && ways > 1 {
+            self.open.insert(name);
+        } else if !open && self.open.remove(&name) {
+            self.cursor = Some(Target::App(Choice::Program(name)));
+        }
+    }
+
+    /// Another list, or other rows in it.
+    fn start_list(&mut self) {
+        (self.scroll, self.cursor, self.menu) = (0.0, None, None);
     }
 
     /// Everything but the button moves the small window.
@@ -771,6 +1073,15 @@ impl App {
                     self.select(Some(app));
                 }
             }
+            Link::CheckVersions => {
+                self.settings.new_versions = true;
+                return self.change_settings();
+            }
+            Link::CopyCommand => {
+                self.copied = true;
+                return self.hand_over(self.host.update_command.to_owned(), Response::Copy);
+            }
+            Link::OpenDownload => return Response::OpenDownload,
         }
         Response::Redraw
     }
@@ -785,7 +1096,7 @@ impl App {
         self.view = view;
         self.group = Group::Apps;
         (self.sort, self.descending) = self.sorts.get(&view).copied().unwrap_or((view.first_sort(), true));
-        self.scroll = 0.0;
+        self.start_list();
         self.about = false;
     }
 
@@ -804,18 +1115,18 @@ impl App {
             query.push(c);
             self.searching = true;
             self.about = false;
-            self.scroll = 0.0;
+            self.start_list();
         }
     }
 
     fn clear_search(&mut self) {
         self.query_mut().clear();
         self.searching = false;
-        self.scroll = 0.0;
+        self.start_list();
     }
 
     fn click(&mut self, at: (f32, f32)) -> Response {
-        let link = self.links.iter().rev().find(|(area, _)| area.contains(at) && !self.about);
+        let link = self.links.iter().rev().find(|(area, _)| area.contains(at));
         let link = link.map(|(_, link)| link.clone());
         if self.typed_limit.is_some() && link == Some(Link::AppLimit) {
             return Response::Nothing;
@@ -832,12 +1143,13 @@ impl App {
     fn click_window(&mut self, at: (f32, f32)) -> Response {
         let layout = self.layout();
         if self.about {
-            if layout.website_button(self.button_width(website_label())).contains(at) {
+            let news = News::height(self.news());
+            if layout.website_button(self.button_width(website_label()), news).contains(at) {
                 return Response::OpenWebsite;
             }
             self.about = false;
         } else if layout.about_button().contains(at) {
-            self.about = true;
+            self.show_about();
         } else if layout.settings_button().contains(at) {
             return self.show_settings();
         } else if layout.small_window_button().contains(at) {
@@ -861,9 +1173,13 @@ impl App {
         {
             self.sort_by(column);
         } else if self.selected.is_none()
-            && let Some(index) = layout.row_at(at, self.scroll)
+            && let Some(index) = layout.row_at(at, ROW, self.scroll)
         {
             return self.open_row(index);
+        } else if let Some(index) = layout.row_at(at, CONNECTION_ROW, self.scroll)
+            && let Some(target) = self.targets().into_iter().nth(index)
+        {
+            self.cursor = Some(target);
         } else if self.searching {
             self.searching = false;
         } else {
@@ -877,7 +1193,7 @@ impl App {
         self.group = group;
         self.sort = SortBy::Total;
         self.descending = true;
-        self.scroll = 0.0;
+        self.start_list();
     }
 
     /// Lists the ways a program was started.
@@ -904,34 +1220,37 @@ impl App {
     /// Shows the connections of an app in the list. When it was found through a
     /// connection, the search continues there.
     fn open_row(&mut self, index: usize) -> Response {
-        let sort = (self.sort, self.descending);
-        if self.view == View::Ports {
-            let rows = found_ports(self.model(), &self.search(), sort);
-            let Some(id) = rows.get(index).filter(|(_, leads)| *leads).map(|(open, _)| open.app.name.clone())
-            else {
-                return Response::Nothing;
-            };
-            self.show(View::Traffic);
-            self.select(Some(Choice::Program(id)));
-            return Response::Redraw;
-        }
-        if let Some(grouping) = self.grouping() {
-            let (rows, _) = found_destinations(self.model(), &self.search(), grouping, self.language, sort);
-            let Some((destination, _)) = rows.get(index) else { return Response::Nothing };
-            let query = destination_query(destination, self.language);
-            self.show(View::Traffic);
-            self.app_query = query;
-            self.searching = false;
-            return Response::Redraw;
-        }
-        let mut rows = found_apps(self.model(), &self.search(), sort, &self.open);
-        if index >= rows.len() {
-            return Response::Nothing;
-        }
-        let Row { choice, found, .. } = rows.swap_remove(index);
-        self.select(Some(choice));
-        if let Match::Connection(_, words) = found {
-            self.connection_query = words;
+        self.targets().into_iter().nth(index).map_or(Response::Nothing, |target| self.open(target))
+    }
+
+    /// What a click on a row does, or the key for it.
+    fn open(&mut self, target: Target) -> Response {
+        match target {
+            Target::Port(app, _) => {
+                if !self.model().apps.contains_key(&app) {
+                    return Response::Nothing;
+                }
+                self.show(View::Traffic);
+                self.select(Some(Choice::Program(app.name)));
+            }
+            Target::Destination(destination) => {
+                let query = destination_query(&destination, self.language);
+                self.show(View::Traffic);
+                self.app_query = query;
+                self.searching = false;
+            }
+            Target::App(choice) => {
+                let rows = found_apps(self.model(), &self.search(), (self.sort, self.descending), &self.open);
+                let words =
+                    rows.into_iter().find(|row| row.choice == choice).and_then(|row| match row.found {
+                        Match::Connection(_, words) => Some(words),
+                        Match::Name => None,
+                    });
+                self.select(Some(choice));
+                self.connection_query = words.unwrap_or_default();
+            }
+            // There is nothing behind a connection.
+            Target::Connection(_) => return self.handle_placed(Event::Key(Key::Menu)),
         }
         Response::Redraw
     }
@@ -939,9 +1258,11 @@ impl App {
     /// The way back leads to the same place of the list.
     fn select(&mut self, app: Option<Choice>) {
         if self.selected.is_none() {
-            self.list_scroll = self.scroll;
+            (self.list_scroll, self.list_cursor) = (self.scroll, self.cursor.take());
         }
-        self.scroll = if app.is_some() { 0.0 } else { self.list_scroll };
+        (self.scroll, self.cursor) =
+            if app.is_some() { (0.0, None) } else { (self.list_scroll, self.list_cursor.take()) };
+        self.menu = None;
         self.selected = app;
         self.connection_query.clear();
         self.searching = false;
@@ -953,17 +1274,7 @@ impl App {
     }
 
     fn scroll_by(&mut self, by: f32) {
-        let sort = (self.sort, self.descending);
-        let (selected, search) = (self.selected.as_ref(), self.search());
-        let count = match (selected.and_then(|app| app.find(self.model())), self.grouping()) {
-            (Some((_, app)), _) => found_connections(&app, &search, sort).len(),
-            (None, Some(grouping)) => {
-                found_destinations(self.model(), &search, grouping, self.language, sort).0.len()
-            }
-            (None, None) if self.view == View::Ports => found_ports(self.model(), &search, sort).len(),
-            (None, None) => found_apps(self.model(), &search, sort, &self.open).len(),
-        };
-        let end = self.layout().max_scroll(count, self.row_height());
+        let end = self.layout().max_scroll(self.targets().len(), self.row_height());
         self.scroll = (self.scroll + by).clamp(0.0, end);
     }
 
@@ -980,6 +1291,7 @@ impl App {
         self.about = false;
         self.searching = false;
         self.typed_limit = None;
+        self.menu = None;
         self.page.get_or_insert_default();
         response
     }
@@ -1001,6 +1313,7 @@ impl App {
             used: self.meter.as_ref().map_or_default(Meter::used),
             renews_on: self.settings.limit.and_then(|limit| limit.renewal.next(today)),
             notifications_off: (self.host.notifications_off)(),
+            is_remote: self.is_remote(),
         };
         Some(Page::new(&self.canvas, &self.layout(), &state))
     }
@@ -1026,7 +1339,7 @@ impl App {
                 }
             }
             Event::Key(Key::Small) => return self.show_small(true),
-            Event::Key(Key::Tab | Key::Find | Key::Settings) => return Response::Nothing,
+            Event::RightClick(..) | Event::Key(_) => return Response::Nothing,
         }
         Response::Redraw
     }
@@ -1130,6 +1443,7 @@ impl App {
                 self.selected = None;
                 return Response::Redraw;
             }
+            Action::NewVersions(on) => settings.new_versions = on,
             Action::OpenAtLogin(on) => {
                 (self.host.open_at_login)(Some(on));
                 return Response::Redraw;
@@ -1191,7 +1505,7 @@ impl App {
 
     fn change_settings(&mut self) -> Response {
         self.apply_settings();
-        if let Err(error) = self.host.folder.save(Folder::SETTINGS, &self.settings.write()) {
+        if let Err(error) = self.host.folder.save(settings_file(&self.host), &self.settings.write()) {
             eprintln!("bytewatch: cannot store the settings: {error}");
         }
         Response::SettingsChanged
@@ -1199,7 +1513,17 @@ impl App {
 
     pub fn show_about(&mut self) {
         self.show_small(false);
-        self.about = true;
+        (self.about, self.copied, self.menu) = (true, false, None);
+        if let Some(newest) = self.newest.as_mut().filter(|newest| newest.state() == NewestState::Failed) {
+            newest.ask((self.host.now)().number());
+        }
+    }
+
+    /// What to say about new versions. Nothing in a window about another computer.
+    fn news(&self) -> Option<News> {
+        let state = self.newest.as_ref().map(Newest::state);
+        let news = News { state, command: self.host.update_command, copied: self.copied };
+        (!self.is_remote()).then_some(news)
     }
 
     /// Current speed of everything together, for a tooltip.
@@ -1262,7 +1586,11 @@ impl App {
         } else {
             (self.settings.text_size as f32 / 100.0).min(room).max(1.0)
         };
-        self.size = (size.0 / self.zoom, size.1 / self.zoom);
+        let size = (size.0 / self.zoom, size.1 / self.zoom);
+        if size != self.size {
+            self.menu = None; // Its place was chosen for the size before.
+        }
+        self.size = size;
         let theme = self.theme(system_dark);
         self.canvas.rtl = self.is_rtl();
         self.canvas.begin(width, height, scale * self.zoom, theme.surface);
@@ -1276,10 +1604,15 @@ impl App {
             (Some(meter), Some(limit)) => Some((meter, limit)),
             _ => None,
         };
+        let (cursor, news) = (self.chosen().map(|(index, _)| index), self.news());
+        let newer = match news.and_then(|news| news.state) {
+            Some(NewestState::Available(version)) => Some(version),
+            _ => None,
+        };
 
         let (model, origins) = (self.frozen.as_ref().unwrap_or(&self.live), self.origins.known());
         let sort = (self.sort, self.descending);
-        let pointer = self.pointer.filter(|_| !self.about);
+        let pointer = self.pointer.filter(|_| !self.about && self.menu.is_none());
         let mut frame = Frame {
             canvas: &mut self.canvas,
             icons: &mut self.icons,
@@ -1293,6 +1626,8 @@ impl App {
             span: f64::from(self.settings.span) * 60.0,
             figures_end: 0.0,
             links: Vec::new(),
+            cursor,
+            newer,
         };
         if self.settings.small_window {
             frame.small(model);
@@ -1304,9 +1639,9 @@ impl App {
             frame.page(page, open.scroll);
             if self.about {
                 frame.pointer = self.pointer;
-                frame.about();
+                frame.about(news);
             }
-            self.links.clear();
+            self.links = frame.links;
             return &self.canvas.pixels;
         }
         let selected = self.selected.as_ref().and_then(|app| app.find(model));
@@ -1327,7 +1662,7 @@ impl App {
             let rows = found_connections(app, &search, sort);
             frame.app_title(id, app.path());
             let origin = origin::of_app(id, app, origins);
-            if id.name != UNATTRIBUTED {
+            if id.name != UNATTRIBUTED && self.host.remote.is_none() {
                 let limit = self.settings.alerts.app_limits.get(&id.name);
                 let limit = limit.map(|limit| (self.watcher.used_today(&id.name), *limit));
                 let watched = self.settings.alerts.vpn_apps.contains(&id.name);
@@ -1365,6 +1700,9 @@ impl App {
                     top_app: meter.top_app(),
                     counting: limit.counts(self.metered),
                 });
+            }
+            if let Some(computer) = &self.host.remote {
+                frame.other_computer(computer);
             }
             let is_ports = self.view == View::Ports;
             let hint = if is_ports { texts.search_ports } else { texts.search_apps };
@@ -1427,13 +1765,21 @@ impl App {
         if let Some(alert) = self.alerts.last() {
             frame.alert(alert);
         }
+        if let Some(menu) = &self.menu {
+            frame.menu(menu);
+        }
         if self.about {
             frame.pointer = self.pointer;
-            frame.about();
+            frame.links.clear(); // Everything else is behind the card.
+            frame.about(news);
         }
         self.links = frame.links;
         &self.canvas.pixels
     }
+}
+
+fn settings_file(host: &Host) -> &'static str {
+    if host.remote.is_some() { Folder::REMOTE_SETTINGS } else { Folder::SETTINGS }
 }
 
 fn type_into(text: &mut String, c: char) {
@@ -1538,7 +1884,8 @@ mod tests {
         let first = app.layout().row(0, ROW, 0.0);
         click(&mut app, first);
         assert_eq!(app.selected, Some("large".into()));
-        assert_eq!(click(&mut app, first), Response::Nothing);
+        assert_eq!(click(&mut app, first), Response::Redraw);
+        assert_eq!(app.chosen().unwrap().1, Target::Connection(usage("large", 1, 1).remote));
         app.render(860, 640, 1.0, true);
         let back = app.layout().back_button(app.button_width(ENGLISH.back_to_apps));
         click(&mut app, back);
@@ -1554,6 +1901,274 @@ mod tests {
         let apps = starters.iter().map(git).collect();
         let reading = Reading { apps, complete: true, ..Reading::default() };
         app.update(Update { reading, seconds: 1.0, notice: None });
+    }
+
+    fn key(app: &mut App, key: Key) -> Response {
+        app.handle(Event::Key(key))
+    }
+
+    #[test]
+    fn the_keyboard_reaches_every_row() {
+        let names: Vec<_> = (0..40).map(|i| format!("app{i:02}")).collect();
+        let mut app = app(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let chosen = |app: &App| app.chosen().map(|(index, _)| index);
+        assert_eq!((chosen(&app), key(&mut app, Key::Copy)), (None, Response::Nothing));
+        key(&mut app, Key::Down);
+        key(&mut app, Key::Down);
+        assert_eq!((chosen(&app), app.scroll), (Some(1), 0.0));
+        for _ in 0..60 {
+            key(&mut app, Key::Down);
+        }
+        assert_eq!(chosen(&app), Some(39));
+        let row = app.layout().row(39, ROW, app.scroll);
+        assert!(app.layout().rows.contains(center(row)));
+        app.render(860, 640, 1.0, true);
+        assert_eq!((key(&mut app, Key::Copy), app.subject()), (Response::Copy, "app00"));
+
+        // The same row is chosen again after a look at its connections.
+        let scroll = app.scroll;
+        key(&mut app, Key::Enter);
+        assert_eq!((&app.selected, chosen(&app)), (&Some("app00".into()), None));
+        key(&mut app, Key::Down);
+        assert_eq!((key(&mut app, Key::Copy), app.subject()), (Response::Copy, "8.8.8.8"));
+        key(&mut app, Key::Escape);
+        assert_eq!((chosen(&app), app.scroll), (Some(39), scroll));
+        for _ in 0..60 {
+            key(&mut app, Key::Up);
+        }
+        assert_eq!((chosen(&app), app.scroll), (Some(0), 0.0));
+        key(&mut app, Key::Escape);
+        assert_eq!(chosen(&app), None);
+
+        // Without a chosen row, it starts with what is visible.
+        app.handle(Event::Scroll(10.0 * ROW));
+        key(&mut app, Key::Down);
+        assert_eq!(chosen(&app), Some(10));
+        type_text(&mut app, "app07");
+        key(&mut app, Key::Enter);
+        assert_eq!(app.selected, Some("app07".into()));
+    }
+
+    #[test]
+    fn arrow_keys_open_the_ways_of_a_program() {
+        let mut app = app(&["mail"]);
+        started_by(&mut app, &["Terminal", "Editor"]);
+        key(&mut app, Key::Down);
+        key(&mut app, Key::Right);
+        assert_eq!(app.targets().len(), 4);
+        key(&mut app, Key::Down);
+        assert!(matches!(app.chosen(), Some((1, Target::App(Choice::Way(_))))));
+        key(&mut app, Key::Left);
+        assert_eq!((app.targets().len(), app.chosen().unwrap().0), (2, 0));
+        key(&mut app, Key::Down);
+        key(&mut app, Key::Right); // This one was started in one way only.
+        assert_eq!(app.targets().len(), 2);
+    }
+
+    fn right_click(app: &mut App, r: Rect) -> Vec<&'static str> {
+        let (x, y) = center(r);
+        assert_eq!(app.handle(Event::RightClick(x, y)), Response::Redraw);
+        app.render(860, 640, 1.0, true);
+        app.menu.as_ref().map(Menu::names).unwrap_or_default()
+    }
+
+    fn choose(app: &mut App, name: &str) -> Response {
+        let item = app.menu.as_ref().expect("an open menu").area_of(name);
+        let response = click(app, item);
+        assert!(app.menu.is_none());
+        response
+    }
+
+    #[test]
+    fn a_row_has_a_menu() {
+        let host = Host { file: |path| Some(format!("/disk{path}")), ..Host::default() };
+        let mut app = app_on(host, &["small"]);
+        let owner = Owner { path: "/bin/tool".into(), ..Owner::from("tool") };
+        let apps = vec![Usage { owner: Arc::new(owner), ..usage("tool", 9000, 9) }];
+        let sites = vec![([8, 8, 8, 8].into(), "dns.google".to_owned())];
+        let reading = Reading { apps, sites, complete: true, ..Reading::default() };
+        app.update(Update { reading, seconds: 1.0, notice: None });
+        app.render(860, 640, 1.0, true);
+
+        let texts = &ENGLISH;
+        let row = |app: &App, index| app.layout().row(index, ROW, 0.0);
+        let first = row(&app, 0);
+        assert_eq!(
+            right_click(&mut app, first),
+            [texts.show_connections, texts.copy_name, texts.copy_path, texts.show_in_folder]
+        );
+        assert_eq!((choose(&mut app, texts.copy_path), app.subject()), (Response::Copy, "/disk/bin/tool"));
+        right_click(&mut app, first);
+        assert_eq!(choose(&mut app, texts.show_in_folder), Response::ShowInFolder);
+        // Nobody knows where this one is.
+        let second = row(&app, 1);
+        assert_eq!(right_click(&mut app, second), [texts.show_connections, texts.copy_name]);
+        assert_eq!(app.cursor, Some(Target::App("small".into())));
+        // A click elsewhere only closes the menu.
+        assert_eq!(click(&mut app, first), Response::Redraw);
+        assert!(app.menu.is_none() && app.selected.is_none());
+
+        right_click(&mut app, first);
+        key(&mut app, Key::Down);
+        key(&mut app, Key::Up);
+        key(&mut app, Key::Down);
+        key(&mut app, Key::Enter);
+        assert_eq!(app.selected, Some("tool".into()));
+        app.render(860, 640, 1.0, true);
+        let connection = app.layout().row(0, CONNECTION_ROW, 0.0);
+        assert_eq!(right_click(&mut app, connection), [texts.copy_address, texts.copy_site]);
+        assert_eq!((choose(&mut app, texts.copy_site), app.subject()), (Response::Copy, "dns.google"));
+        // Elsewhere, it is about the app.
+        let title = Rect::new(400.0, 60.0, 10.0, 10.0);
+        assert_eq!(right_click(&mut app, title), [texts.copy_name, texts.copy_path, texts.show_in_folder]);
+        assert!(!app.is_title_bar((400.0, 10.0)));
+        key(&mut app, Key::Escape);
+        assert!(app.menu.is_none() && app.selected.is_some());
+
+        // The key opens it below the row, and everything else closes it.
+        for close in [Event::Scroll(1.0), Event::Text('x'), Event::Key(Key::Tab)] {
+            app.handle(Event::Key(Key::Escape));
+            app.handle(Event::Key(Key::Escape));
+            key(&mut app, Key::Down);
+            key(&mut app, Key::Menu);
+            assert!(app.menu.is_some(), "{close:?}");
+            app.handle(close);
+            assert!(app.menu.is_none(), "{close:?}");
+        }
+    }
+
+    #[test]
+    fn menus_stay_inside_the_window_in_every_language() {
+        let mut app = app(&["a"]);
+        for language in Language::ALL {
+            app.language = language;
+            for (width, height) in [(560, 460), (1100, 700)] {
+                app.render(width, height, 1.0, true);
+                for at in [(1.0, 1.0), (width as f32 - 1.0, height as f32 - 1.0)] {
+                    app.menu = None;
+                    app.open_menu(Some(&Target::App("a".into())), at);
+                    app.render(width, height, 1.0, true);
+                    let menu = app.menu.as_ref().expect("an open menu");
+                    let area = menu.area_of(language.texts().copy_name);
+                    assert!(area.x > 0.0 && area.right() < width as f32, "{language:?}");
+                    assert!(area.y > 0.0 && area.bottom() < height as f32, "{language:?}");
+                }
+            }
+        }
+        app.render(700, 500, 1.0, true); // Its place was for another size.
+        assert!(app.menu.is_none());
+    }
+
+    #[test]
+    fn ports_and_countries_have_menus_too() {
+        let mut app = app(&["server"]);
+        let owner = Arc::new(Owner::from("server"));
+        let listeners = vec![Listener { owner, address: [0; 4].into(), port: 80 }];
+        let reading = Reading { listeners, complete: true, ..Reading::default() };
+        app.update(Update { reading, seconds: 1.0, notice: None });
+        app.show(View::Ports);
+        app.render(860, 640, 1.0, true);
+        let row = app.layout().row(0, ROW, 0.0);
+        assert_eq!(right_click(&mut app, row), [ENGLISH.show_connections, ENGLISH.copy_name]);
+        choose(&mut app, ENGLISH.show_connections);
+        assert_eq!(app.selected, Some("server".into()));
+
+        app.select(None);
+        app.group(Group::Countries);
+        app.render(860, 640, 1.0, true);
+        let row = app.layout().row(0, ROW, 0.0);
+        assert_eq!(right_click(&mut app, row), [ENGLISH.show_apps, ENGLISH.copy_name]);
+        assert_eq!((choose(&mut app, ENGLISH.copy_name), app.subject()), (Response::Copy, "United States"));
+    }
+
+    #[test]
+    fn a_new_version_is_found_and_shown() {
+        let path = std::env::temp_dir().join(format!("bytewatch-version-{}", std::process::id()));
+        let host = Host {
+            folder: Folder(Some(path.clone())),
+            newest: || crate::newest::Version::read("999.1.0"),
+            update_command: "brew upgrade",
+            ..Host::default()
+        };
+        let mut app = app_on(host, &["a"]);
+        assert!(app.newest.is_none() && app.news().unwrap().state.is_none());
+        app.show_about();
+        let button = link(&mut app, &Link::CheckVersions);
+        assert_eq!(click(&mut app, button), Response::SettingsChanged);
+        assert!(app.settings.new_versions && app.about);
+        for _ in 0..2000 {
+            app.update(Update { reading: Reading::default(), seconds: 0.0, notice: None });
+            if path.join(Folder::VERSION).exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        for size in [(560, 460), (860, 640)] {
+            app.render(size.0, size.1, 1.0, false);
+            let card = app.layout().about_card(News::height(app.news()));
+            assert!(card.y >= 0.0 && card.bottom() <= size.1 as f32, "{size:?}");
+        }
+        let button = link(&mut app, &Link::CopyCommand);
+        assert_eq!((click(&mut app, button), app.subject()), (Response::Copy, "brew upgrade"));
+        assert!(app.about && app.copied);
+        // Nothing behind the card can be clicked.
+        assert_eq!(app.links.len(), 1);
+
+        app.host.update_command = "";
+        let button = link(&mut app, &Link::OpenDownload);
+        assert_eq!(click(&mut app, button), Response::OpenDownload);
+        app.about = false;
+        app.show_settings();
+        press(&mut app, Action::NewVersions(false));
+        assert!(app.newest.is_none() && !path.join(Folder::VERSION).exists());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn another_computer_has_a_window_of_its_own() {
+        let path = std::env::temp_dir().join(format!("bytewatch-remote-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        let ours =
+            "language = tr\nlimit_bytes = 5000\nanswer_assistants = yes\nlook_for_new_versions = yes\n";
+        std::fs::write(path.join(Folder::SETTINGS), ours).unwrap();
+        let host = Host {
+            folder: Folder(Some(path.clone())),
+            has_status_item: true,
+            open_at_login: |_| Some(true),
+            file: |path| Some(path.to_owned()),
+            newest: || panic!("nobody asked for this"),
+            ..Host::default()
+        };
+        let mut app = app_on(host.clone().watching("server1", false), &["nginx"]);
+        assert_eq!((app.title().as_str(), app.language), ("server1 – Bytewatch", Language::Turkish));
+        assert!(app.is_remote() && !app.keeps_running() && app.news().is_none());
+        assert!(app.meter.is_none() && app.desk.is_none() && app.newest.is_none());
+
+        // The last numbers stay while the connection is lost.
+        let lost = Update { reading: Reading::default(), seconds: 0.0, notice: Some(Notice::ConnectionLost) };
+        app.update(lost);
+        assert_eq!(app.model().overall.total.sum(), 9090);
+        assert!(app.notice.is_some());
+        let admin = Some(Notice::WindowsNeedsAdmin);
+        app.update(Update { reading: Reading::default(), seconds: 1.0, notice: admin });
+        assert!(app.notice.is_none());
+
+        for size in [(560, 460), (860, 640)] {
+            app.render(size.0, size.1, 1.0, true);
+        }
+        app.show_settings();
+        app.render(860, 640, 1.0, true);
+        let page = app.page().unwrap();
+        for missing in [Action::UseLimit(true), Action::AnswerAssistants(true), Action::Interval(1000)] {
+            assert!(page.area_of(missing).is_none(), "{missing:?}");
+        }
+        press(&mut app, Action::Appearance(Appearance::Light));
+        app.close();
+        assert_eq!(std::fs::read_to_string(path.join(Folder::SETTINGS)).unwrap(), ours);
+        assert!(!path.join(Folder::USAGE).exists() && !path.join(Folder::ALERTS).exists());
+        let again = app_on(host.watching("server2", true), &["nginx"]);
+        assert_eq!(again.settings.appearance, Appearance::Light);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -1793,7 +2408,7 @@ mod tests {
         click(&mut app, button);
         assert!(app.about);
         app.render(560, 440, 1.0, false);
-        let link = app.layout().website_button(app.button_width(website_label()));
+        let link = app.layout().website_button(app.button_width(website_label()), News::height(app.news()));
         assert_eq!(click(&mut app, link), Response::OpenWebsite);
         app.handle(Event::Key(Key::Escape));
         assert!(!app.about);

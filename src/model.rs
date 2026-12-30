@@ -101,6 +101,21 @@ impl Quality {
         Self { weight, latency, variation, sent: traffic.tx + resent, resent }
     }
 
+    /// Everything in here, to send it to another computer.
+    pub fn numbers(&self) -> Option<[f64; 5]> {
+        let Self { weight, latency, variation, sent, resent } = *self;
+        (*self != Self::default()).then_some([weight, latency, variation, sent as f64, resent as f64])
+    }
+
+    /// The other way round. `None` when the numbers cannot be true.
+    pub fn from_numbers([weight, latency, variation, sent, resent]: [f64; 5]) -> Option<Self> {
+        /// More than anybody sends between two measurements.
+        const MOST: f64 = 1e15;
+        let numbers = [weight, latency, variation, sent, resent];
+        let good = numbers.iter().all(|number| (0.0..=MOST).contains(number)) && resent <= sent;
+        good.then_some(Self { weight, latency, variation, sent: sent as u64, resent: resent as u64 })
+    }
+
     pub fn latency(&self) -> Option<f64> {
         (self.weight > 0.0).then_some(self.latency / self.weight)
     }

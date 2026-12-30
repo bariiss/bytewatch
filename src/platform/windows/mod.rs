@@ -9,7 +9,7 @@ use crate::gfx::{DrawText, Image, png};
 use crate::i18n::fill;
 use crate::platform::HIDDEN;
 use crate::quota::{Date, Moment};
-use crate::ui::{App, DEFAULT_SIZE, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
+use crate::ui::{App, DEFAULT_SIZE, DOWNLOAD, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -246,6 +246,8 @@ unsafe extern "system" {
     fn ReleaseDC(window: Handle, context: Handle) -> i32;
     fn OpenClipboard(window: Handle) -> i32;
     fn GetClipboardData(format: u32) -> Handle;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(format: u32, memory: Handle) -> Handle;
     fn CloseClipboard() -> i32;
     fn CreatePopupMenu() -> Handle;
     fn ModifyMenuW(menu: Handle, item: u32, flags: u32, id: usize, text: *const u16) -> i32;
@@ -363,9 +365,12 @@ unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn AttachConsole(process: u32) -> i32;
     fn SetDefaultDllDirectories(flags: u32) -> i32;
-    fn GlobalLock(memory: Handle) -> *const u16;
+    fn GlobalAlloc(flags: u32, size: usize) -> Handle;
+    fn GlobalFree(memory: Handle) -> Handle;
+    fn GlobalLock(memory: Handle) -> *mut u16;
     fn GlobalUnlock(memory: Handle) -> i32;
     fn GlobalSize(memory: Handle) -> usize;
+    fn QueryDosDeviceW(drive: *const u16, target: *mut u16, size: u32) -> u32;
     fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
 }
 
@@ -451,12 +456,14 @@ pub fn open_at_login(on: Option<bool>) -> Option<bool> {
     }
 }
 
-pub fn run(state: App, hidden: bool) -> Result<(), String> {
+pub fn run(mut state: App, hidden: bool) -> Result<(), String> {
     const PER_MONITOR_AWARE_V2: isize = -4;
     const ARROW: usize = 32512;
     const DEFAULT_POSITION: i32 = i32::MIN;
 
-    let (class_name, title) = (wide(CLASS_NAME), wide(TITLE));
+    // A window about another computer has its name in the title, so it finds none and is
+    // not found.
+    let (class_name, title) = (wide(CLASS_NAME), wide(&state.title()));
     // SAFETY: both strings are NUL-terminated. The running copy may be hidden, so
     // it is allowed to come to the front.
     unsafe {
@@ -466,7 +473,7 @@ pub fn run(state: App, hidden: bool) -> Result<(), String> {
             return Ok(());
         }
     }
-    let pace = state.pace();
+    let source = state.source();
     *app() = Some(state);
     // SAFETY: every pointer refers to a live local value for the whole call,
     // and the window procedure matches the expected signature.
@@ -523,7 +530,7 @@ pub fn run(state: App, hidden: bool) -> Result<(), String> {
     }
 
     let address = window as usize;
-    collect::spawn(pace, move |update| {
+    source.spawn(move |update| {
         let messages = app().as_mut().map(|app| app.update(update));
         messages.iter().flatten().for_each(|message| notify(address as Handle, message));
         // SAFETY: posting to a window that is already gone fails harmlessly.
@@ -663,6 +670,9 @@ fn set_window_icon(window: Handle) {
 static HAS_ICON: AtomicBool = AtomicBool::new(false);
 
 fn add_notification_icon(window: Handle) {
+    if app().as_ref().is_some_and(App::is_remote) {
+        return;
+    }
     const ADD: u32 = 0;
     const WITH_MESSAGE_ICON_TIP: u32 = 1 | 2 | 4;
     let icon = logo((scale(window) * 16.0) as usize);
@@ -780,8 +790,49 @@ pub fn app_icon(path: &str) -> Option<Image> {
     visible.then_some(Image { width: SIZE, height: SIZE, pixels })
 }
 
+/// With a drive letter, which paths from kernel events do not have.
+pub fn with_drive_letter(path: &str) -> Option<String> {
+    if !path.starts_with(r"\Device\") {
+        return Some(path.to_owned());
+    }
+    ('A'..='Z').find_map(|letter| {
+        let drive = format!("{letter}:");
+        let mut device = [0u16; 512];
+        // SAFETY: the name is NUL-terminated, and the size is that of the buffer.
+        unsafe { QueryDosDeviceW(wide(&drive).as_ptr(), device.as_mut_ptr(), device.len() as u32) };
+        let device = String::from_utf16_lossy(device.split(|unit| *unit == 0).next()?);
+        let rest = path.strip_prefix(&device).filter(|rest| !device.is_empty() && rest.starts_with('\\'))?;
+        Some(drive + rest)
+    })
+}
+
+/// Format of the clipboard for UTF-16 that ends with a zero.
+const UNICODE_TEXT: u32 = 13;
+
+fn copy_to_clipboard(window: Handle, text: &str) {
+    const MOVABLE: u32 = 2;
+    let text = wide(text);
+    // SAFETY: the memory is as large as the text. It belongs to the system once the
+    // clipboard has taken it, and is released otherwise.
+    unsafe {
+        if OpenClipboard(window) == 0 {
+            return;
+        }
+        EmptyClipboard();
+        let memory = GlobalAlloc(MOVABLE, size_of_val(text.as_slice()));
+        let data = if memory.is_null() { null_mut() } else { GlobalLock(memory) };
+        if !data.is_null() {
+            data.copy_from_nonoverlapping(text.as_ptr(), text.len());
+            GlobalUnlock(memory);
+        }
+        if !memory.is_null() && (data.is_null() || SetClipboardData(UNICODE_TEXT, memory).is_null()) {
+            GlobalFree(memory);
+        }
+        CloseClipboard();
+    }
+}
+
 fn clipboard_text(window: Handle) -> String {
-    const UNICODE_TEXT: u32 = 13;
     let mut text = Vec::new();
     // SAFETY: the clipboard stays open while its memory is read, and the
     // reading ends at the size of that memory.
@@ -935,7 +986,7 @@ fn open(window: Handle, target: &str) {
     if unsafe { IsUserAnAdmin() } != 0 {
         // Never start other programs with administrator rights. If this fails, the
         // address can still be read in the window.
-        let _ = open_as_desktop_user(target);
+        let _ = open_as_desktop_user(&format!("\"{target}\""));
         return;
     }
     let (verb, target) = (wide("open"), wide(target));
@@ -943,18 +994,38 @@ fn open(window: Handle, target: &str) {
     unsafe { ShellExecuteW(window, verb.as_ptr(), target.as_ptr(), null(), null(), SHOW_NORMAL) };
 }
 
-/// Opens an address or a file with the rights of the desktop instead of our own.
-fn open_as_desktop_user(address: &str) -> Option<()> {
+/// Selects a file in the window of its folder.
+fn show_in_folder(window: Handle, path: &str) {
+    let arguments = format!("/select,\"{path}\"");
+    // SAFETY: no arguments.
+    if unsafe { IsUserAnAdmin() } != 0 {
+        let _ = open_as_desktop_user(&arguments);
+        return;
+    }
+    let Some(explorer) = explorer() else { return };
+    let (verb, explorer, arguments) = (wide("open"), wide(&explorer), wide(&arguments));
+    // SAFETY: all strings are NUL-terminated and outlive the call.
+    unsafe {
+        ShellExecuteW(window, verb.as_ptr(), explorer.as_ptr(), arguments.as_ptr(), null(), SHOW_NORMAL)
+    };
+}
+
+fn explorer() -> Option<String> {
+    PathBuf::from(std::env::var_os("SystemRoot")?).join("explorer.exe").into_os_string().into_string().ok()
+}
+
+/// Starts Windows Explorer with the rights of the desktop instead of our own. It opens
+/// the address or the file in its arguments.
+fn open_as_desktop_user(arguments: &str) -> Option<()> {
     const QUERY_INFORMATION: u32 = 0x400;
     const DUPLICATE: u32 = 0x2;
     /// Query, duplicate, assign, and adjust the defaults and the session
     const START_PROCESS: u32 = 0x18b;
     const IMPERSONATION: i32 = 2;
     const PRIMARY: i32 = 1;
-    let explorer = std::path::PathBuf::from(std::env::var_os("SystemRoot")?).join("explorer.exe");
-    let explorer = explorer.to_str()?;
-    let mut command = wide(&format!("\"{explorer}\" \"{address}\""));
-    let explorer = wide(explorer);
+    let explorer = explorer()?;
+    let mut command = wide(&format!("\"{explorer}\" {arguments}"));
+    let explorer = wide(&explorer);
     let startup = StartupInfo { size: size_of::<StartupInfo>() as u32, ..StartupInfo::default() };
     let mut started = ProcessInformation::default();
     // SAFETY: every pointer refers to a live local value of the documented type,
@@ -1146,6 +1217,16 @@ fn dispatch(window: Handle, event: Event) {
         Response::Redraw => redraw(window),
         Response::RequestAccess => restart_as_administrator(window),
         Response::OpenWebsite => open(window, WEBSITE),
+        Response::OpenDownload => open(window, DOWNLOAD),
+        Response::Copy | Response::ShowInFolder => {
+            let subject = app().as_ref().map_or_default(|app| app.subject().to_owned());
+            if response == Response::Copy {
+                copy_to_clipboard(window, &subject);
+            } else {
+                show_in_folder(window, &subject);
+            }
+            redraw(window);
+        }
         Response::OpenSteps => {
             let steps = app().as_ref().and_then(App::steps);
             if let Some(steps) = steps.as_ref().and_then(|steps| steps.to_str()) {
@@ -1234,6 +1315,10 @@ unsafe extern "system" fn window_procedure(
             let (x, y) = point();
             dispatch(window, Event::Click(x, y));
         }
+        WM_RBUTTONUP => {
+            let (x, y) = point();
+            dispatch(window, Event::RightClick(x, y));
+        }
         WM_MOUSEWHEEL => {
             let notches = f32::from((wparam >> 16) as i16) / 120.0;
             dispatch(window, Event::Scroll(-notches * 84.0));
@@ -1243,8 +1328,11 @@ unsafe extern "system" fn window_procedure(
             const T: usize = 0x54;
             const CONTROL: i32 = 0x11;
             let key = match wparam {
+                0x25 => Key::Left,
                 0x26 => Key::Up,
+                0x27 => Key::Right,
                 0x28 => Key::Down,
+                0x5d => Key::Menu,
                 // SAFETY: no pointers involved.
                 COMMA if unsafe { GetKeyState(CONTROL) } < 0 => Key::Settings,
                 // SAFETY: as above.
@@ -1254,6 +1342,7 @@ unsafe extern "system" fn window_procedure(
             dispatch(window, Event::Key(key));
         }
         WM_CHAR => {
+            const CONTROL_C: usize = 0x03;
             const CONTROL_F: usize = 0x06;
             const CONTROL_V: usize = 0x16;
             let event = match wparam {
@@ -1262,6 +1351,7 @@ unsafe extern "system" fn window_procedure(
                 0x0d => Event::Key(Key::Enter),
                 0x1b => Event::Key(Key::Escape),
                 0x20 => Event::Key(Key::Space),
+                CONTROL_C => Event::Key(Key::Copy),
                 CONTROL_F => Event::Key(Key::Find),
                 CONTROL_V => {
                     clipboard_text(window).trim().chars().for_each(|c| dispatch(window, Event::Text(c)));
@@ -1327,4 +1417,30 @@ fn paint(window: Handle) {
     }
     // SAFETY: matches the BeginPaint above.
     unsafe { EndPaint(window, &raw mut paint) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copied_text_can_be_pasted() {
+        if std::env::var_os("CI").is_none() {
+            return; // Nobody wants to lose what they copied.
+        }
+        copy_to_clipboard(null_mut(), "old");
+        copy_to_clipboard(null_mut(), r"C:\Program Files\Müzik");
+        assert_eq!(clipboard_text(null_mut()), r"C:\Program Files\Müzik");
+    }
+
+    #[test]
+    fn device_paths_get_their_drive_letter() {
+        assert_eq!(with_drive_letter(r"C:\Windows").as_deref(), Some(r"C:\Windows"));
+        assert_eq!(with_drive_letter(r"\Device\NoSuchDisk\file"), None);
+        let mut device = [0u16; 512];
+        // SAFETY: the size is that of the buffer.
+        unsafe { QueryDosDeviceW(wide("C:").as_ptr(), device.as_mut_ptr(), device.len() as u32) };
+        let device = String::from_utf16_lossy(device.split(|unit| *unit == 0).next().unwrap());
+        assert_eq!(with_drive_letter(&format!(r"{device}\Windows")).as_deref(), Some(r"C:\Windows"));
+    }
 }

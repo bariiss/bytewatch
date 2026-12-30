@@ -471,7 +471,7 @@ fn process(pid: u32) -> Option<Process> {
 }
 
 /// Command line of one of the user's own processes.
-fn arguments(pid: u32) -> Vec<String> {
+pub fn arguments(pid: u32) -> Vec<String> {
     const CTL_KERN: c_int = 1;
     const KERN_PROCARGS2: c_int = 49;
     let mut buffer = vec![0u8; 1 << 20]; // The system's limit for arguments.
