@@ -8,6 +8,7 @@ use super::sockets::TcpSocket;
 use super::{Inode, Port, SOCK_DGRAM, Side, Socket, TCP, UDP, containers, open_socket, proc};
 use crate::collect::owners::Owners;
 use crate::model::{Owner, Protocol, Quality, Remote, Route, Traffic, Usage};
+use crate::workloads::Group;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_ulong, c_void};
 use std::io;
@@ -97,7 +98,7 @@ impl State {
     /// The traffic of containers passes twice: with their own address, and with that
     /// of this computer. Only the first tells whose it is, and only the second that it
     /// leaves the computer.
-    fn take(&mut self) -> Vec<(Port, Usage)> {
+    fn take(&mut self, workloads: bool) -> Vec<(Port, Usage)> {
         let (outside, inside) = (std::mem::take(&mut self.traffic), std::mem::take(&mut self.inside));
         let routes: HashMap<Remote, Option<Route>> =
             outside.iter().map(|((_, remote), (_, route))| (*remote, *route)).collect();
@@ -107,13 +108,19 @@ impl State {
         };
         let mut found = Vec::new();
         let mut add = |owner: &Arc<Owner>, port, remote, route, traffic| {
+            // Keep host sockets in the resolver cache, out of workload reports.
+            if workloads && owner.app.name.is_empty() {
+                return;
+            }
             let (owner, remote) = (Arc::clone(owner), Some(remote));
             found.push((port, Usage { owner, remote, route, traffic, quality: Quality::default() }));
         };
         let mut counted = HashSet::new();
         for ((socket, remote), traffic) in inside {
             let leaves = ends.outside.contains(&remote) || self.before.outside.contains(&remote);
-            if leaves && let Some(owner) = self.inside_owners.get(&socket) {
+            if (leaves || workloads)
+                && let Some(owner) = self.inside_owners.get(&socket)
+            {
                 counted.insert((socket.1, remote));
                 let route = routes.get(&remote).copied().flatten();
                 add(owner, socket.1, remote, route, traffic);
@@ -136,6 +143,7 @@ impl State {
 
 #[derive(Default)]
 struct Shared {
+    group: Option<Group>,
     state: Mutex<State>,
     wake_resolver: Condvar,
     processes: Mutex<Processes>,
@@ -150,9 +158,27 @@ struct Processes {
 pub struct Capture(Arc<Shared>);
 
 impl Capture {
-    pub fn start() -> io::Result<Self> {
+    /// Only sockets matched on the container side of this host's bridges.
+    pub(super) fn workload_peers(&self) -> HashMap<Remote, String> {
+        self.0
+            .state()
+            .inside_owners
+            .iter()
+            .filter_map(|(&(address, (proto, port)), owner)| {
+                let protocol = match proto {
+                    TCP => Protocol::Tcp,
+                    UDP => Protocol::Udp,
+                    _ => return None,
+                };
+                let name = &owner.app.name;
+                (!name.is_empty()).then(|| (Remote { address, port, protocol }, name.clone()))
+            })
+            .collect()
+    }
+
+    pub fn start(group: Option<Group>) -> io::Result<Self> {
         let ring = Ring::open()?;
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared { group, ..Shared::default() });
         let (counter, resolver) = (Arc::clone(&shared), Arc::clone(&shared));
         thread::Builder::new().name("packets".into()).spawn(move || counter.count(ring))?;
         thread::Builder::new().name("resolver".into()).spawn(move || resolver.resolve_new_ports())?;
@@ -171,7 +197,7 @@ impl Capture {
         state.looked_up.clear();
         let active: HashSet<Port> = state.traffic.keys().map(|(port, _)| *port).collect();
         let active_inside: HashSet<Socket> = state.inside.keys().map(|(socket, _)| *socket).collect();
-        let mut apps = state.take();
+        let mut apps = state.take(self.0.group.is_some());
         for (port, usage) in &mut apps {
             let quality = usage.remote.and_then(|remote| qualities.get(&(*port, remote)));
             usage.quality = quality.copied().unwrap_or_default();
@@ -243,7 +269,10 @@ impl Shared {
         if active.iter().any(|port| ports.get(port).is_some_and(unknown))
             || active_inside.iter().any(|socket| sockets.get(socket).is_some_and(unknown))
         {
-            processes.sockets = proc::socket_owners(&mut processes.owners);
+            processes.sockets = match self.group {
+                Some(group) => containers::workload_owners(group),
+                None => proc::socket_owners(&mut processes.owners),
+            };
         }
         let owner =
             |inodes: &Vec<Inode>| inodes.iter().find_map(|inode| processes.sockets.get(inode)).cloned();
@@ -472,7 +501,7 @@ mod tests {
 
     fn taken(state: &mut State) -> Vec<(String, Traffic, Option<Route>)> {
         let mut found: Vec<_> = state
-            .take()
+            .take(false)
             .into_iter()
             .map(|(_, usage)| (usage.owner.app.name.clone(), usage.traffic, usage.route))
             .collect();
@@ -508,6 +537,17 @@ mod tests {
         // What stays on this computer is not network use.
         state.add(Side::Containers, &packet((CONTAINER, 4000), ([10, 96, 0, 1], 80), false));
         assert!(taken(&mut state).is_empty());
+    }
+
+    #[test]
+    fn workload_mode_keeps_bridge_peers_and_skips_host_processes() {
+        let mut state = state((4000, ""), ((CONTAINER.into(), (TCP, 4000)), "pod"));
+        state.add(Side::Outside(None), &packet((HERE, 4000), THERE, true));
+        state.add(Side::Containers, &packet((CONTAINER, 4000), ([10, 96, 0, 1], 80), false));
+        let usages = state.take(true);
+        assert_eq!(usages.len(), 1);
+        assert_eq!(usages[0].1.owner.app.name, "pod");
+        assert_eq!(usages[0].1.traffic, Traffic { rx: 0, tx: 100 });
     }
 
     #[test]

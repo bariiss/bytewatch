@@ -56,6 +56,9 @@ pub struct Frame<'a> {
     pub units: Format,
     /// Seconds that the charts cover.
     pub span: f64,
+    pub offset: Option<f64>,
+    pub pinned: &'a std::collections::BTreeSet<String>,
+    pub last_sample: Option<crate::quota::Moment>,
     /// Where the big numbers end. What follows them has to fit into the rest.
     pub figures_end: f32,
     /// Areas that lead somewhere. Later ones are on top.
@@ -225,6 +228,44 @@ impl Frame<'_> {
 
             let total = fill(what, &[&self.units.bytes(total as f64)]);
             next = self.figure(x + 20.0, &self.units.rate(rate), &total);
+        }
+    }
+
+    /// Physical interface counters and app attribution measure different things.
+    pub fn coverage(&mut self, model: &crate::model::Model) {
+        let (t, texts) = (self.theme, self.texts);
+        let header = Rect::new(MARGIN, self.layout.rates_y - 18., self.figures_end, 62.);
+        if !self.hovers(header) {
+            return;
+        }
+        let width = (self.layout.width - 2. * MARGIN).clamp(140., 390.);
+        let mut lines = self.canvas.wrap(texts.coverage_help, 12., width - 28.);
+        let mut apps = Traffic::default();
+        let mut other = Traffic::default();
+        for (id, app) in &model.apps {
+            if id.name == UNATTRIBUTED {
+                other += app.series.total;
+            } else {
+                apps += app.series.total;
+            }
+        }
+        let amounts = |label: &str, total: Traffic| {
+            format!(
+                "{label}    ↓ {}   ↑ {}",
+                self.units.bytes(total.rx as f64),
+                self.units.bytes(total.tx as f64)
+            )
+        };
+        lines.push(amounts(texts.apps, apps));
+        if !other.is_zero() {
+            lines.push(amounts(texts.unattributed, other));
+        }
+        let card = Rect::new(MARGIN, self.layout.plot.y + 4., width, 42. + 18. * lines.len() as f32);
+        self.card(card, 12.);
+        self.label(texts.coverage, (card.x + 14., card.y + 17.), bold(12.), t.text, Align::Left);
+        for (index, line) in lines.iter().enumerate() {
+            let line = self.canvas.elide(line, 12., width - 28.);
+            self.label(&line, (card.x + 14., card.y + 37. + index as f32 * 18.), 12., t.muted, Align::Left);
         }
     }
 
@@ -459,16 +500,21 @@ impl Frame<'_> {
             for (color, value, sign, end) in
                 [(t.upload, TX, -1.0, plot.bottom()), (t.download, RX, 1.0, plot.y)]
             {
-                let oldest_first = history.iter().rev();
-                let points: Vec<_> = oldest_first
-                    .map(|(age, sample)| self.point(*age, sign * value(&sample.rate), step))
-                    .collect();
-                // Straight lines, because a rounded curve shows speeds nobody measured.
-                let (first, last) = (points[0].0, points[points.len() - 1].0);
-                let mut area = points.clone();
-                area.extend([(last, zero), (first, zero)]);
-                self.canvas.gradient(area, color, (zero, 0.08), (end, 0.5));
-                self.canvas.polyline(&points, 1.6, color);
+                for run in history.split(|(_, s)| s.gap).filter(|run| !run.is_empty()) {
+                    let oldest_first = run.iter().rev();
+                    let points: Vec<_> = oldest_first
+                        .map(|(age, sample)| self.point(*age, sign * value(&sample.rate), step))
+                        .collect();
+                    // Straight lines, because a rounded curve shows speeds nobody measured.
+                    let (first, last) = (points[0].0, points[points.len() - 1].0);
+                    let mut area = points.clone();
+                    area.extend([(last, zero), (first, zero)]);
+                    self.canvas.gradient(area, color, (zero, 0.08), (end, 0.5));
+                    self.canvas.polyline(&points, 1.6, color);
+                    if points.len() == 1 {
+                        self.canvas.circle(points[0], 2., color);
+                    }
+                }
             }
         }
         for steps in lines.into_iter().filter(|steps| *steps != 0.0) {
@@ -498,11 +544,19 @@ impl Frame<'_> {
         } else {
             fill(texts.minutes_ago, &[&self.units.number(&(minutes / 2.0).to_string())])
         };
+        let mut end = texts.now.to_owned();
+        let (start, half) = if let Some(offset) = self.offset {
+            let ago = |age: f64| fill(texts.seconds_ago, &[&format!("{:.1}", offset + age)]);
+            end = ago(0.);
+            (ago(self.span), ago(self.span / 2.))
+        } else {
+            (start, half)
+        };
         self.label(&start, (MARGIN, axis_y), 11.0, t.muted, Align::Left);
         self.label(&half, (middle, axis_y), 11.0, t.muted, Align::Center);
-        self.label(texts.now, (plot.right() - MARGIN, axis_y), 11.0, t.muted, Align::Right);
+        self.label(&end, (plot.right() - MARGIN, axis_y), 11.0, t.muted, Align::Right);
         if paused {
-            let text = texts.paused;
+            let text = if self.offset.is_some() { texts.selected_range } else { texts.paused };
             let width = self.button_width(text) + 12.0;
             let area = Rect::new(middle - width / 2.0, plot.y + 10.0, width, 28.0);
             self.canvas.rounded_rect(area, 14.0, t.raised, 1.0);
@@ -552,19 +606,42 @@ impl Frame<'_> {
     }
 
     /// Crosshair and values for the moment under the pointer.
-    pub fn chart_tooltip(&mut self, series: &Series) {
-        self.left_to_right(self.layout.plot, |frame, _| frame.tooltip(series));
+    pub fn chart_tooltip(&mut self, series: &Series, model: Option<&crate::model::Model>, drag: Option<f64>) {
+        if self.view == View::Ports {
+            return;
+        }
+        self.left_to_right(self.layout.plot, |frame, plot| {
+            if let Some(start) = drag
+                && let Some((x, _)) = frame.pointer
+            {
+                let x = x.clamp(plot.x, plot.right());
+                let edge = frame.time(start);
+                frame.canvas.rect(
+                    Rect::new(x.min(edge), plot.y, (x - edge).abs(), plot.h),
+                    frame.theme.accent,
+                    0.2,
+                );
+            } else {
+                frame.tooltip(series, model);
+            }
+        });
     }
 
-    fn tooltip(&mut self, series: &Series) {
+    fn tooltip(&mut self, series: &Series, model: Option<&crate::model::Model>) {
         let (t, texts, units, plot) = (self.theme, self.texts, self.units, self.layout.plot);
         let Some((px, _)) = self.pointer.filter(|p| plot.contains(*p)) else { return };
         let wanted = f64::from((plot.right() - px) / plot.w) * self.span;
         let history = series.recent(self.span, POINTS);
+        if history.iter().any(|(age, s)| s.gap && *age <= wanted && wanted < age + s.seconds) {
+            return;
+        }
         let away = |age: f64| (age - wanted).abs();
         let nearest = history.iter().min_by(|a, b| away(a.0).total_cmp(&away(b.0)));
         // Left of the curve there is nothing to explain.
         let Some(&(age, sample)) = nearest.filter(|(age, _)| away(*age) <= self.span / 30.0) else { return };
+        if sample.gap {
+            return;
+        }
         let x = self.time(age);
         self.canvas.rect(Rect::new(x, plot.y, 1.0, plot.h), t.muted, 0.6);
         let mut lines = Vec::new();
@@ -572,7 +649,7 @@ impl Frame<'_> {
             if let Some(value) = sample.latency {
                 self.marker(self.latency_point(age, value, latency_step(&history)), t.latency);
             }
-            let text = sample.latency.map_or_else(|| texts.no_traffic.into(), |value| units.time(value));
+            let text = sample.latency.map_or_else(|| texts.no_latency.into(), |value| units.time(value));
             lines.push((38.0, texts.latency, t.latency, text));
         } else {
             let (rate, step) = (sample.rate, axis_step(&history));
@@ -581,17 +658,31 @@ impl Frame<'_> {
             self.marker(down, t.download);
             lines.push((38.0, texts.download, t.download, units.rate(rate.rx)));
             lines.push((58.0, texts.upload, t.upload, units.rate(rate.tx)));
+            if let Some(model) = model {
+                let speeds = super::rows::speeds(model, |app| app.series.rate_during(age, sample.seconds));
+                for (speed, name, _) in speeds.into_iter().take(3) {
+                    lines.push((
+                        38. + 20. * lines.len() as f32,
+                        self.app_name(name),
+                        t.muted,
+                        units.rate(speed),
+                    ));
+                }
+            }
+            if let Some(value) = sample.latency {
+                lines.push((38. + 20. * lines.len() as f32, texts.latency, t.latency, units.time(value)));
+            }
         }
 
         let width = |line: &(f32, &str, Color, String)| {
             self.canvas.text_width(line.1, 12.0) + self.canvas.text_width(&line.3, 12.0) + 59.0
         };
-        let widest = lines.iter().map(width).fold(168.0, f32::max);
+        let widest = lines.iter().map(width).fold(168.0, f32::max).min(plot.w * 0.48);
         let size = (widest, 36.0 + 20.0 * lines.len() as f32);
         let x = if x + 14.0 + size.0 > plot.right() - 10.0 { x - 14.0 - size.0 } else { x + 14.0 };
-        let card = Rect::new(x, plot.y + 6.0, size.0, size.1);
+        let card = Rect::new(x.clamp(6., plot.right() - size.0 - 6.), plot.y + 6.0, size.0, size.1);
         self.card(card, 12.0);
-        let when = match age.round() {
+        let when = match (age + self.offset.unwrap_or_default()).round() {
             0.0 => texts.now.to_owned(),
             age => fill(texts.seconds_ago, &[&age.to_string()]),
         };
@@ -599,7 +690,8 @@ impl Frame<'_> {
         for (y, name, color, value) in lines {
             let y = card.y + y;
             self.canvas.circle((card.x + 18.0, y), 4.0, color);
-            self.label(name, (card.x + 29.0, y), 12.0, t.muted, Align::Left);
+            let name = self.canvas.elide(name, 12., card.w - 54. - self.canvas.text_width(&value, 12.));
+            self.label(&name, (card.x + 29.0, y), 12.0, t.text, Align::Left);
             self.label(&value, (card.right() - 14.0, y), 12.0, t.text, Align::Right);
         }
     }
@@ -662,7 +754,11 @@ impl Frame<'_> {
     ) -> Option<Origin> {
         let mut doubt = None;
         let (t, texts, layout) = (self.theme, self.texts, self.layout);
-        let minutes = fill(texts.last_minutes, &[&(self.span / 60.0).to_string()]);
+        let minutes = if self.offset.is_some() {
+            fill(texts.seconds, &[&format!("{:.1}", self.span)])
+        } else {
+            fill(texts.last_minutes, &[&(self.span / 60.0).to_string()])
+        };
         self.table_header(texts.app, layout.middle.map(|column| (column, minutes.as_str())), sort);
         if self.view == View::Traffic {
             self.groups(Group::Apps, sort);
@@ -680,6 +776,9 @@ impl Frame<'_> {
             } else {
                 let icon = Rect::new(row.x + 9.0, y - 11.0, 22.0, 22.0);
                 self.app_icon(icon, entry.name(), app.path());
+                if self.pinned.contains(entry.name()) {
+                    self.canvas.circle((icon.x - 4., y), 2.5, t.accent);
+                }
                 let origin = origin(entry);
                 self.origin_mark(icon, origin.as_ref());
                 if hovered {
@@ -973,6 +1072,21 @@ impl Frame<'_> {
                 let detail = self.canvas.elide(&detail, 11.0, width - space);
                 self.label(&detail, (x + space, second), 11.0, t.muted, Align::Left);
             }
+            if width > 60. {
+                self.left_to_right(Rect::new(x, row.bottom() - 3., width, 2.), |frame, area| {
+                    let step = area.w / 60.;
+                    frame.canvas.rect(area, t.grid, 0.35);
+                    for i in 0..60 {
+                        if connection.activity & (1u64 << i) != 0 {
+                            frame.canvas.rect(
+                                Rect::new(area.right() - (i + 1) as f32 * step, area.y, step, area.h),
+                                t.accent,
+                                0.9,
+                            );
+                        }
+                    }
+                });
+            }
             self.numbers(row.y + row.h / 2.0, connection.rate, connection.total, &connection.quality);
         }
         self.canvas.clip_none();
@@ -1013,6 +1127,11 @@ impl Frame<'_> {
         self.canvas.rounded_rect(self.layout.sheet, 16.0, self.theme.sheet, 1.0);
         for (column, name) in self.view.columns(self.texts) {
             let name = if column == SortBy::Name { first } else { name };
+            let name = if column == SortBy::Total && self.offset.is_some() {
+                self.texts.selected_range
+            } else {
+                name
+            };
             self.column_header(column, name, (sort.0 == column).then_some(sort.1));
         }
         if let Some((column, name)) = middle {
@@ -1187,7 +1306,14 @@ impl Frame<'_> {
             self.button(self.layout.footer_button(width), action);
             room -= width + 12.0;
         }
-        let text = self.canvas.elide(notice.text(self.texts), 12.0, room);
+        let mut message = notice.text(self.texts).to_owned();
+        if notice == Notice::ConnectionLost
+            && let Some(moment) = self.last_sample
+        {
+            message =
+                format!("{}  ·  {}", fill(self.texts.last_sample, &[&super::timestamp(moment)]), message);
+        }
+        let text = self.canvas.elide(&message, 12.0, room);
         self.label(&text, (MARGIN, y), 12.0, t.text, Align::Left);
     }
 
@@ -1326,7 +1452,10 @@ mod tests {
 
     fn history(samples: &[(f64, f64, Option<f64>)]) -> Vec<(f64, Sample)> {
         let sample = |(age, (rx, tx, latency)): (usize, &(f64, f64, Option<f64>))| {
-            (age as f64, Sample { rate: Rate { rx: *rx, tx: *tx }, latency: *latency, seconds: 1.0 })
+            (
+                age as f64,
+                Sample { rate: Rate { rx: *rx, tx: *tx }, latency: *latency, seconds: 1.0, gap: false },
+            )
         };
         samples.iter().enumerate().map(sample).collect()
     }

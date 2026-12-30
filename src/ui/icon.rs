@@ -64,6 +64,7 @@ pub fn image(canvas: &mut Canvas, size: usize) -> Image {
 /// What the menu bar shows.
 #[derive(Clone, Copy, Debug)]
 pub struct Status<'a> {
+    pub samples: &'a [(f64, crate::model::Sample)],
     /// `None` shows the logo instead.
     pub rate: Option<Rate>,
     /// Used part of the data limit, when it is worth a warning.
@@ -80,13 +81,25 @@ pub fn status(canvas: &mut Canvas, status: Status<'_>, format: &Format, scale: f
     let speeds = longest.iter().map(|text| canvas.text_width(text, 9.0)).fold(0.0, f32::max) + 12.0;
     let main = if status.rate.is_some() { speeds.max(58.0) } else { 24.0 };
     let extra = status.warning.map_or_default(|text| canvas.text_width(text, 11.0) + 8.0);
-    let width = (main + extra).ceil();
+    let chart = if status.rate.is_some() { 29. } else { 0. };
+    let width = (main + chart + extra).ceil();
     let size = ((width * scale) as usize, (HEIGHT * scale) as usize);
     canvas.cutout(size, scale, |canvas| {
         if let Some(text) = status.warning {
             canvas.text(text, (width - 1.0, HEIGHT / 2.0), 11.0, BLACK, Align::Right);
         }
         let Some(rate) = status.rate else { return eye(canvas, (12.0, HEIGHT / 2.0), BLACK) };
+        let peak = status.samples.iter().map(|(_, s)| s.rate.rx.max(s.rate.tx)).fold(1., f64::max);
+        let left = main + 4.;
+        canvas.rect(Rect::new(left, 10.5, 24., 1.), BLACK, 0.4);
+        for (age, sample) in status.samples {
+            let x = left + 24. - (*age as f32 * 0.4).min(24.);
+            let w = (sample.seconds as f32 * 0.4).min(x - left);
+            let tx = (9. * sample.rate.tx / peak) as f32;
+            let rx = (9. * sample.rate.rx / peak) as f32;
+            canvas.rect(Rect::new(x - w, 10.5 - tx, w, tx), BLACK, 1.);
+            canvas.rect(Rect::new(x - w, 11.5, w, rx), BLACK, 1.);
+        }
         for (y, tip, value) in [(6.0, -2.5, rate.tx), (16.0, 2.5, rate.rx)] {
             canvas.polygon(vec![(1.0, y - tip), (7.0, y - tip), (4.0, y + tip)], BLACK, 1.0);
             canvas.text(&format.rate(value), (main - 1.0, y), 9.0, BLACK, Align::Right);
@@ -120,7 +133,7 @@ mod tests {
             assert!(middle[3] == 255 && middle[0] < 0x60, "{size}: {middle:?}");
         }
         let mut width = |rate, warning| {
-            let status = status(&mut canvas, Status { rate, warning }, &PLAIN, 2.0);
+            let status = status(&mut canvas, Status { rate, warning, samples: &[] }, &PLAIN, 2.0);
             assert_eq!(status.height, 44);
             assert!(status.pixels.iter().all(|p| p[..3] == [0; 3]));
             assert!(status.pixels.iter().any(|p| p[3] == 255) && status.pixels[0][3] == 0);

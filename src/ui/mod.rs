@@ -23,6 +23,7 @@ use crate::alerts::{Alert, Kind, Rules, Watcher};
 use crate::collect::{Notice, Pace, Update};
 use crate::geo;
 use crate::gfx::{Canvas, Color, Font, Image, Rect};
+use crate::history::History;
 use crate::i18n::{Language, Texts, fill};
 use crate::lookup::Lookup;
 use crate::mcp::{self, Desk, Facts, LimitUse};
@@ -31,7 +32,7 @@ use crate::model::{
 };
 use crate::newest::{Newest, State as NewestState};
 use crate::origin::{self, Origins};
-use crate::quota::{Level, Limit, Meter, Renewal};
+use crate::quota::{Level, Limit, Meter, Moment, Renewal};
 use crate::remote::{Feed, Source};
 use crate::settings::{Appearance, Folder, Settings};
 use crate::units::Format;
@@ -144,6 +145,7 @@ impl Group {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {
+    Release(f32),
     PointerMoved(f32, f32),
     PointerLeft,
     Click(f32, f32),
@@ -158,6 +160,7 @@ pub enum Event {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
+    Commands,
     Space,
     Escape,
     Up,
@@ -246,6 +249,8 @@ enum Link {
 /// The settings while they are open.
 #[derive(Debug, Default)]
 struct OpenPage {
+    days: Option<u8>,
+    report: Option<Action>,
     scroll: f32,
     listing_languages: bool,
     /// Amount that is being typed.
@@ -267,6 +272,12 @@ pub struct App {
     watcher: Watcher,
     /// What the user has not closed yet, the newest last.
     alerts: Vec<Alert>,
+    events: std::collections::VecDeque<(Moment, String)>,
+    history: History,
+    last_sample: Option<(Moment, std::time::Instant)>,
+    drag: Option<f64>,
+    /// Age of the right edge and width of the zoomed chart.
+    range: Option<(f64, f64)>,
     /// Seconds since the used data was stored.
     unsaved: f64,
     /// Runs only while the user wants site names.
@@ -343,6 +354,7 @@ impl App {
         }
         let mut settings = Settings::read(&stored_settings);
         if host.remote.is_some() {
+            settings.history_days = 0;
             // The window about this computer takes care of these.
             (settings.limit, settings.alerts) = (None, Rules::default());
             (settings.assistants, settings.new_versions, settings.small_window) = (false, false, false);
@@ -351,7 +363,14 @@ impl App {
         let now = (host.now)();
         let stored = Meter::read(&host.folder.load(Folder::USAGE));
         let meter = settings.limit.map(|_| stored.unwrap_or_else(|| Meter::new(now)));
-        let watcher = Watcher::read(&host.folder.load(Folder::ALERTS));
+        let (watcher, history) = if host.remote.is_some() {
+            (Watcher::default(), History::default())
+        } else {
+            (
+                Watcher::read(&host.folder.load(Folder::ALERTS)),
+                History::load(&host.folder, settings.history_days, now),
+            )
+        };
         let mut this = Self {
             canvas,
             origins: Origins::new(host.origins),
@@ -365,6 +384,11 @@ impl App {
             meter,
             watcher,
             alerts: Vec::new(),
+            events: Default::default(),
+            history,
+            last_sample: None,
+            drag: None,
+            range: None,
             unsaved: 0.0,
             lookup: None,
             desk: None,
@@ -424,16 +448,37 @@ impl App {
         self.feed.take().map_or_else(|| Source::ThisComputer(self.pace.clone()), Source::Other)
     }
 
+    fn remember(&mut self, now: Moment, message: String) {
+        self.events.push_front((now, message));
+        self.events.truncate(200);
+    }
+
     /// Adds a measurement. Returns what the user should be told right away.
     pub fn update(&mut self, update: Update) -> Vec<String> {
         let mut messages = Vec::new();
         // Administrator rights here do not help over there.
         let helps = |notice: &Notice| !self.is_remote() || notice.action(self.texts()).is_none();
+        let previous = self.notice;
         self.notice = update.notice.filter(helps);
+        let now = (self.host.now)();
+        if previous != self.notice
+            && let Some(notice) = self.notice
+        {
+            self.remember(now, notice.text(self.texts()).into());
+        }
         if self.notice == Some(Notice::ConnectionLost) {
             return messages; // The last numbers stay.
         }
-        let now = (self.host.now)();
+        if previous == Some(Notice::ConnectionLost) {
+            if let Some((_, then)) = self.last_sample {
+                self.live.gap(then.elapsed().as_secs_f64() - update.seconds);
+            }
+            self.remember(now, self.texts().reconnected.into());
+        }
+        if !self.is_remote() && self.settings.history_days > 0 {
+            self.history.record(&update.reading, now);
+        }
+        self.last_sample = Some((now, std::time::Instant::now()));
         self.unsaved += update.seconds;
         self.metered = update.reading.metered;
         if let (Some(meter), Some(limit)) = (&mut self.meter, self.settings.limit) {
@@ -444,7 +489,6 @@ impl App {
         let alerts = self.watcher.record(&update.reading, update.seconds, rules, now);
         messages.extend(alerts.iter().map(|alert| notes::alert_text(alert, self.language, &self.units())));
         self.alerts.extend(alerts);
-        self.alerts.drain(..self.alerts.len().saturating_sub(MOST_ALERTS));
         let counting = self.meter.is_some() || !self.settings.alerts.app_limits.is_empty();
         if self.watcher.take_changed() || !messages.is_empty() || (counting && self.unsaved >= SAVE_EVERY) {
             self.save_usage();
@@ -456,6 +500,10 @@ impl App {
         if let Some(alert) = self.watcher.call(&self.live, update.seconds, &self.settings.alerts) {
             messages.push(notes::alert_text(&alert, self.language, &self.units()));
             self.alerts.push(alert);
+        }
+        self.alerts.drain(..self.alerts.len().saturating_sub(MOST_ALERTS));
+        for message in &messages {
+            self.remember(now, message.clone());
         }
         self.look_for_new_version(now.number());
         if let Some(lookup) = &self.lookup {
@@ -522,6 +570,9 @@ impl App {
     /// Stores what is not stored yet. Call this before the program ends.
     pub fn close(&mut self) {
         self.desk = None;
+        if !self.is_remote() {
+            self.history.save();
+        }
         self.save_usage();
     }
 
@@ -593,6 +644,7 @@ impl App {
         self.finish_typed_limit();
         self.settings.small_window = small;
         if small {
+            self.leave_range();
             self.frozen = None; // There is nothing to continue with.
         }
         self.page = None;
@@ -622,6 +674,9 @@ impl App {
     }
 
     fn apply_settings(&mut self) {
+        if !self.is_remote() {
+            self.history.set_days(self.settings.history_days, (self.host.now)());
+        }
         self.language = self.settings.language.unwrap_or(self.system_language);
         self.pace.set(Duration::from_millis(self.settings.interval.into()));
         match (&self.lookup, self.settings.site_names) {
@@ -692,10 +747,39 @@ impl App {
     }
 
     pub fn handle(&mut self, event: Event) -> Response {
+        if let Event::Release(x) = event {
+            let Some(start) = self.drag.take() else { return Response::Nothing };
+            let end = self.chart_age(x / self.zoom);
+            if let Some(model) = &mut self.frozen
+                && (start - end).abs() > 0.1
+                && let Some(span) = model.zoom(start.min(end), start.max(end))
+            {
+                self.range = Some((start.min(end), span));
+                self.start_list();
+            } else {
+                self.frozen = None;
+            }
+            return Response::Redraw;
+        }
+        if self.drag.is_some() && !matches!(event, Event::PointerMoved(..)) {
+            self.leave_range();
+        }
         let event = self.place(event);
         let moves = matches!(event, Event::Click(x, y) if self.is_title_bar((x, y)));
         let response = self.handle_placed(event);
         if moves && response <= Response::Redraw { Response::MoveWindow } else { response }
+    }
+
+    fn chart_age(&self, x: f32) -> f64 {
+        let plot = self.layout().plot;
+        (f64::from(plot.right() - x) / f64::from(plot.w)).clamp(0., 1.) * f64::from(self.settings.span) * 60.
+    }
+
+    fn leave_range(&mut self) {
+        if self.range.take().is_some() || self.drag.is_some() {
+            self.drag = None;
+            self.frozen = None;
+        }
     }
 
     /// Whether a click there moves the window. Only macOS needs that from us, where
@@ -757,6 +841,10 @@ impl App {
             Event::RightClick(..) if self.about => return Response::Nothing,
             Event::RightClick(x, y) => return self.right_click((x, y)),
             Event::Scroll(by) => self.scroll_by(by),
+            Event::Release(_) => return Response::Nothing,
+            Event::Key(Key::Commands) if !self.about => return self.commands(),
+            Event::Key(Key::Commands) => return Response::Nothing,
+            Event::Key(Key::Space | Key::Escape) if self.range.is_some() => self.leave_range(),
             Event::Text(c) => self.type_text(c),
             Event::Key(Key::Space) if self.searching => self.type_text(' '),
             Event::Key(Key::Space) => {
@@ -828,10 +916,42 @@ impl App {
     fn run(&mut self, command: Option<Command>) -> Response {
         match command {
             Some(Command::Open(target)) => self.open(target).max(Response::Redraw),
+            Some(Command::Pin(app)) => {
+                if !self.settings.pinned.remove(&app) {
+                    self.settings.pinned.insert(app);
+                }
+                self.start_list();
+                self.change_settings()
+            }
+            Some(Command::View(view)) => {
+                self.show(view);
+                Response::Redraw
+            }
+            Some(Command::Settings) => self.show_settings(),
+            Some(Command::Action(action)) => self.act(action),
             Some(Command::Copy(text)) => self.hand_over(text, Response::Copy),
             Some(Command::ShowInFolder(path)) => self.hand_over(path, Response::ShowInFolder),
             None => Response::Redraw,
         }
+    }
+
+    fn commands(&mut self) -> Response {
+        let texts = self.texts();
+        let mut items: Vec<_> = View::ALL
+            .into_iter()
+            .map(|view| Item { name: view.name(texts), command: Command::View(view) })
+            .collect();
+        items.push(Item { name: texts.events, command: Command::Action(Action::Events) });
+        if !self.is_remote() {
+            items.push(Item { name: texts.history, command: Command::Action(Action::History) });
+        }
+        items.push(Item {
+            name: texts.active_only,
+            command: Command::Action(Action::ActiveOnly(!self.settings.active_only)),
+        });
+        items.push(Item { name: texts.settings, command: Command::Settings });
+        self.menu = Some(Menu::new(&self.canvas, self.size, (self.size.0 / 2. - 90., 58.), items));
+        Response::Redraw
     }
 
     fn hand_over(&mut self, subject: String, response: Response) -> Response {
@@ -906,6 +1026,14 @@ impl App {
             let show = |file| Item { name: texts.show_in_folder, command: Command::ShowInFolder(file) };
             items.extend(file.map(show));
         }
+        if let Target::App(choice) = target
+            && self.selected.is_none()
+            && !self.is_remote()
+        {
+            let name =
+                if self.settings.pinned.contains(choice.name()) { texts.unpin_app } else { texts.pin_app };
+            items.push(Item { name, command: Command::Pin(choice.name().to_owned()) });
+        }
         items
     }
 
@@ -935,7 +1063,7 @@ impl App {
             let rows = found_ports(model, &search, sort);
             return rows.into_iter().map(|(open, _)| Target::Port(open.app.clone(), open.port)).collect();
         }
-        let rows = found_apps(model, &search, sort, &self.open);
+        let rows = rows::visible_apps(model, &search, sort, &self.open, &self.settings);
         rows.into_iter().map(|row| Target::App(row.choice)).collect()
     }
 
@@ -1064,7 +1192,12 @@ impl App {
             Link::CloseAlert => {
                 self.alerts.pop();
             }
-            Link::Alert if matches!(self.alerts.last(), Some(Alert { kind: Kind::NewPort(_), .. })) => {
+            Link::Alert
+                if matches!(
+                    self.alerts.last(),
+                    Some(Alert { kind: Kind::NewPort(_) | Kind::WiderPort(_), .. })
+                ) =>
+            {
                 self.show(View::Ports);
                 self.app_query = self.alerts.pop().map(|alert| alert.app).unwrap_or_default();
             }
@@ -1074,6 +1207,7 @@ impl App {
                 self.show(View::Quality);
             }
             Link::Alert => {
+                self.leave_range();
                 let name = self.alerts.pop().map(|alert| alert.app).unwrap_or_default();
                 let app = Choice::Program(name);
                 if app.find(self.model()).is_some() {
@@ -1096,6 +1230,7 @@ impl App {
     /// Starts each view with the most interesting rows on top, until the user sorts
     /// it differently.
     fn show(&mut self, view: View) {
+        self.leave_range();
         if view == View::Ports {
             self.select(None); // The ports are those of all apps.
         }
@@ -1157,6 +1292,18 @@ impl App {
             self.about = false;
         } else if layout.about_button().contains(at) {
             self.show_about();
+        } else if self.view == View::Traffic
+            && self.selected.is_none()
+            && self.group == Group::Apps
+            && layout.plot.contains(at)
+        {
+            if self.range.is_some() {
+                self.leave_range();
+            } else if self.frozen.is_none() {
+                self.searching = false;
+                self.drag = Some(self.chart_age(if self.is_rtl() { self.size.0 - at.0 } else { at.0 }));
+                self.frozen = Some(self.live.clone());
+            }
         } else if layout.settings_button().contains(at) {
             return self.show_settings();
         } else if layout.small_window_button().contains(at) {
@@ -1197,6 +1344,7 @@ impl App {
 
     /// Chooses what the rows of the traffic view stand for.
     pub fn group(&mut self, group: Group) {
+        self.leave_range();
         self.group = group;
         self.sort = SortBy::Total;
         self.descending = true;
@@ -1264,6 +1412,7 @@ impl App {
 
     /// The way back leads to the same place of the list.
     fn select(&mut self, app: Option<Choice>) {
+        self.leave_range();
         if self.selected.is_none() {
             (self.list_scroll, self.list_cursor) = (self.scroll, self.cursor.take());
         }
@@ -1305,6 +1454,9 @@ impl App {
 
     fn page(&self) -> Option<Page> {
         let open = self.page.as_ref()?;
+        if let Some(report) = open.report {
+            return Some(Page::report(self, report, open.days));
+        }
         let today = (self.host.now)().date;
         let state = State {
             settings: &self.settings,
@@ -1346,7 +1498,7 @@ impl App {
                 }
             }
             Event::Key(Key::Small) => return self.show_small(true),
-            Event::RightClick(..) | Event::Key(_) => return Response::Nothing,
+            Event::Release(_) | Event::RightClick(..) | Event::Key(_) => return Response::Nothing,
         }
         Response::Redraw
     }
@@ -1416,6 +1568,25 @@ impl App {
     fn act(&mut self, action: Action) -> Response {
         let settings = &mut self.settings;
         match action {
+            Action::Events | Action::History => {
+                self.show_settings();
+                self.page = Some(OpenPage { report: Some(action), ..OpenPage::default() });
+                return Response::Redraw;
+            }
+            Action::ClearEvents => {
+                self.events.clear();
+                self.alerts.clear();
+                return Response::Redraw;
+            }
+            Action::HistoryDays(days) => settings.history_days = days,
+            Action::ReportDays(days) => {
+                if let Some(open) = self.page.as_mut() {
+                    open.days = Some(days);
+                }
+                return Response::Redraw;
+            }
+            Action::Behavior(on) => settings.alerts.behavior = on,
+            Action::ActiveOnly(on) => settings.active_only = on,
             Action::ListLanguages => {
                 if let Some(open) = &mut self.page {
                     open.listing_languages.toggle();
@@ -1445,6 +1616,7 @@ impl App {
                 return Response::OpenSteps;
             }
             Action::ResetTotals => {
+                self.leave_range();
                 self.live.reset();
                 self.frozen = None;
                 self.selected = None;
@@ -1499,7 +1671,12 @@ impl App {
             Action::RestoreDefaults => {
                 let Rules { app_limits, vpn_apps, .. } = std::mem::take(&mut settings.alerts);
                 let alerts = Rules { app_limits, vpn_apps, ..Rules::default() };
-                *settings = Settings { limit: settings.limit, alerts, ..Settings::default() };
+                *settings = Settings {
+                    limit: settings.limit,
+                    alerts,
+                    history_days: settings.history_days,
+                    ..Settings::default()
+                };
             }
         }
         self.change_settings()
@@ -1570,7 +1747,13 @@ impl App {
         let rate = self.settings.menu_bar_speeds.then_some(self.live.overall.rate);
         // The letters are too small for other scripts.
         let units = Format { bits: self.settings.bits, ..crate::units::PLAIN };
-        icon::status(&mut self.canvas, Status { rate, warning: warning.as_deref() }, &units, scale)
+        let samples = self.live.overall.recent(60., 24);
+        icon::status(
+            &mut self.canvas,
+            Status { rate, warning: warning.as_deref(), samples: &samples },
+            &units,
+            scale,
+        )
     }
 
     /// Background of the window, for systems that color the title bar.
@@ -1603,9 +1786,11 @@ impl App {
         self.canvas.begin(width, height, scale * self.zoom, theme.surface);
         self.canvas.mirror = self.is_rtl();
         self.scroll_by(0.0);
-        self.scroll_page(0.0);
         let (layout, texts, units, language) = (self.layout(), self.texts(), self.units(), self.language);
         let (page, search, finding) = (self.page(), self.search(), self.finding_lines());
+        if let (Some(page), Some(open)) = (&page, &mut self.page) {
+            open.scroll = open.scroll.clamp(0., (page.height - layout.page().h).max(0.));
+        }
         let grouping = self.grouping();
         let limit = match (&self.meter, self.settings.limit) {
             (Some(meter), Some(limit)) => Some((meter, limit)),
@@ -1630,7 +1815,10 @@ impl App {
             language,
             texts,
             units,
-            span: f64::from(self.settings.span) * 60.0,
+            span: self.range.map_or(f64::from(self.settings.span) * 60., |(_, span)| span),
+            offset: self.range.map(|(start, _)| start),
+            pinned: &self.settings.pinned,
+            last_sample: self.last_sample.map(|(at, _)| at),
             figures_end: 0.0,
             links: Vec::new(),
             cursor,
@@ -1642,7 +1830,12 @@ impl App {
             return &self.canvas.pixels;
         }
         if let (Some(page), Some(open)) = (&page, &self.page) {
-            frame.page_toolbar(texts.done);
+            let title = match open.report {
+                Some(Action::Events) => texts.events,
+                Some(Action::History) => texts.history,
+                _ => texts.settings,
+            };
+            frame.page_toolbar(title, texts.done);
             frame.page(page, open.scroll);
             if self.about {
                 frame.pointer = self.pointer;
@@ -1747,7 +1940,7 @@ impl App {
                     (help, texts.port_count, rows.len(), model.ports.len())
                 }
                 View::Traffic | View::Quality => {
-                    let rows = found_apps(model, &search, sort, &self.open);
+                    let rows = rows::visible_apps(model, &search, sort, &self.open, &self.settings);
                     let origin = |row: &Row<'_>| origin::of_app(&row.id(), &row.app, origins);
                     doubt = frame.apps(&rows, sort, self.scroll, model.uses_vpn(), origin);
                     let is_traffic = self.view == View::Traffic;
@@ -1768,9 +1961,19 @@ impl App {
             let help = doubt.map_or(help.to_owned(), |origin| notes::origin_text(&origin, texts));
             frame.footer(self.notice, &count(texts, counted, shown, all), &help, None);
         }
-        frame.chart_tooltip(series);
+        frame.chart_tooltip(series, selected.is_none().then_some(model), self.drag);
+        if self.view == View::Traffic && selected.is_none() {
+            frame.coverage(model);
+        }
         if let Some(alert) = self.alerts.last() {
-            frame.alert(alert);
+            let origin = if matches!(alert.kind, Kind::NewApp) {
+                origins.get(&alert.path).filter(|_| {
+                    crate::collect::program_name(&alert.path).as_deref() == Some(alert.app.as_str())
+                })
+            } else {
+                None
+            };
+            frame.alert(alert, origin);
         }
         if let Some(menu) = &self.menu {
             frame.menu(menu);
@@ -1783,6 +1986,10 @@ impl App {
         self.links = frame.links;
         &self.canvas.pixels
     }
+}
+
+fn timestamp(at: Moment) -> String {
+    format!("{} {:02}:{:02}:{:02}", at.date, at.seconds / 3600, at.seconds / 60 % 60, at.seconds % 60)
 }
 
 fn settings_file(host: &Host) -> &'static str {
@@ -2002,14 +2209,14 @@ mod tests {
         let first = row(&app, 0);
         assert_eq!(
             right_click(&mut app, first),
-            [texts.show_connections, texts.copy_name, texts.copy_path, texts.show_in_folder]
+            [texts.show_connections, texts.copy_name, texts.copy_path, texts.show_in_folder, texts.pin_app]
         );
         assert_eq!((choose(&mut app, texts.copy_path), app.subject()), (Response::Copy, "/disk/bin/tool"));
         right_click(&mut app, first);
         assert_eq!(choose(&mut app, texts.show_in_folder), Response::ShowInFolder);
         // Nobody knows where this one is.
         let second = row(&app, 1);
-        assert_eq!(right_click(&mut app, second), [texts.show_connections, texts.copy_name]);
+        assert_eq!(right_click(&mut app, second), [texts.show_connections, texts.copy_name, texts.pin_app]);
         assert_eq!(app.cursor, Some(Target::App("small".into())));
         // A click elsewhere only closes the menu.
         assert_eq!(click(&mut app, first), Response::Redraw);
@@ -2441,6 +2648,111 @@ mod tests {
     }
 
     #[test]
+    fn zoom_freezes_only_the_selected_interval_while_collection_continues() {
+        let mut app = app(&["earlier"]);
+        app.settings.span = 1;
+        for _ in 0..3 {
+            measure(&mut app, "busy", 2000);
+        }
+        app.render(900, 600, 1., true);
+        let area = app.layout().plot;
+        let y = center(area).1;
+        app.handle(Event::Click(855., y));
+        measure(&mut app, "later", 3000);
+        app.handle(Event::PointerMoved(900., y));
+        app.render(900, 600, 1., true);
+        app.handle(Event::Release(900.));
+        assert_eq!(app.range, Some((0., 3.)));
+        assert_eq!(app.model().overall.total.rx, 6000);
+        assert_eq!(app.model().overall.rate.rx, 2000.);
+        assert_eq!(app.targets(), vec![Target::App("busy".into())]);
+        app.handle(Event::PointerMoved(450., y));
+        app.render(900, 600, 1., true);
+        key(&mut app, Key::Escape);
+        assert_eq!(app.model().overall.total.rx, 18000);
+        assert!(app.range.is_none() && app.frozen.is_none());
+        app.handle(Event::Click(899., y));
+        app.handle(Event::Release(885.));
+        assert_eq!(app.targets(), vec![Target::App("later".into())]);
+        app.open_row(0);
+        assert!(app.range.is_none() && app.frozen.is_none());
+        assert_eq!(app.selected, Some("later".into()));
+    }
+
+    #[test]
+    fn reporting_does_not_change_retention_or_share_local_history_with_remote_hosts() {
+        let mut app = app(&["a"]);
+        app.show_settings();
+        press(&mut app, Action::HistoryDays(30));
+        press(&mut app, Action::Behavior(true));
+        assert!(app.settings.alerts.behavior);
+        measure(&mut app, "a", 4500);
+        press(&mut app, Action::History);
+        press(&mut app, Action::ReportDays(1));
+        assert_eq!(app.page.as_ref().unwrap().days, Some(1));
+        assert_eq!(app.settings.history_days, 30);
+        assert_eq!(app.history.summary(30, (app.host.now)()).total.rx, 4500);
+        app.render(560, 460, 1., true);
+        key(&mut app, Key::Escape);
+        app.show_settings();
+        press(&mut app, Action::HistoryDays(0));
+        assert!(app.history.summary(30, (app.host.now)()).daily.is_empty());
+
+        let mut other = app_on(Host::default().watching("server", false), &["b"]);
+        key(&mut other, Key::Commands);
+        assert!(!other.menu.as_ref().unwrap().names().contains(&ENGLISH.history));
+        other.show_settings();
+        assert!(other.page().unwrap().area_of(Action::HistoryDays(7)).is_none());
+    }
+
+    #[test]
+    fn pinned_programs_and_active_filter_change_keyboard_targets_too() {
+        let mut app = app(&["small", "busy"]);
+        assert_eq!(app.targets()[0], Target::App("busy".into()));
+        let second = app.layout().row(1, ROW, 0.);
+        right_click(&mut app, second);
+        choose(&mut app, ENGLISH.pin_app);
+        assert_eq!(app.targets()[0], Target::App("small".into()));
+        measure(&mut app, "busy", 10);
+        key(&mut app, Key::Commands);
+        choose(&mut app, ENGLISH.active_only);
+        assert_eq!(app.targets(), vec![Target::App("busy".into())]);
+        measure(&mut app, "small", 1);
+        assert_eq!(app.targets(), vec![Target::App("small".into())]);
+        let conn = app.live.apps[&"small".into()].connections.values().next().unwrap();
+        assert_eq!(conn.activity, 0b101);
+    }
+
+    #[test]
+    fn events_keep_closed_alerts_and_mark_remote_gaps() {
+        let mut app = app(&["a"]);
+        app.settings.alerts.app_limits.insert("a".into(), 1);
+        measure(&mut app, "a", 100);
+        let close = link(&mut app, &Link::CloseAlert);
+        click(&mut app, close);
+        assert!(app.alerts.is_empty());
+        assert_eq!(app.events.len(), 1);
+        key(&mut app, Key::Commands);
+        choose(&mut app, ENGLISH.events);
+        app.render(560, 460, 1., true);
+        press(&mut app, Action::ClearEvents);
+        assert!(app.events.is_empty());
+        let mut remote = app_on(Host::default().watching("server", false), &["b"]);
+        remote.last_sample.as_mut().unwrap().1 -= Duration::from_secs(8);
+        for _ in 0..2 {
+            remote.update(Update {
+                reading: Reading::default(),
+                seconds: 0.,
+                notice: Some(Notice::ConnectionLost),
+            });
+        }
+        remote.render(560, 460, 1., true);
+        measure(&mut remote, "b", 50);
+        assert_eq!(remote.events.len(), 2);
+        assert!(remote.live.overall.recent(120., 240).iter().any(|(_, s)| s.gap && s.seconds >= 7.));
+    }
+
+    #[test]
     fn pausing_freezes_the_view_but_not_the_measurement() {
         let mut app = app(&["a"]);
         app.handle(Event::Key(Key::Space));
@@ -2473,6 +2785,8 @@ mod tests {
 
     /// Presses a control of the settings.
     fn press(app: &mut App, action: Action) -> Response {
+        // Lay out the controls at the test size before computing their centers.
+        app.render(860, 640, 1.0, true);
         let area = app.page().unwrap().area_of(action).unwrap_or_else(|| panic!("{action:?} is missing"));
         let (x, y) = center(area);
         let visible = app.layout().page();

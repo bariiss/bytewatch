@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Downloads a known amount of data in a few short connections and checks that
-# Bytewatch attributes it to curl. Usage: tests/measure.sh PATH_TO_BYTEWATCH
+# Bytewatch attributes it to curl. Usage: tests/measure.sh PATH_TO_BYTEWATCH [--offline]
 set -euo pipefail
 
 bytewatch=$1
@@ -11,6 +11,41 @@ output=$(mktemp)
 run=()
 if [ "$(uname -s)" = Linux ]; then
 	run=(sudo) # Packet capture needs CAP_NET_RAW.
+fi
+
+# A local command gives us an empty baseline. No cache, external request or
+# GitHub credentials are needed to check the action's first and second runs.
+folder=$(mktemp -d)
+measure_action() {
+	BYTEWATCH="$bytewatch" FOLDER="$folder" COMMAND="echo local" GITHUB_OUTPUT="$folder/outputs" \
+		MAX_DOWNLOAD='' MAX_UPLOAD='' MAX_DOWNLOAD_INCREASE=10% MAX_UPLOAD_INCREASE=20% \
+		NEW_DESTINATIONS=true SEED_BASELINE="$1" bash packaging/action/measure.sh
+}
+if [ "$(uname -s)" != Linux ]; then
+	# On Linux the CI job gives the binary capabilities after this test.
+	measure_action false
+	grep -qx 'code=4' "$folder/outputs"
+	mv "$folder/usage.json" "$folder/first.json"
+	: > "$folder/outputs"
+	measure_action true
+	grep -qx 'code=0' "$folder/outputs"
+	grep -qx 'complete=true' "$folder/outputs"
+	grep -q 'Saving the first baseline' "$folder/report.md"
+	: > "$folder/outputs"
+	measure_action false
+	grep -qx 'code=0' "$folder/outputs"
+	grep -q '"max_download_increase_percent": 10' "$folder/usage.json"
+	grep -q '"max_upload_increase_percent": 20' "$folder/usage.json"
+	grep -q '"new_destinations": \[\]' "$folder/usage.json"
+fi
+${run[@]+"${run[@]}"} "$bytewatch" run --json "$folder/empty.json" -- curl --version > /dev/null
+grep -q '"download_bytes": 0' "$folder/empty.json"
+status=0
+${run[@]+"${run[@]}"} "$bytewatch" run --compare "$folder/empty.json" --max-download-increase 0% \
+	--new-destinations -- bash -c 'exit 17' || status=$?
+test "$status" -eq 17
+if [ "${2:-}" = --offline ]; then
+	exit 0
 fi
 
 ${run[@]+"${run[@]}"} "$bytewatch" --text > "$output" 2>&1 &
@@ -51,13 +86,15 @@ grep -q '^  Cloudflare' "$output"
 
 # The same with a limit that it exceeds, and the numbers as JSON.
 status=0
-json=$(mktemp -d)/usage.json
-${run[@]+"${run[@]}"} "$bytewatch" run --max-download 1MB --json "$json" -- curl --silent --fail --output /dev/null \
+json=$folder/download.json
+${run[@]+"${run[@]}"} "$bytewatch" run --max-download 1MB --json "$json" --compare "$folder/empty.json" \
+	--max-download-increase 10% --new-destinations -- curl --silent --fail --output /dev/null \
 	"https://speed.cloudflare.com/__down?bytes=${megabytes}000000" 2> "$output" || status=$?
 cat "$json"
 if [ "$status" -ne 3 ]; then
 	echo "expected exit code 3 for an exceeded limit, got $status" >&2
 	exit 1
 fi
-grep -q '"exceeded": \["download"\]' "$json"
+grep -q '"exceeded": \["download", "download_increase"\]' "$json"
+grep -q '"new_destinations": \[' "$json"
 grep -q '"name": "speed.cloudflare.com"' "$json" || echo "note: the name of the site was not seen"

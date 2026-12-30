@@ -1323,6 +1323,7 @@ unsafe extern "system" fn window_procedure(
             dispatch(window, Event::PointerMoved(x, y));
         }
         WM_MOUSELEAVE => dispatch(window, Event::PointerLeft),
+        WM_LBUTTONUP => dispatch(window, Event::Release(point().0)),
         WM_LBUTTONDOWN => {
             let (x, y) = point();
             dispatch(window, Event::Click(x, y));
@@ -1365,6 +1366,7 @@ unsafe extern "system" fn window_procedure(
                 0x20 => Event::Key(Key::Space),
                 CONTROL_C => Event::Key(Key::Copy),
                 CONTROL_F => Event::Key(Key::Find),
+                0x0b => Event::Key(Key::Commands),
                 CONTROL_V => {
                     clipboard_text(window).trim().chars().for_each(|c| dispatch(window, Event::Text(c)));
                     return 0;

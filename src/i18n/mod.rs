@@ -1,7 +1,7 @@
 //! The languages of the window.
 //!
 //! Every language fills in the same structure, so a missing text does not
-//! compile. Texts with a part that changes contain `{0}` and `{1}`. They are
+//! compile. Variable parts are numbered `{0}`, `{1}`, and so on. Texts are
 //! written so that no language needs plural forms.
 //!
 //! The command line stays in English, because scripts read it.
@@ -448,6 +448,34 @@ texts! {
     open_download,
     connection_lost,
     over_ssh,
+
+    history_days,
+    history_help,
+    events,
+    history,
+    behavior,
+    behavior_help,
+    /// App, amount uploaded in a minute, and usual amount.
+    unusual_upload,
+    /// App and hour.
+    unusual_hour,
+    /// App and network.
+    new_network,
+    /// App and port number.
+    wider_port,
+
+    no_latency,
+    selected_range,
+    active_only,
+    pin_app,
+    unpin_app,
+    coverage,
+    coverage_help,
+    last_sample,
+    no_events,
+    reconnected,
+    clear_events,
+    commands,
 }
 
 #[cfg(test)]

@@ -82,6 +82,10 @@ jobs:
             cargo +stable run --quiet --release --locked --example preview -- "windows/$view-$language.png" "$theme" "$size" "$view" "$language"
           done <<EOF
           dark apps en
+          light history tr
+          dark events en
+          dark zoom ar
+          light commands de
           light app ar
           dark languages hi
           light quality zh

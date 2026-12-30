@@ -6,8 +6,10 @@ pub mod collect;
 #[cfg(target_os = "linux")]
 mod dbus;
 pub mod diagnosis;
+pub mod fleet;
 pub mod geo;
 pub mod gfx;
+pub mod history;
 pub mod i18n;
 mod json;
 mod lookup;
@@ -23,3 +25,4 @@ pub mod settings;
 pub mod top;
 pub mod ui;
 pub mod units;
+pub mod workloads;

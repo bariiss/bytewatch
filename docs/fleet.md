@@ -1,0 +1,46 @@
+# Watch several computers in a terminal
+
+```sh
+bytewatch fleet web-1 web-2 me@10.0.0.7
+```
+
+Give the names you use with `ssh`, including aliases from your SSH configuration.
+The list keeps their order and combines identical names. Each row uses its own
+SSH connection to run `bytewatch --stream` on a Linux or macOS computer with
+Bytewatch 0.10 or newer. No listening service is required.
+
+Set up SSH access first. Fleet uses batch mode, so it cannot ask you to approve
+a host key or enter a password. If a host keeps retrying, check that
+`ssh -o BatchMode=yes web-1 true` works and that Bytewatch is installed there.
+Use `bytewatch --host web-1` separately to see login errors or respond to prompts.
+
+| Key | Action |
+| --- | --- |
+| ↑ / ↓ or `k` / `j` | Select a computer |
+| Page Up / Page Down | Move by a screen |
+| Enter | Start a separate `bytewatch --host` window for this computer |
+| `r` | Reconnect the selected computer immediately |
+| `q` or Ctrl-C | Close the dashboard and its SSH connections |
+
+The dashboard only needs a terminal. Opening a window requires a local desktop
+and another SSH connection using the same batch credentials. A window has its
+own session and can stay open after you leave the dashboard.
+
+## Read a row
+
+Download and upload use the remote computer’s interface totals over the last
+measurement interval, in bytes per second. **Latency** is the traffic-weighted
+round-trip time of that computer’s active internet TCP connections. It excludes
+local network traffic. Fleet sends no pings. A dash means no measurement was
+available. **Age** counts seconds since this terminal received the last sample.
+Use a terminal at least 62 columns wide to see every column.
+
+A row starts as **Connecting**. **Live** means the host is reporting. **Limited**
+means it is reporting with incomplete visibility, for example when the remote
+collector cannot identify all apps. Select the row to see the reason.
+
+After five seconds of silence the row becomes **Stale** and its rates and latency
+disappear. After 30 seconds without a sample, or when the stream ends, the row
+switches to **Retrying**. Delays start at two seconds and double up to 30 seconds.
+Receiving a sample resets the delay. Other rows keep updating independently.
+Fleet keeps no history of these readings.

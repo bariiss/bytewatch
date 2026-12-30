@@ -1,0 +1,26 @@
+# Include this file from .gitlab-ci.yml. The runner needs npm and a trusted
+# Bytewatch binary with per-process measurement enabled. See docs/ci.md.
+network-budget:
+  stage: test
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  script:
+    - |
+      set -- --max-download 200MB --json usage.json --markdown network.md
+      if [ -f ci/bytewatch-baseline.json ]; then
+        set -- "$@" --compare ci/bytewatch-baseline.json \
+          --max-download-increase 10% --max-upload-increase 20% --new-destinations
+      elif [ "${CI_COMMIT_BRANCH:-}" = "$CI_DEFAULT_BRANCH" ]; then
+        echo "First measurement. Review usage.json and save it as ci/bytewatch-baseline.json."
+      else
+        echo "Missing ci/bytewatch-baseline.json. Run the default branch first." >&2
+        exit 4
+      fi
+      bytewatch run "$@" -- npm ci
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths:
+      - usage.json
+      - network.md

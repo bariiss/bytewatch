@@ -3,11 +3,34 @@
 //! Docker and others give each container its own network behind a bridge. The
 //! sockets in there have their own ports and do not appear in our `/proc/net`.
 
+use super::identity::{Found, Labels, SHORT_ID, find, plain};
 use super::{Inode, Socket, proc};
 use crate::json::{self, Value};
+use crate::model::Owner;
+use crate::workloads::Group;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+
+/// Resolve cgroups while looking up the sockets, before a PID can disappear
+/// and be reused between samples. Never use a hostname as a pod identity.
+pub fn workload_owners(group: Group) -> HashMap<Inode, Arc<Owner>> {
+    let mut labels = Labels::default();
+    for entry in fs::read_dir("/var/log/containers").into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_symlink())
+            && let Some(file) = entry.file_name().to_str()
+        {
+            labels.insert(file);
+        }
+    }
+    let host = Arc::new(Owner::default());
+    proc::map_sockets(|pid| {
+        let groups = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+        let name = labels.group(&groups, group, docker, || podman(pid));
+        Some(name.map_or_else(|| Arc::clone(&host), |name| Arc::new(Owner::from(name.as_str()))))
+    })
+}
 
 /// Name of the container that a process runs in, if any.
 pub fn name(pid: u32) -> Option<String> {
@@ -22,31 +45,6 @@ pub fn name(pid: u32) -> Option<String> {
         None => podman(pid),
     };
     Some(format!("{} container", name?))
-}
-
-/// What Docker and others print instead of the whole id.
-const SHORT_ID: usize = 12;
-
-#[derive(Debug, PartialEq, Eq)]
-enum Found<'a> {
-    Id(&'a str),
-    Name(&'a str),
-}
-
-/// Container managers put each container in a control group with its id in the name:
-/// "docker-ID.scope", "cri-containerd-ID.scope", "libpod-ID.scope" or just "ID".
-fn find(groups: &str) -> Option<Found<'_>> {
-    groups.lines().filter_map(|line| line.splitn(3, ':').nth(2)).find_map(|path| {
-        path.rsplit('/').find_map(|part| {
-            if let Some(name) = part.strip_prefix("lxc.payload.") {
-                return Some(Found::Name(name));
-            }
-            let id = part.trim_suffix(".scope").rsplit(['-', ':']).next()?;
-            let is_id = id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit());
-            // The program that watches a Podman container is not inside of it.
-            (is_id && !part.contains("conmon")).then_some(Found::Id(id))
-        })
-    })
 }
 
 /// From Docker's own notes, which only root and `CAP_DAC_READ_SEARCH` may read.
@@ -80,13 +78,6 @@ fn pod(pid: u32) -> Option<String> {
     // Containers can share the name of the computer.
     let ours = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
     (name != ours.trim()).then_some(name)
-}
-
-fn plain(name: &str) -> Option<String> {
-    const LONGEST: usize = 80;
-    let good = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-    let good = !name.is_empty() && name.len() <= LONGEST && name.chars().all(good);
-    good.then(|| name.to_owned())
 }
 
 /// Open sockets in all networks except our own.
@@ -134,35 +125,6 @@ fn addresses(trie: &str, v6: &str) -> HashSet<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn finds_the_id_of_each_container_manager() {
-        let id = "0123456789abcdef".repeat(4);
-        for group in [
-            format!("0::/system.slice/docker-{id}.scope"),
-            format!("12:pids:/docker/{id}\n0::/docker/{id}"),
-            format!(
-                "0::/kubepods.slice/kubepods-besteffort.slice/kubepods-pod1_2.slice/cri-containerd-{id}.scope"
-            ),
-            format!("0::/system.slice/containerd.service/kubepods-pod1.slice:cri-containerd:{id}"),
-            format!("0::/machine.slice/libpod-{id}.scope/container"),
-        ] {
-            assert_eq!(find(&group), Some(Found::Id(&id)), "{group}");
-        }
-        assert_eq!(find("0::/lxc.payload.web/system.slice/ssh.service"), Some(Found::Name("web")));
-        let watcher = format!("0::/machine.slice/libpod-conmon-{id}.scope");
-        for other in ["0::/user.slice/user-1000.slice/session-2.scope", "0::/", "", &watcher] {
-            assert_eq!(find(other), None, "{other}");
-        }
-    }
-
-    #[test]
-    fn names_are_plain() {
-        assert_eq!(plain("my-api_1.x"), Some("my-api_1.x".into()));
-        for bad in ["", "a b", "a\u{1b}[2J", "../x", &"x".repeat(81)] {
-            assert_eq!(plain(bad), None, "{bad}");
-        }
-    }
 
     #[test]
     fn reads_the_addresses_of_a_network() {

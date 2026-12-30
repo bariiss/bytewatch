@@ -155,6 +155,23 @@ pub fn found_apps<'a>(
     with_ways.collect()
 }
 
+pub fn visible_apps<'a>(
+    model: &'a Model,
+    search: &Search,
+    sort: (SortBy, bool),
+    open: &BTreeSet<String>,
+    settings: &crate::settings::Settings,
+) -> Vec<Row<'a>> {
+    let mut rows = found_apps(model, search, sort, open);
+    if settings.active_only {
+        rows.retain(|row| row.app.series.rate.rx + row.app.series.rate.tx > 0.);
+    }
+    if !settings.pinned.is_empty() {
+        rows.sort_by_key(|row| !settings.pinned.contains(row.name()));
+    }
+    rows
+}
+
 /// How many programs the rows are about.
 pub fn programs(rows: &[Row<'_>]) -> usize {
     rows.iter().map(Row::name).collect::<BTreeSet<_>>().len()

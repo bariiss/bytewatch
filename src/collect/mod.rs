@@ -21,6 +21,8 @@ mod os;
 mod os;
 
 pub use names::remove_control_characters;
+#[cfg(target_os = "linux")]
+pub(crate) use os::WorkloadCollector;
 #[cfg(target_os = "macos")]
 pub use os::arguments;
 pub use reverse::site_name;

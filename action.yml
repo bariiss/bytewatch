@@ -18,6 +18,15 @@ inputs:
   max-upload:
     description: Fails when the command uploads more.
     default: ""
+  max-download-increase:
+    description: Maximum increase over the last default-branch download, for example 10%.
+    default: ""
+  max-upload-increase:
+    description: Maximum increase over the last default-branch upload, for example 10%.
+    default: ""
+  new-destinations:
+    description: List newly observed sites and network providers, including small transfers.
+    default: "false"
   comment:
     description: 'Whether to comment on pull requests. Needs the permission "pull-requests: write".'
     default: "true"
@@ -70,6 +79,12 @@ runs:
         COMMAND: ${{ inputs.command }}
         MAX_DOWNLOAD: ${{ inputs.max-download }}
         MAX_UPLOAD: ${{ inputs.max-upload }}
+        MAX_DOWNLOAD_INCREASE: ${{ inputs.max-download-increase }}
+        MAX_UPLOAD_INCREASE: ${{ inputs.max-upload-increase }}
+        NEW_DESTINATIONS: ${{ inputs.new-destinations }}
+        SEED_BASELINE: >-
+          ${{ contains(fromJSON('["push", "schedule", "workflow_dispatch"]'), github.event_name) &&
+              github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch }}
 
     - shell: bash
       run: '"$GITHUB_ACTION_PATH/packaging/action/report.sh"'
@@ -81,9 +96,9 @@ runs:
         GH_TOKEN: ${{ inputs.token }}
 
     - if: >-
-        steps.measure.outputs.code == '0' &&
+        steps.measure.outputs.code == '0' && steps.measure.outputs.complete == 'true' &&
         contains(fromJSON('["push", "schedule", "workflow_dispatch"]'), github.event_name) &&
-        github.ref_name == github.event.repository.default_branch
+        github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.install.outputs.folder }}/usage.json

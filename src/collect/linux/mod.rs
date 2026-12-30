@@ -5,6 +5,7 @@
 //! Either way, whatever cannot be tied to an app is reported as unattributed.
 
 mod containers;
+mod identity;
 mod listeners;
 mod lookups;
 mod metered;
@@ -18,6 +19,7 @@ use super::owners::Owners;
 use super::routes::Routes;
 use super::{Counters, Notice};
 use crate::model::{Owner, Reading, Route, Usage};
+use crate::workloads::Group;
 use listeners::Listeners;
 use lookups::Lookups;
 use packets::Capture;
@@ -76,6 +78,31 @@ pub struct Collector {
     metered: Metered,
 }
 
+/// Workload traffic needs the container side of bridges. The fallback TCP
+/// counters can only see the host network, so fail explicitly without capture.
+pub(crate) struct WorkloadCollector(Capture);
+
+impl WorkloadCollector {
+    pub(crate) fn start(group: Group) -> io::Result<Self> {
+        privileges::raise()?;
+        let capture = Capture::start(Some(group))?;
+        capture.sample(&[]);
+        Ok(Self(capture))
+    }
+
+    pub(crate) fn limited(&self) -> bool {
+        !proc::may_inspect_others()
+    }
+
+    pub(crate) fn sample(&self) -> Vec<Usage> {
+        self.0.sample(&[])
+    }
+
+    pub(crate) fn peers(&self) -> std::collections::HashMap<crate::model::Remote, String> {
+        self.0.workload_peers()
+    }
+}
+
 impl Collector {
     pub fn new() -> Self {
         // Reads the address of a bus from the environment, which is up to the user,
@@ -83,7 +110,7 @@ impl Collector {
         let metered = Metered::watch(metered::question());
         // Failing leaves the limited view, which says so on screen.
         let _ = privileges::raise();
-        let source = Capture::start().map_or_else(
+        let source = Capture::start(None).map_or_else(
             |_| Source::Sockets {
                 counters: SocketCounters::default(),
                 sockets: HashMap::new(),

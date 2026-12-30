@@ -53,26 +53,27 @@ pub fn is_host(name: &str) -> bool {
 pub struct Feed {
     host: String,
     hello: Hello,
-    child: Child,
+    _ssh: Ssh,
     lines: BufReader<ChildStdout>,
 }
 
-impl Drop for Feed {
+/// The dashboard keeps the process while a reader thread waits on its output.
+/// This lets it cancel even a login that never sends the first line.
+pub(crate) struct Ssh(Child);
+
+impl Drop for Ssh {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
-impl Feed {
-    /// Connects and waits for the first line. `ssh` can ask for a password in the
-    /// terminal meanwhile. The error is for the person in front of it.
-    pub fn connect(host: &str) -> Result<Self, String> {
-        Self::open(host, platform::remote_shell(), false)
-    }
+/// Windows started by the dashboard must not read from its terminal.
+pub(crate) const BATCH_MODE: &str = "BYTEWATCH_SSH_BATCH_MODE";
 
+impl Ssh {
     /// `quiet` never asks for anything, because nobody expects that any more.
-    fn open(host: &str, mut ssh: Command, quiet: bool) -> Result<Self, String> {
+    fn start(host: &str, mut ssh: Command, quiet: bool) -> Result<(Self, BufReader<ChildStdout>), String> {
         ssh.args(["-T", "-C", "-o", "ConnectTimeout=20"]);
         // Finds out within a minute that the other end is gone.
         ssh.args(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]);
@@ -82,12 +83,46 @@ impl Feed {
         }
         ssh.args(["--", host, COMMAND]).stdin(Stdio::null()).stdout(Stdio::piped());
         let mut child = ssh.spawn().map_err(|error| format!("could not start ssh: {error}"))?;
-        let mut lines = BufReader::new(child.stdout.take().expect("the output is piped"));
-        let hello = (0..MOST_NOISE).map_while(|_| read_line(&mut lines)).find_map(|line| read_hello(&line));
+        let lines = BufReader::new(child.stdout.take().expect("the output is piped"));
+        Ok((Self(child), lines))
+    }
+
+    pub(crate) fn monitor(
+        host: &str,
+        ssh: Command,
+        receive: impl Fn(Result<Update, &'static str>) + Send + 'static,
+    ) -> Result<Self, String> {
+        let (child, mut lines) = Self::start(host, ssh, true)?;
+        std::thread::Builder::new()
+            .name("fleet".into())
+            .spawn(move || match greeting(&mut lines) {
+                Some(Ok(_)) => read_updates(&mut lines, &|update| receive(Ok(update))),
+                Some(Err(_)) => receive(Err("Incompatible Bytewatch versions")),
+                None => receive(Err("Check SSH access and the remote Bytewatch installation")),
+            })
+            .map_err(|error| format!("could not start reader: {error}"))?;
+        Ok(child)
+    }
+}
+
+fn greeting(lines: &mut impl BufRead) -> Option<Result<Hello, String>> {
+    (0..MOST_NOISE).map_while(|_| read_line(lines)).find_map(|line| read_hello(&line))
+}
+
+impl Feed {
+    /// Connects and waits for the first line. `ssh` can ask for a password in the
+    /// terminal meanwhile. The error is for the person in front of it.
+    pub fn connect(host: &str) -> Result<Self, String> {
+        let quiet = std::env::var_os(BATCH_MODE).is_some_and(|value| value == "1");
+        Self::open(host, platform::remote_shell(), quiet)
+    }
+
+    fn open(host: &str, ssh: Command, quiet: bool) -> Result<Self, String> {
+        let (mut child, mut lines) = Ssh::start(host, ssh, quiet)?;
+        let hello = greeting(&mut lines);
         let problem = match hello {
-            Some(Ok(hello)) => return Ok(Self { host: host.to_owned(), hello, child, lines }),
+            Some(Ok(hello)) => return Ok(Self { host: host.to_owned(), hello, _ssh: child, lines }),
             Some(Err(version)) => {
-                let _ = child.kill();
                 let ours = env!("CARGO_PKG_VERSION");
                 format!(
                     "{host} has Bytewatch {version} and this computer {ours}, which do not understand each other; update the older one"
@@ -97,7 +132,7 @@ impl Feed {
                 const NO_CONNECTION: i32 = 255;
                 const NOT_FOUND: i32 = 127;
                 const UNKNOWN_OPTION: i32 = 2;
-                match exit_code(&mut child) {
+                match exit_code(&mut child.0) {
                     Some(NO_CONNECTION) => format!("could not connect to {host}"),
                     Some(NOT_FOUND) => format!("Bytewatch is not installed on {host}"),
                     Some(UNKNOWN_OPTION) => {
@@ -107,7 +142,6 @@ impl Feed {
                 }
             }
         };
-        let _ = child.wait();
         Err(problem)
     }
 
@@ -143,12 +177,16 @@ impl Feed {
 
     /// Ends with the connection.
     fn pass_on(&mut self, on_update: &impl Fn(Update)) {
-        let mut reader = Reader::default();
-        while let Some(line) = read_line(&mut self.lines) {
-            // A line that is cut off or damaged leaves us not knowing what it changed.
-            let Some(update) = reader.update(&line) else { return };
-            on_update(update);
-        }
+        read_updates(&mut self.lines, on_update);
+    }
+}
+
+fn read_updates(lines: &mut impl BufRead, on_update: &impl Fn(Update)) {
+    let mut reader = Reader::default();
+    while let Some(line) = read_line(lines) {
+        // A line that is cut off or damaged leaves us not knowing what it changed.
+        let Some(update) = reader.update(&line) else { return };
+        on_update(update);
     }
 }
 

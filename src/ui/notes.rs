@@ -22,6 +22,14 @@ pub fn alert_text(alert: &Alert, language: Language, units: &Format) -> String {
     let app = alert.app.as_str();
     match &alert.kind {
         Kind::NewApp => fill(texts.new_app, &[app]),
+        Kind::UnusualUpload { sent, usual } => {
+            fill(texts.unusual_upload, &[app, &amount(*sent), &amount(*usual)])
+        }
+        Kind::UnusualHour(hour) => fill(texts.unusual_hour, &[app, &format!("{hour:02}:00")]),
+        Kind::NewNetwork(network) => {
+            fill(texts.new_network, &[app, &format!("{} (AS{})", network.name, network.number)])
+        }
+        Kind::WiderPort(port) => fill(texts.wider_port, &[app, &port.to_string()]),
         Kind::LongUpload(bytes) => fill(texts.long_upload, &[app, &amount(*bytes)]),
         Kind::HeavyUse(bytes) => fill(texts.heavy_use, &[app, &amount(*bytes)]),
         Kind::AppLimit(bytes) => fill(texts.app_limit_reached, &[app, &units.round_bytes(*bytes as f64)]),
@@ -143,11 +151,15 @@ impl Frame<'_> {
     }
 
     /// The newest alert, on top of everything until it is closed.
-    pub fn alert(&mut self, alert: &Alert) {
+    pub fn alert(&mut self, alert: &Alert, origin: Option<&Origin>) {
         const ICON: f32 = 26.0;
         const CLOSE: f32 = 26.0;
         let (t, footer) = (self.theme, self.layout.footer);
-        let text = alert_text(alert, self.language, &self.units);
+        let mut text = alert_text(alert, self.language, &self.units);
+        if let Some(origin) = origin {
+            text.push_str(" · ");
+            text.push_str(&origin_text(origin, self.texts));
+        }
         let most = (self.layout.width - 40.0).min(520.0);
         let around = 14.0 + ICON + 12.0 + CLOSE + 12.0;
         let mut lines = self.canvas.wrap(&text, 13.0, most - around);

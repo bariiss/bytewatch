@@ -17,6 +17,7 @@ pub const WM_CLASS: u32 = 67;
 
 const KEY_PRESS: u32 = 1;
 const BUTTON_PRESS: u32 = 1 << 2;
+const BUTTON_RELEASE: u32 = 1 << 3;
 const LEAVE_WINDOW: u32 = 1 << 5;
 const POINTER_MOTION: u32 = 1 << 6;
 const EXPOSURE: u32 = 1 << 15;
@@ -148,7 +149,13 @@ impl Connection {
 
     pub fn create_window(&mut self, width: u16, height: u16) -> io::Result<(u32, u32)> {
         let (window, gc) = (self.new_id(), self.new_id());
-        let events = KEY_PRESS | BUTTON_PRESS | LEAVE_WINDOW | POINTER_MOTION | EXPOSURE | STRUCTURE_NOTIFY;
+        let events = KEY_PRESS
+            | BUTTON_PRESS
+            | BUTTON_RELEASE
+            | LEAVE_WINDOW
+            | POINTER_MOTION
+            | EXPOSURE
+            | STRUCTURE_NOTIFY;
         let create = Request::new(1, 0) // Depth 0: copy from the parent.
             .u32(window)
             .u32(self.setup.root)

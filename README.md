@@ -9,6 +9,8 @@
 ![The Bytewatch window: total speed, a two-minute chart and a list of apps (sample data)](docs/screenshot.png)
 
 - Download and upload speed right now, with a two-minute chart
+- Drag across a spike to see which apps were busy during that interval
+- Optional [local history](docs/history.md) for up to 30 days with CSV and JSON export
 - Every app sorted by session total, download or upload
 - What started it: not just `curl`, but `curl via install.sh, Terminal`. A program that was
   started in several ways is one row, which opens to show each of them
@@ -36,6 +38,7 @@
 - **Watch a server from your desktop**: `bytewatch --host server1` opens its traffic in the
   same window, over [your own SSH](#another-computer)
 - `bytewatch top` shows it all in the terminal
+- [`bytewatch fleet`](docs/fleet.md) shows several SSH hosts side by side
 - **Docker, Podman and Kubernetes**: on Linux, the name of the container behind each app
 - `bytewatch run` tells you how much of the network one command used, what changed since
   the last time, and can fail if it was too much
@@ -113,7 +116,10 @@ cargo install --git https://github.com/bariiss/bytewatch
 | `↑` `↓`, then `Enter` | Choose a row and open it; `→` and `←` list the ways an app was started |
 | Right click, or the menu key (`Ctrl+Enter` on a Mac) | Copy the address, site, name or path of a row, or show the program in its folder |
 | `Cmd+C` (`Ctrl+C`) | Copy the name or address of the chosen row |
-| Point at the chart | Read the values for that second |
+| Point at the chart | See speeds, available TCP latency and the three busiest apps in that sample |
+| Drag across the main Apps traffic chart | Zoom and rank apps over the selection. Click the chart again, press Space or Esc to resume |
+| Right-click a local app → Pin | Keep it above other apps when sorting |
+| Cmd+K (Ctrl+K) | Open the commands menu. Use arrows and Enter to choose a view, show events or toggle active apps |
 | `Space` | Pause the display (measuring continues) |
 | Click the gear, or `Cmd+,` (`Ctrl+,`) | Open the [settings](#settings) |
 | Click the small window, or `Cmd+T` (`Ctrl+T`) | Switch to the [small window](#small-window) and back |
@@ -127,6 +133,33 @@ On Linux, the icon appears in KDE Plasma, Xfce, Cinnamon and other desktops that
 StatusNotifierItem. GNOME needs the extension
 [AppIndicator](https://extensions.gnome.org/extension/615/appindicator-support/), which
 Ubuntu already has. Where there is no icon, closing the window quits Bytewatch.
+
+### Investigate a spike
+
+The chart covers 1, 2, 5 or 10 minutes. In the main Apps view the tooltip
+ranks programs by combined download and upload speed over the point shown.
+Samples may be averaged to fit the chart. Drag in either direction to
+freeze that interval. Speeds become interval averages, and the totals
+column shows bytes in the selection. Partial samples are proportional.
+Background measurement continues. Opening an app or switching views
+returns to the live session, because connection totals cover the session.
+
+Point at the large speeds to compare the interface totals with the usage
+attributed to apps. The card also shows unattributed bytes when available.
+
+Under a connection, the strip marks seconds with observed traffic in the
+last minute, newest on the right. A five-second measurement marks only
+the second it arrived. The macOS menu bar also shows the last minute next
+to the speeds, with upload above download.
+
+Open **Settings → Events** for the latest 200 alerts and changes in
+measurement status in this window, including dismissed notifications.
+This log stays in memory. Clear it to dismiss pending alerts as well.
+
+Under **Settings → History**, choose 1, 7 or 30 days to start keeping
+usage summaries locally. The report shows hourly activity for each day
+and totals per app. From an app's detail view, use Cmd+K or Ctrl+K and
+choose History for that program. See [storage and export](docs/history.md).
 
 ### In the terminal
 
@@ -175,8 +208,16 @@ quality and open ports. The name can be anything that you would give to `ssh`, s
   the other one leaves them out, and has settings of its own.
 
 Open as many of these windows as you like, also next to the normal one.
+After an interruption, the footer shows when the last sample arrived.
+The graph leaves a gap on reconnection. For several servers together,
+try [`bytewatch fleet server1 server2`](docs/fleet.md) and press Enter
+to inspect a host in its own window.
 
 ### Containers
+
+On a Linux node, [`bytewatch workloads`](docs/workloads.md) groups traffic
+by container, pod or namespace and lists peers. Use `--dot` to export a
+Graphviz map of observed connections.
 
 On Linux, Bytewatch names the container that an app runs in: `node via my-api container`.
 This works with Docker, Podman, LXC and containers that Kubernetes starts, where it shows
@@ -314,9 +355,12 @@ which network that was.
 All alerts are off until you turn them on in the settings. Bytewatch can tell you
 when
 
-- **a new app uses the internet.** For one day it learns which apps you use, and
-  after that it reports each new one. It goes by the name of the app, so this shows
-  what is going on, but does not protect against programs that hide.
+- **a new app uses the internet.** For a day it learns app names and fingerprints
+  of available executable paths. Later a new path can also trigger an alert.
+  A replacement at the same path can go unnoticed.
+- **an app behaves unusually.** It learns typical upload volumes, active hours
+  and destination networks. It also notices a previously restricted port
+  listening on all interfaces. See [thresholds and local data](docs/behavior.md).
 - **an app uploads for 10 minutes**, at least 3 MB each minute. Calls do not count,
   because they receive about as much as they send.
 - **an app uses a lot within an hour**: 500 MB, 1, 2 or 5 GB.
@@ -338,8 +382,8 @@ when
 
 Alerts appear in the window and as a notification of the system. macOS asks for
 your permission first. Your local network never counts. The names of the known apps,
-their ports and countries, and what apps with a limit used today are stored in one small text file,
-and only while an alert needs them.
+their ports and countries, path fingerprints, optional behavior profiles
+and daily usage for apps with a limit stay in a local file while alerts need them.
 
 ### Settings
 
@@ -373,6 +417,12 @@ GitHub sees your address, as with every website, but no name or number that belo
 While this is off, Bytewatch never contacts GitHub.
 
 ### Connection quality
+
+Run `bytewatch health 10` for a ten-second check in the terminal. The command
+observes existing traffic for 1–60 seconds. It reports volume, traffic-weighted
+TCP latency and variation, retransmissions when enough data was sent, and
+the current diagnosis. Without measurable internet TCP traffic the result
+is inconclusive. The check sends no probes.
 
 ![The Quality view: a rating, latency over time and the numbers of each app (sample data)](docs/quality.png)
 
@@ -498,6 +548,13 @@ Compared with usage.json
 
 `--markdown FILE` writes all of this as a report in Markdown.
 
+With a complete baseline, add `--max-download-increase 10%` or
+`--max-upload-increase 20%` to enforce a relative limit. Add
+`--new-destinations` for newly observed site names and providers.
+See [CI budgets and report fields](docs/ci.md) and the
+[GitLab CI example](examples/gitlab-ci.yml). These options require Bytewatch
+0.11 or newer.
+
 ### In pull requests
 
 This repository is also a GitHub Action. It measures a command, and comments on a pull
@@ -518,7 +575,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: bariiss/bytewatch@v0.10.0
+      - uses: bariiss/bytewatch@v0.11.0
         with:
           command: npm ci
           max-download: 200MB # Optional: fail above this.

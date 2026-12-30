@@ -3,9 +3,12 @@
 //! Only traffic that leaves the local network counts, so a backup to a disk at
 //! home never raises an alert. Everything here is off until the user wants it.
 
+mod behavior;
+
+use self::behavior::Behavior;
 use crate::calls;
 use crate::diagnosis::Finding;
-use crate::geo::{self, Country};
+use crate::geo::{self, Country, Network};
 use crate::model::{Listener, Model, Reading, Route, Traffic, UNATTRIBUTED};
 use crate::quota::{Date, Moment};
 use crate::settings::pairs;
@@ -13,6 +16,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Apps remembered as known. The oldest are forgotten first.
 const MOST_KNOWN: usize = 5_000;
+/// An app may include several helper programs.
+const MOST_PATHS: usize = 16;
 /// The first day only teaches us which apps there are.
 const LEARNING: i64 = 24 * 60 * 60;
 /// Minutes until the same app can raise the same alert again.
@@ -43,6 +48,14 @@ const CALL_QUIET: f64 = 10.0 * 60.0;
 /// Seconds without direct traffic, after which it is worth an alert again.
 const CALM: f64 = 5.0 * 60.0;
 
+/// Stable FNV-1a identifier for the local file. This avoids storing paths in
+/// plain text. It neither authenticates a binary nor hides a guessable name.
+fn fingerprint(value: &str) -> u64 {
+    value
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
+}
+
 /// What the user wants to hear about.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rules {
@@ -58,12 +71,14 @@ pub struct Rules {
     /// Calls that are likely to stutter.
     pub calls: bool,
     pub new_countries: bool,
+    /// Learn each app's usual traffic and port exposure locally.
+    pub behavior: bool,
 }
 
 impl Rules {
     pub fn any(&self) -> bool {
         let for_all = self.new_apps || self.long_uploads || self.heavy_use.is_some() || self.new_ports;
-        let for_all = for_all || self.calls || self.new_countries;
+        let for_all = for_all || self.calls || self.new_countries || self.behavior;
         for_all || !self.app_limits.is_empty() || !self.vpn_apps.is_empty()
     }
 }
@@ -84,6 +99,16 @@ pub enum Kind {
     /// A call is likely to stutter, and this is why.
     Call(Finding),
     NewCountry(Country),
+    /// Bytes sent in a minute, compared with a typical active minute.
+    UnusualUpload {
+        sent: u64,
+        usual: u64,
+    },
+    /// Hour of the day on the user's clock (0 to 23).
+    UnusualHour(u8),
+    NewNetwork(Network),
+    /// A previously address-specific port now listens on all interfaces.
+    WiderPort(u16),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -189,8 +214,8 @@ impl Travels {
 pub struct Watcher {
     /// In the order they were first seen.
     known: VecDeque<String>,
-    /// The same names, to find them quickly.
-    names: HashSet<String>,
+    /// Known paths per name. Empty when only the name was available.
+    names: HashMap<String, BTreeSet<u64>>,
     /// When learning started, in seconds since 1970. `None` while new apps do not
     /// matter.
     learning_since: Option<i64>,
@@ -201,6 +226,7 @@ pub struct Watcher {
     outside: HashMap<String, Outside>,
     /// By the name of the app. `None` while new countries do not matter.
     travels: Option<BTreeMap<String, Travels>>,
+    behavior: Behavior,
     /// Seconds that the current call has had trouble.
     trouble: f64,
     /// When trouble with a call was last reported, in seconds measured so far.
@@ -218,13 +244,17 @@ impl Watcher {
                 self.learning_since = Some(now.number());
                 self.changed = true;
             }
-            (false, Some(_)) => {
+            (false, _) if self.learning_since.is_some() || !self.known.is_empty() => {
                 self.learning_since = None;
                 self.known.clear();
                 self.names.clear();
                 self.changed = true;
             }
             _ => {}
+        }
+        if !rules.behavior {
+            self.changed |= !self.behavior.is_empty();
+            self.behavior = Behavior::default();
         }
         match (rules.new_ports, &self.ports) {
             (true, None) => {
@@ -284,6 +314,9 @@ impl Watcher {
         self.new_ports(&reading.listeners, seconds, &mut alerts);
         self.outside_vpn(reading, rules, &mut alerts);
         self.new_countries(reading, now, &mut alerts);
+        if rules.behavior {
+            self.changed |= self.behavior.record(reading, seconds, now, &mut alerts);
+        }
         alerts
     }
 
@@ -347,26 +380,42 @@ impl Watcher {
     fn new_apps(&mut self, reading: &Reading, rules: &Rules, now: Moment, alerts: &mut Vec<Alert>) {
         let Some(since) = self.learning_since.filter(|_| rules.new_apps) else { return };
         // A clock that was set back must not extend the first day.
-        let learning = (0..LEARNING).contains(&(now.number() - since));
+        let learning = (0..LEARNING).contains(&now.number().saturating_sub(since));
         for usage in &reading.apps {
             let app = &usage.owner.app.name;
             // Without an address we cannot tell whether it was the internet.
             let internet = usage.remote.is_some_and(|remote| !geo::is_local(remote.address));
-            if !internet || usage.traffic.is_zero() || app == UNATTRIBUTED || self.names.contains(app) {
+            if !internet || usage.traffic.is_zero() || app == UNATTRIBUTED {
                 continue;
             }
-            self.names.insert(app.clone());
-            self.known.push_back(app.clone());
-            if self.known.len() > MOST_KNOWN
-                && let Some(oldest) = self.known.pop_front()
-            {
-                self.names.remove(&oldest);
-            }
-            self.changed = true;
-            if !learning {
-                alerts.push(Alert { app: app.clone(), path: usage.owner.path.clone(), kind: Kind::NewApp });
+            let path = &usage.owner.path;
+            let id = (!path.is_empty()).then(|| fingerprint(path));
+            if self.remember(app, id) && !learning {
+                alerts.push(Alert { app: app.clone(), path: path.clone(), kind: Kind::NewApp });
             }
         }
+    }
+
+    /// Whether this is a new name or another executable using a known name.
+    /// A legacy entry acquires its first path silently after an upgrade.
+    fn remember(&mut self, app: &str, id: Option<u64>) -> bool {
+        if let Some(paths) = self.names.get_mut(app) {
+            let Some(id) = id else { return false };
+            if paths.len() >= MOST_PATHS || !paths.insert(id) {
+                return false;
+            }
+            self.changed = true;
+            return paths.len() > 1;
+        }
+        self.names.insert(app.to_owned(), id.into_iter().collect());
+        self.known.push_back(app.to_owned());
+        if self.known.len() > MOST_KNOWN
+            && let Some(oldest) = self.known.pop_front()
+        {
+            self.names.remove(&oldest);
+        }
+        self.changed = true;
+        true
     }
 
     fn new_ports(&mut self, listeners: &[Listener], seconds: f64, alerts: &mut Vec<Alert>) {
@@ -498,7 +547,7 @@ impl Watcher {
     pub fn write(&self, rules: &Rules) -> Option<String> {
         let ports = self.ports.as_ref().filter(|ports| ports.learning <= 0.0);
         let nothing = self.learning_since.is_none() && rules.app_limits.is_empty() && ports.is_none();
-        if nothing && self.travels.is_none() {
+        if nothing && self.travels.is_none() && (!rules.behavior || self.behavior.is_empty()) {
             return None;
         }
         let mut out = String::from("# What the alerts need to remember\n");
@@ -511,6 +560,9 @@ impl Watcher {
         }
         for app in &self.known {
             add("known", app);
+            for id in &self.names[app] {
+                add("executable", &format!("{id:016x} {app}"));
+            }
         }
         if !rules.app_limits.is_empty() {
             add("day", &self.day.date.to_string());
@@ -537,6 +589,9 @@ impl Watcher {
                 add("country", &format!("{days} {last} {codes} {app}"));
             }
         }
+        if rules.behavior {
+            self.behavior.write(add);
+        }
         Some(out)
     }
 
@@ -547,10 +602,17 @@ impl Watcher {
             match name {
                 "learning_since" => this.learning_since = value.parse().ok(),
                 "known" => {
-                    if this.names.insert(value.to_owned()) {
-                        this.known.push_back(value.to_owned());
+                    this.remember(value, None);
+                }
+                "executable" => {
+                    if let Some((id, app)) = value.split_once(' ')
+                        && let Ok(id) = u64::from_str_radix(id, 16)
+                        && this.names.contains_key(app)
+                    {
+                        this.remember(app, Some(id));
                     }
                 }
+                "behavior" => this.behavior.read(value),
                 "day" => this.day.date = Date::read(value).unwrap_or_default(),
                 "used"
                     if let Some((bytes, app)) = value.split_once(' ')
@@ -582,6 +644,7 @@ impl Watcher {
                 _ => {}
             }
         }
+        this.changed = false;
         this
     }
 }
@@ -631,6 +694,122 @@ mod tests {
         assert!(see(&[("game", PUBLIC, 1, 1)], later).is_empty());
         // The clock was set back. That is no reason to go on learning.
         assert_eq!(see(&[("chat", PUBLIC, 1, 1)], at(1, 1)), ["chat"]);
+    }
+
+    #[test]
+    fn the_same_name_can_belong_to_another_program() {
+        let rules = Rules { new_apps: true, ..Rules::default() };
+        let mut watcher = Watcher::read("learning_since = 0\nknown = Some App\n");
+        let see = |watcher: &mut Watcher, path: &str| {
+            let mut data = reading(&[("Some App", PUBLIC, 1, 0)]);
+            Arc::make_mut(&mut data.apps[0].owner).path = path.into();
+            watcher.record(&data, 1.0, &rules, at(5, 0))
+        };
+        // Upgrade from name-only data, then intermittent missing paths.
+        assert!(see(&mut watcher, "/home/alex/app").is_empty());
+        assert!(see(&mut watcher, "").is_empty());
+        assert_eq!(
+            see(&mut watcher, "/tmp/app"),
+            [Alert { app: "Some App".into(), path: "/tmp/app".into(), kind: Kind::NewApp }]
+        );
+        let file = watcher.write(&rules).unwrap();
+        assert!(!file.contains("/home") && !file.contains("/tmp"));
+        let mut watcher = Watcher::read(&file);
+        assert!(see(&mut watcher, "/tmp/app").is_empty());
+        assert!(see(&mut watcher, "/home/alex/app").is_empty());
+        assert!(!watcher.take_changed());
+        assert_eq!(see(&mut watcher, "/opt/app").len(), 1);
+        watcher.follow(&Rules::default(), at(5, 0));
+        assert!(watcher.names.is_empty());
+    }
+
+    #[test]
+    fn behavior_is_opt_in_and_forgets_profiles_when_turned_off() {
+        let rules = Rules { behavior: true, ..Rules::default() };
+        let off = Rules::default();
+        assert!(rules.any() && !off.any());
+        let mut watcher = Watcher::default();
+        let data = reading(&[("app", PUBLIC, 0, NOTEWORTHY)]);
+        watcher.record(&data, 60.0, &off, at(1, 0));
+        assert!(watcher.write(&off).is_none());
+        watcher.follow(&rules, at(1, 0));
+        let mut skipped = reading(&[
+            ("app", HOME, 0, NOTEWORTHY),
+            (UNATTRIBUTED, PUBLIC, 0, NOTEWORTHY),
+            ("app", PUBLIC, 0, 0),
+            ("app", PUBLIC, 0, NOTEWORTHY),
+        ]);
+        skipped.apps[3].remote = None;
+        watcher.record(&skipped, 60.0, &rules, at(1, 0));
+        assert!(watcher.write(&rules).is_none());
+        watcher.record(&data, 60.0, &rules, at(1, 0));
+        assert!(watcher.take_changed());
+        let mut again = Watcher::read(&watcher.write(&rules).unwrap());
+        again.follow(&off, at(1, 1));
+        assert!(again.take_changed() && again.write(&rules).is_none());
+    }
+
+    #[test]
+    fn uploads_are_compared_with_previous_active_minutes() {
+        let rules = Rules { behavior: true, ..Rules::default() };
+        let mut watcher = Watcher::default();
+        let go = |watcher: &mut Watcher, now, seconds, rx, tx| {
+            let data = reading(&[("sync", PUBLIC, rx, tx), ("sync", HOME, 0, 90_000_000)]);
+            watcher.record(&data, seconds, &rules, now)
+        };
+        for day in [1, 2, 3] {
+            for _ in 0..3 {
+                assert!(go(&mut watcher, at(day, 9), 60.0, 0, 3_000_000).is_empty());
+            }
+        }
+        let mut watcher = Watcher::read(&watcher.write(&rules).unwrap());
+        let now = at(4, 9);
+        // Above the absolute minimum, but still within this app's normal range.
+        assert!(go(&mut watcher, now, 60.0, 0, 12_000_000).is_empty());
+        assert!(go(&mut watcher, now, 60.0, 20_000_000, 20_000_000).is_empty());
+        assert!(go(&mut watcher, now, 90.0, 0, 90_000_000).is_empty());
+        assert!(go(&mut watcher, now, 30.0, 0, 9_000_000).is_empty());
+        let unusual = [("sync", Kind::UnusualUpload { sent: 18_000_000, usual: 3_000_000 })];
+        assert_eq!(found(&go(&mut watcher, now, 30.0, 0, 9_000_000)), unusual);
+        let mut watcher = Watcher::read(&watcher.write(&rules).unwrap());
+        assert!(go(&mut watcher, now, 60.0, 0, 18_000_000).is_empty());
+        assert_eq!(found(&go(&mut watcher, at(4, 10), 60.0, 0, 18_000_000)), unusual);
+    }
+
+    #[test]
+    fn hours_and_networks_are_learned_on_distinct_active_days() {
+        let rules = Rules { behavior: true, ..Rules::default() };
+        let mut watcher = Watcher::default();
+        let go = |watcher: &mut Watcher, now, address, bytes| {
+            let mut data = reading(&[("App Name", address, bytes, 0)]);
+            data.sites.push((address.into(), "private.example".into()));
+            watcher.record(&data, 1.0, &rules, now)
+        };
+        for day in [1, 1, 3, 2, 6] {
+            assert!(go(&mut watcher, at(day, 23), PUBLIC, NOTEWORTHY).is_empty());
+        }
+        let file = watcher.write(&rules).unwrap();
+        assert!(file.contains("n13335"));
+        for private in ["App Name", "1.1.1.1", "private.example", "Cloudflare"] {
+            assert!(!file.contains(private));
+        }
+        let mut watcher = Watcher::read(&file);
+        assert!(go(&mut watcher, at(7, 0), PUBLIC, NOTEWORTHY).is_empty());
+        assert!(go(&mut watcher, at(7, 11), PUBLIC, 1).is_empty());
+        assert_eq!(
+            found(&go(&mut watcher, at(7, 11), PUBLIC, NOTEWORTHY)),
+            [("App Name", Kind::UnusualHour(11))]
+        );
+        let other = [8, 8, 8, 8];
+        let network = geo::place(other.into()).network.unwrap();
+        assert!(go(&mut watcher, at(7, 13), other, 5_000).is_empty());
+        assert_eq!(
+            found(&go(&mut watcher, at(7, 13), other, 5_000)),
+            [("App Name", Kind::NewNetwork(network))]
+        );
+        let mut watcher = Watcher::read(&watcher.write(&rules).unwrap());
+        assert!(go(&mut watcher, at(7, 18), other, NOTEWORTHY).is_empty());
+        assert!(go(&mut watcher, at(8, 11), other, NOTEWORTHY).is_empty());
     }
 
     #[test]
@@ -708,6 +887,26 @@ mod tests {
             port: *port,
         };
         Reading { listeners: ports.iter().map(listener).collect(), ..Reading::default() }
+    }
+
+    #[test]
+    fn wider_ports_ignore_first_observations_and_duplicate_listeners() {
+        let rules = Rules { behavior: true, ..Rules::default() };
+        let mut watcher = Watcher::default();
+        let all = [0, 0, 0, 0];
+        let first = listening(&[("db", HOME, 5432), ("web", HOME, 80), ("web", all, 80), ("x", HOME, 50000)]);
+        assert!(watcher.record(&first, 30.0, &rules, at(1, 0)).is_empty());
+        let mut watcher = Watcher::read(&watcher.write(&rules).unwrap());
+        let wider = listening(&[("db", all, 5432), ("web", all, 80), ("x", all, 50000)]);
+        assert_eq!(found(&watcher.record(&wider, 1.0, &rules, at(1, 0))), [("db", Kind::WiderPort(5432))]);
+        assert!(watcher.record(&wider, 1.0, &rules, at(1, 0)).is_empty());
+        let rules = Rules { new_ports: true, ..rules };
+        let mut watcher = Watcher::default();
+        watcher.follow(&rules, at(1, 0));
+        let local = listening(&[("db", [127, 0, 0, 1], 5432)]);
+        watcher.record(&local, 30.0, &rules, at(1, 0));
+        let exposed = listening(&[("db", all, 5432)]);
+        assert_eq!(found(&watcher.record(&exposed, 1.0, &rules, at(1, 0))), [("db", Kind::NewPort(5432))]);
     }
 
     #[test]

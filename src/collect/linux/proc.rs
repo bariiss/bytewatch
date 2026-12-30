@@ -58,6 +58,10 @@ pub fn process_ids() -> impl Iterator<Item = u32> {
 /// Owners by socket inode, for every process we may look into.
 pub fn socket_owners(owners: &mut Owners) -> HashMap<Inode, Arc<Owner>> {
     owners.forget_ended(process);
+    map_sockets(|pid| owners.find(pid, process, arguments, containers::name))
+}
+
+pub fn map_sockets(mut identify: impl FnMut(u32) -> Option<Arc<Owner>>) -> HashMap<Inode, Arc<Owner>> {
     let mut found = HashMap::new();
     for pid in process_ids() {
         let mut owner = None;
@@ -66,7 +70,7 @@ pub fn socket_owners(owners: &mut Owners) -> HashMap<Inode, Arc<Owner>> {
             let inode = target.to_str().and_then(|target| target.strip_circumfix("socket:[", ']'));
             let inode = inode.and_then(|inode| inode.parse::<Inode>().ok());
             if let Some(inode) = inode {
-                owner = owner.or_else(|| owners.find(pid, process, arguments, containers::name));
+                owner = owner.or_else(|| identify(pid));
                 found.extend(owner.clone().map(|owner| (inode, owner)));
             }
         }

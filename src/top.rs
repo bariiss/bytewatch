@@ -69,7 +69,7 @@ fn read_keys(events: &Sender<Event>) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Key {
+pub(crate) enum Key {
     Up,
     Down,
     PageUp,
@@ -81,7 +81,7 @@ enum Key {
 }
 
 /// Terminals send special keys as a few bytes that start with Escape.
-fn keys(mut bytes: &[u8]) -> Vec<Key> {
+pub(crate) fn keys(mut bytes: &[u8]) -> Vec<Key> {
     let mut keys = Vec::new();
     while let Some((first, rest)) = bytes.split_first() {
         bytes = rest;
@@ -488,7 +488,7 @@ fn chart(series: &Series, value: fn(&Sample) -> f64, width: usize, height: usize
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Style {
+pub(crate) enum Style {
     Plain,
     Bold,
     Dim,
@@ -513,10 +513,10 @@ impl Style {
     }
 }
 
-type Line = Vec<(Style, String)>;
+pub(crate) type Line = Vec<(Style, String)>;
 
 /// Draws over the last frame instead of clearing it first, which would flicker.
-fn paint(lines: &[Line], (_, height): (usize, usize), colors: bool) -> String {
+pub(crate) fn paint(lines: &[Line], (_, height): (usize, usize), colors: bool) -> String {
     // The first and last code make newer terminals show everything at once.
     let mut out = String::from("\x1b[?2026h\x1b[H");
     for (at, line) in lines.iter().take(height).enumerate() {
@@ -554,7 +554,7 @@ fn cells_of(c: char) -> usize {
 }
 
 /// Shortens a text to at most `width` columns.
-fn cut(text: &str, width: usize) -> String {
+pub(crate) fn cut(text: &str, width: usize) -> String {
     if cells(text) <= width {
         return text.to_owned();
     }
@@ -568,7 +568,7 @@ fn cut(text: &str, width: usize) -> String {
 }
 
 /// Exactly `width` columns.
-fn pad(text: &str, width: usize) -> String {
+pub(crate) fn pad(text: &str, width: usize) -> String {
     let mut text = cut(text, width);
     text.extend(std::iter::repeat_n(' ', width.saturating_sub(cells(&text))));
     text

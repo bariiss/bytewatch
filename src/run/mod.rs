@@ -9,7 +9,7 @@ use crate::json::quoted;
 use crate::model::{Quality, Reading, Traffic};
 use crate::platform;
 use crate::units::PLAIN;
-use compare::Before;
+use compare::{Before, Destination};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -29,20 +29,39 @@ const LIMIT_NOT_CHECKED: i32 = 4;
 struct Options {
     max_download: Option<u64>,
     max_upload: Option<u64>,
+    max_download_increase: Option<u32>,
+    max_upload_increase: Option<u32>,
+    new_destinations: bool,
     json: Option<PathBuf>,
     markdown: Option<PathBuf>,
     compare: Option<PathBuf>,
 }
 
-impl Options {
+/// Shared by stderr, the JSON file, the Markdown report and the exit status.
+struct Check<'a> {
+    options: &'a Options,
+    before: Option<&'a Before>,
+    exceeded: Vec<(&'static str, String)>,
+    unchecked: bool,
+    destinations: Option<Vec<Destination>>,
+}
+
+impl Check<'_> {
     /// Exit code for a command that worked.
-    fn verdict(&self, used: &Used) -> i32 {
-        let has_limit = self.max_download.is_some() || self.max_upload.is_some();
-        match (self.exceeded(used.total).is_empty(), used.complete) {
-            (false, _) => OVER_LIMIT,
-            (true, false) if has_limit => LIMIT_NOT_CHECKED,
-            _ => 0,
+    fn verdict(&self) -> i32 {
+        if !self.exceeded.is_empty() {
+            OVER_LIMIT
+        } else if self.unchecked {
+            LIMIT_NOT_CHECKED
+        } else {
+            0
         }
+    }
+}
+
+impl Options {
+    fn relative(&self) -> bool {
+        self.max_download_increase.is_some() || self.max_upload_increase.is_some()
     }
 
     /// Splits the arguments into our options and the command.
@@ -57,11 +76,23 @@ impl Options {
             if text == "--" {
                 break;
             }
+            if text == "--new-destinations" {
+                options.new_destinations = true;
+                continue;
+            }
             let (name, value) = match text.split_once('=') {
                 Some((name, value)) => (name, Some(OsString::from(value))),
                 None => (&*text, None),
             };
-            let known = ["--max-download", "--max-upload", "--json", "--markdown", "--compare"];
+            let known = [
+                "--max-download",
+                "--max-upload",
+                "--max-download-increase",
+                "--max-upload-increase",
+                "--json",
+                "--markdown",
+                "--compare",
+            ];
             if !known.contains(&name) {
                 return Err(format!("unknown option '{name}' for 'run'"));
             }
@@ -76,10 +107,15 @@ impl Options {
             match name {
                 "--max-download" => options.max_download = Some(size(name, &value)?),
                 "--max-upload" => options.max_upload = Some(size(name, &value)?),
+                "--max-download-increase" => options.max_download_increase = Some(percent(name, &value)?),
+                "--max-upload-increase" => options.max_upload_increase = Some(percent(name, &value)?),
                 "--json" => options.json = Some(value.into()),
                 "--markdown" => options.markdown = Some(value.into()),
                 _ => options.compare = Some(value.into()),
             }
+        }
+        if options.compare.is_none() && (options.relative() || options.new_destinations) {
+            return Err("percentage limits and '--new-destinations' require '--compare FILE'".into());
         }
         if rest.is_empty() {
             return Err("'run' needs a command, for example: bytewatch run -- npm install".into());
@@ -87,16 +123,55 @@ impl Options {
         Ok((options, rest))
     }
 
-    /// One sentence for each limit that was exceeded.
-    fn exceeded(&self, used: Traffic) -> Vec<(&'static str, String)> {
-        let limits = [("download", self.max_download, used.rx), ("upload", self.max_upload, used.tx)];
-        let over = limits.into_iter().filter_map(|(what, limit, used)| {
-            let limit = limit.filter(|limit| used > *limit)?;
-            let (used, limit) = (PLAIN.bytes(used as f64), PLAIN.bytes(limit as f64));
-            Some((what, format!("the {what} of {used} is over the limit of {limit}")))
-        });
-        over.collect()
+    fn check<'a>(&'a self, used: &Used, before: Option<&'a Before>) -> Check<'a> {
+        let baseline = before.filter(|old| old.complete);
+        let mut exceeded = Vec::new();
+        let limits = [
+            (
+                "download",
+                self.max_download,
+                self.max_download_increase,
+                used.total.rx,
+                baseline.map(|b| b.total.rx),
+            ),
+            (
+                "upload",
+                self.max_upload,
+                self.max_upload_increase,
+                used.total.tx,
+                baseline.map(|b| b.total.tx),
+            ),
+        ];
+        for (what, limit, increase, now, old) in limits {
+            if let Some(limit) = limit.filter(|limit| now > *limit) {
+                let (amount, limit) = (PLAIN.bytes(now as f64), PLAIN.bytes(limit as f64));
+                exceeded.push((what, format!("the {what} of {amount} is over the limit of {limit}")));
+            }
+            if let (Some(percent), Some(old)) = (increase, old)
+                && u128::from(now) * 100 > u128::from(old) * (100 + u128::from(percent))
+            {
+                let key = if what == "download" { "download_increase" } else { "upload_increase" };
+                exceeded.push((
+                    key,
+                    format!("the {what} of {now} bytes exceeds the baseline of {old} bytes plus {percent}%"),
+                ));
+            }
+        }
+        let absolute = self.max_download.is_some() || self.max_upload.is_some();
+        let unchecked =
+            (absolute && !used.complete) || (self.relative() && (!used.complete || baseline.is_none()));
+        let destinations =
+            baseline.filter(|_| self.new_destinations && used.complete).map(|old| old.destinations(used));
+        Check { options: self, before, exceeded, unchecked, destinations }
     }
+}
+
+fn percent(name: &str, value: &OsStr) -> Result<u32, String> {
+    let text = value.to_string_lossy();
+    text.strip_suffix('%')
+        .filter(|digits| digits.bytes().all(|digit| digit.is_ascii_digit()))
+        .and_then(|digits| digits.parse().ok())
+        .ok_or_else(|| format!("'{name}' needs a whole percentage such as 10%, not '{text}'"))
 }
 
 fn size(name: &str, value: &OsStr) -> Result<u64, String> {
@@ -153,26 +228,22 @@ pub fn run(arguments: &[OsString]) -> i32 {
     match status {
         Ok(status) => {
             let name = program.to_string_lossy();
+            let check = options.check(&used, before.as_ref());
             eprint!("\n{}", used.report(&name, elapsed));
             if let (Some(before), Some(path)) = (&before, &options.compare) {
-                eprint!("{}", before.report(&used, path));
+                eprint!("{}", before.report(&used, path, &check));
             }
-            let exceeded: Vec<_> =
-                options.exceeded(used.total).into_iter().map(|(_, message)| message).collect();
-            for message in &exceeded {
+            for (_, message) in &check.exceeded {
                 eprintln!("bytewatch: {message}");
             }
             let code = exit_code(status);
-            let mut failed = options.verdict(&used);
-            if failed == LIMIT_NOT_CHECKED {
-                eprintln!(
-                    "bytewatch: the limit was not checked, because part of the traffic was not visible"
-                );
+            let mut failed = check.verdict();
+            if check.unchecked {
+                eprintln!("bytewatch: incomplete measurement, so not all limits could be checked");
             }
-            let json = options.json.as_ref().map(|path| (path, used.json(&name, code, elapsed, &options)));
+            let json = options.json.as_ref().map(|path| (path, used.json(&name, code, elapsed, &check)));
             let markdown = options.markdown.as_ref();
-            let markdown =
-                markdown.map(|path| (path, compare::markdown(&used, before.as_ref(), elapsed, &exceeded)));
+            let markdown = markdown.map(|path| (path, compare::markdown(&used, &check, elapsed)));
             for (path, text) in json.into_iter().chain(markdown) {
                 if let Err(error) = std::fs::write(path, text) {
                     eprintln!("bytewatch: cannot write {}: {error}", path.display());
@@ -284,7 +355,13 @@ impl Used {
             self.quality += usage.quality;
             *self.programs.entry(usage.owner.app.name.clone()).or_default() += usage.traffic;
             if let Some(remote) = usage.remote {
-                *self.networks.entry(geo::describe(remote.address)).or_default() += usage.traffic;
+                let mut network = geo::describe(remote.address);
+                // The geography lookup falls back to a raw IP. Keep it out
+                // of CI logs, cached baselines and public reports.
+                if network.parse::<IpAddr>().is_ok() {
+                    network = "Unknown network".into();
+                }
+                *self.networks.entry(network).or_default() += usage.traffic;
                 *self.addresses.entry(remote.address).or_default() += usage.traffic;
             }
         }
@@ -311,11 +388,11 @@ impl Used {
 
     /// For scripts. The arguments of the command are left out, because they can
     /// contain passwords.
-    fn json(&self, program: &str, code: i32, elapsed: Duration, options: &Options) -> String {
+    fn json(&self, program: &str, code: i32, elapsed: Duration, check: &Check<'_>) -> String {
+        let options = check.options;
         let number = |value: Option<f64>| value.map_or("null".into(), |value| format!("{value:.6}"));
         let bytes = |value: Option<u64>| value.map_or("null".into(), |value| value.to_string());
-        let exceeded: Vec<_> =
-            options.exceeded(self.total).iter().map(|(what, _)| format!("\"{what}\"")).collect();
+        let exceeded: Vec<_> = check.exceeded.iter().map(|(what, _)| format!("\"{what}\"")).collect();
         let mut fields = vec![
             ("program", quoted(program)),
             ("exit_code", code.to_string()),
@@ -329,6 +406,22 @@ impl Used {
             ("max_upload_bytes", bytes(options.max_upload)),
             ("exceeded", format!("[{}]", exceeded.join(", "))),
         ];
+        if options.relative() {
+            fields.extend([
+                ("max_download_increase_percent", bytes(options.max_download_increase.map(u64::from))),
+                ("max_upload_increase_percent", bytes(options.max_upload_increase.map(u64::from))),
+                ("baseline_download_bytes", bytes(check.before.map(|b| b.total.rx))),
+                ("baseline_upload_bytes", bytes(check.before.map(|b| b.total.tx))),
+                ("limits_checked", (!check.unchecked).to_string()),
+            ]);
+        }
+        if options.new_destinations {
+            let new = check.destinations.as_ref().map_or("null".to_owned(), |rows| {
+                let items: Vec<_> = rows.iter().map(Destination::json).collect();
+                format!("[{}]", items.join(", "))
+            });
+            fields.push(("new_destinations", new));
+        }
         for (title, rows) in self.groups() {
             let rows: Vec<_> = rows
                 .iter()
@@ -434,8 +527,9 @@ mod tests {
     #[test]
     fn limits_apply_to_each_direction() {
         let options = parse("--max-download=1kb --max-upload=1kb x").unwrap().0;
-        assert!(options.exceeded(Traffic { rx: 1000, tx: 1000 }).is_empty());
-        let over = options.exceeded(Traffic { rx: 2000, tx: 5 });
+        let check = |rx, tx| options.check(&Used { total: Traffic { rx, tx }, ..Used::default() }, None);
+        assert!(check(1000, 1000).exceeded.is_empty());
+        let over = check(2000, 5).exceeded;
         assert_eq!(over, [("download", "the download of 2.00 KB is over the limit of 1.00 KB".into())]);
     }
 
@@ -466,7 +560,7 @@ mod tests {
         assert!(report.contains("\nSites\n  one.example "), "{report}");
 
         let options = Options { max_download: Some(10), ..Options::default() };
-        let json = used.json("a \"b\"\n", 0, Duration::from_millis(2_340), &options);
+        let json = used.json("a \"b\"\n", 0, Duration::from_millis(2_340), &options.check(&used, None));
         for part in [
             r#""program": "a \"b\"\u000a","#,
             r#""seconds": 2.340,"#,
@@ -482,9 +576,29 @@ mod tests {
     fn unseen_traffic_does_not_pass_a_limit() {
         let limited = Options { max_download: Some(1000), ..Options::default() };
         let used = |rx, complete| Used { total: Traffic { rx, tx: 0 }, complete, ..Used::default() };
-        assert_eq!(limited.verdict(&used(1000, true)), 0);
-        assert_eq!(limited.verdict(&used(1001, false)), OVER_LIMIT);
-        assert_eq!(limited.verdict(&used(0, false)), LIMIT_NOT_CHECKED);
-        assert_eq!(Options::default().verdict(&used(0, false)), 0);
+        assert_eq!(limited.check(&used(1000, true), None).verdict(), 0);
+        assert_eq!(limited.check(&used(1001, false), None).verdict(), OVER_LIMIT);
+        assert_eq!(limited.check(&used(0, false), None).verdict(), LIMIT_NOT_CHECKED);
+        assert_eq!(Options::default().check(&used(0, false), None).verdict(), 0);
+    }
+
+    #[test]
+    fn relative_options_need_a_baseline_and_a_whole_percent() {
+        for bad in [
+            "--max-download-increase 5% x",
+            "--max-upload-increase=10% x",
+            "--new-destinations x",
+            "--compare a --max-upload-increase 5 x",
+            "--compare a --max-download-increase=1.2% x",
+            "--compare a --max-download-increase=-2% x",
+            "--compare a --new-destinations=true x",
+            "--compare a --max-download-increase=4294967296% x",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let (options, words) = parse("--compare a --max-download-increase=10% --max-upload-increase 0% --new-destinations -- cmd --compare").unwrap();
+        assert_eq!((options.max_download_increase, options.max_upload_increase), (Some(10), Some(0)));
+        assert!(options.new_destinations);
+        assert_eq!(words, 2);
     }
 }

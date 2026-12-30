@@ -352,6 +352,7 @@ pub struct Reading {
 /// One point of a chart.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Sample {
+    pub gap: bool,
     pub rate: Rate,
     /// Latency in seconds. `None` when no TCP connection was active.
     pub latency: Option<f64>,
@@ -396,7 +397,12 @@ impl Series {
         {
             self.recorded -= oldest.seconds;
         }
-        self.history.push_back(Sample { rate: self.rate, latency: delta.quality.latency(), seconds });
+        self.history.push_back(Sample {
+            rate: self.rate,
+            latency: delta.quality.latency(),
+            seconds,
+            gap: false,
+        });
         self.recorded += seconds;
         self.taken += 1;
     }
@@ -432,6 +438,49 @@ impl Series {
         (sum, age)
     }
 
+    /// Intersect samples with a range of ages, in seconds. A partial sample
+    /// contributes in proportion to the duration of the overlap.
+    fn interval(&self, from: f64, until: f64) -> impl Iterator<Item = Sample> + '_ {
+        let mut age = 0.;
+        self.history
+            .iter()
+            .rev()
+            .map_while(move |sample| {
+                if age >= until {
+                    return None;
+                }
+                let start = age;
+                age += sample.seconds;
+                Some(Sample { seconds: age.min(until) - start.max(from), ..*sample })
+            })
+            .filter(|sample| sample.seconds > 0.)
+    }
+
+    pub(crate) fn rate_during(&self, from: f64, seconds: f64) -> Rate {
+        let mut rate = Rate::default();
+        for sample in self.interval(from, from + seconds) {
+            let fraction = sample.seconds / seconds;
+            rate.rx += sample.rate.rx * fraction;
+            rate.tx += sample.rate.tx * fraction;
+        }
+        rate
+    }
+
+    fn crop(&mut self, from: f64, until: f64, duration: f64) {
+        let mut history = VecDeque::new();
+        let (mut rx, mut tx) = (0., 0.);
+        for sample in self.interval(from, until) {
+            history.push_front(sample);
+            rx += sample.rate.rx * sample.seconds;
+            tx += sample.rate.tx * sample.seconds;
+        }
+        self.history = history;
+        self.recorded = self.history.iter().map(|s| s.seconds).sum();
+        self.taken = self.history.len();
+        self.total = Traffic { rx: rx.round() as u64, tx: tx.round() as u64 };
+        self.rate = Rate { rx: rx / duration, tx: tx / duration };
+    }
+
     /// The highest speed in each direction, as long as the history reaches.
     pub fn peak(&self) -> Rate {
         self.history.iter().fold(Rate::default(), |peak, sample| Rate {
@@ -460,6 +509,7 @@ impl Series {
             .into_iter()
             .chain(rest.chunks(size))
             .filter(|group| !group.is_empty())
+            .flat_map(|group| group.chunk_by(|a, b| a.gap == b.gap))
             .map(|group| {
                 let point = (age, average(group));
                 age += point.1.seconds;
@@ -478,6 +528,7 @@ fn average(group: &[Sample]) -> Sample {
         (seconds > 0.0).then_some(sum / seconds)
     };
     Sample {
+        gap: group[0].gap,
         rate: Rate {
             rx: mean(|sample| Some(sample.rate.rx)).unwrap_or(0.0),
             tx: mean(|sample| Some(sample.rate.tx)).unwrap_or(0.0),
@@ -510,6 +561,8 @@ impl Sites {
 /// Traffic with one remote address.
 #[derive(Clone, Debug, Default)]
 pub struct Connection {
+    /// One bit for each of the last 60 seconds, newest at the right.
+    pub activity: u64,
     pub rate: Rate,
     pub total: Traffic,
     pub quality: Quality,
@@ -528,6 +581,7 @@ pub struct Connection {
 impl Connection {
     /// Adds the traffic of another program with the same address.
     fn absorb(&mut self, other: &Self) {
+        self.activity |= other.activity;
         self.rate += other.rate;
         self.total += other.total;
         self.quality += other.quality;
@@ -566,10 +620,12 @@ impl AppTraffic {
         deltas: HashMap<Option<Remote>, Delta>,
         sites: &Sites,
         seconds: f64,
+        ticks: u32,
         strain: &mut Strain,
     ) {
         let mut sum = Delta::default();
         for connection in self.connections.values_mut() {
+            connection.activity = connection.activity.checked_shl(ticks).unwrap_or(0);
             connection.rate = Rate::default();
             connection.idle += 1;
         }
@@ -577,6 +633,7 @@ impl AppTraffic {
             sum += delta;
             if !delta.traffic.is_zero() {
                 let connection = self.connections.entry(remote).or_default();
+                connection.activity |= 1;
                 connection.rate = delta.traffic.per(seconds);
                 connection.total += delta.traffic;
                 connection.quality.advance(delta.quality);
@@ -755,8 +812,46 @@ pub struct Model {
 }
 
 impl Model {
+    /// Only for a frozen traffic chart. Leave this mode before opening
+    /// connections and destinations, which have session counters only.
+    pub(crate) fn zoom(&mut self, from: f64, until: f64) -> Option<f64> {
+        let until = until.min(self.overall.recorded);
+        let duration: f64 = self.overall.interval(from, until).filter(|s| !s.gap).map(|s| s.seconds).sum();
+        if duration <= 0. {
+            return None;
+        }
+        self.overall.crop(from, until, duration);
+        self.apps.retain(|_, app| {
+            app.series.crop(from, until, duration);
+            !app.series.total.is_zero()
+        });
+        Some(until - from)
+    }
+
+    pub(crate) fn gap(&mut self, seconds: f64) {
+        if seconds <= 0. {
+            return;
+        }
+        let seconds = seconds.min(LONGEST_SPAN + 1.);
+        for series in std::iter::once(&mut self.overall).chain(self.apps.values_mut().map(|a| &mut a.series))
+        {
+            series.history.push_back(Sample { gap: true, seconds, ..Sample::default() });
+            series.taken += 1;
+            series.recorded += seconds;
+        }
+        self.diagnosis = Diagnosis::default();
+        self.calls = Calls::default();
+        for app in self.apps.values_mut() {
+            // Do not suggest continuity for connections across a lost session.
+            for connection in app.connections.values_mut() {
+                connection.activity = 0;
+            }
+        }
+    }
+
     pub fn apply(&mut self, reading: Reading, seconds: f64) {
         let seconds = seconds.max(0.001);
+        let ticks = ((self.measured + seconds).floor() - self.measured.floor()) as u32;
         self.measured += seconds;
         let mut deltas: HashMap<AppId, HashMap<Option<Remote>, Delta>> = HashMap::new();
         let mut paths: HashMap<AppId, Vec<String>> = HashMap::new();
@@ -808,13 +903,13 @@ impl Model {
         let mut strain = Strain::new(quality.sent, quality.resent);
         for (id, app) in &mut self.apps {
             app.add_paths(paths.remove(id).unwrap_or_default());
-            app.push(deltas.remove(id).unwrap_or_default(), &self.sites, seconds, &mut strain);
+            app.push(deltas.remove(id).unwrap_or_default(), &self.sites, seconds, ticks, &mut strain);
         }
         for (id, delta) in deltas {
             if delta.values().any(|delta| !delta.traffic.is_zero()) {
                 let mut app = AppTraffic::default();
                 app.add_paths(paths.remove(&id).unwrap_or_default());
-                app.push(delta, &self.sites, seconds, &mut strain);
+                app.push(delta, &self.sites, seconds, ticks, &mut strain);
                 self.apps.insert(id, app);
             }
         }
@@ -1160,6 +1255,21 @@ mod tests {
         let burst = (0..900).map(|i| visit(i, 80, t(1, 0))).collect();
         m.apply(Reading { total: t(900, 0), apps: burst, complete: true, ..Reading::default() }, 1.0);
         assert!(m.apps[&"curl".into()].connections.len() >= 900);
+    }
+
+    #[test]
+    fn zoom_uses_elapsed_time_and_excludes_missing_intervals() {
+        let mut model = Model::default();
+        let reading = |rx| Reading { total: Traffic { rx, tx: 0 }, ..Reading::default() };
+        model.apply(reading(200), 2.);
+        model.gap(3.);
+        model.apply(reading(600), 3.);
+        assert_eq!(model.overall.rate_during(2., 5.).rx, 60.);
+        assert_eq!(model.zoom(3., 6.), None);
+        assert_eq!(model.zoom(2., 7.), Some(5.));
+        assert_eq!(model.overall.total.rx, 300);
+        assert_eq!(model.overall.rate.rx, 150.);
+        assert!(model.overall.recent(5., 1).iter().any(|(_, s)| s.gap));
     }
 
     #[test]

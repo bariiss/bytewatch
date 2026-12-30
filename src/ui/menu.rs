@@ -5,6 +5,10 @@ use super::view::Frame;
 use crate::gfx::{Align, Canvas, Rect};
 
 pub enum Command {
+    Pin(String),
+    View(super::View),
+    Action(super::page::Action),
+    Settings,
     /// The same as a click on the row.
     Open(Target),
     Copy(String),

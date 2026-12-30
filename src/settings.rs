@@ -51,6 +51,9 @@ pub struct Settings {
     pub interval: u32,
     /// One of `SPANS`.
     pub span: u32,
+    pub history_days: u8,
+    pub active_only: bool,
+    pub pinned: std::collections::BTreeSet<String>,
     /// Speeds in bits per second.
     pub bits: bool,
     /// Whether to ask the DNS server for the names of addresses.
@@ -77,6 +80,9 @@ impl Default for Settings {
             menu_bar_speeds: true,
             interval: 1000,
             span: 2,
+            history_days: 0,
+            active_only: false,
+            pinned: Default::default(),
             bits: false,
             site_names: false,
             limit: None,
@@ -107,6 +113,14 @@ impl Settings {
                 "menu_bar_speeds" => this.menu_bar_speeds = value != "no",
                 "interval_ms" => this.interval = one_of(&INTERVALS, value, this.interval),
                 "chart_minutes" => this.span = one_of(&SPANS, value, this.span),
+                "history_days" => {
+                    this.history_days = value.parse().ok().filter(|d| matches!(d, 1 | 7 | 30)).unwrap_or(0)
+                }
+                "active_only" => this.active_only = value == "yes",
+                "pin" if !value.is_empty() => {
+                    this.pinned.insert(value.to_owned());
+                }
+                "alert_behavior" => this.alerts.behavior = value == "yes",
                 "bits_per_second" => this.bits = value == "yes",
                 "look_up_site_names" => this.site_names = value == "yes",
                 "limit_bytes" => limit.bytes = value.parse().unwrap_or(0),
@@ -154,6 +168,9 @@ impl Settings {
         add("menu_bar_speeds", yes(self.menu_bar_speeds));
         add("interval_ms", &self.interval.to_string());
         add("chart_minutes", &self.span.to_string());
+        add("history_days", &self.history_days.to_string());
+        add("active_only", yes(self.active_only));
+        add("alert_behavior", yes(self.alerts.behavior));
         add("bits_per_second", yes(self.bits));
         add("look_up_site_names", yes(self.site_names));
         if let Some(limit) = self.limit {
@@ -167,6 +184,9 @@ impl Settings {
             add("alert_heavy_use", &bytes.to_string());
         }
         let one_line = |app: &str| app.chars().filter(|c| !c.is_control()).collect::<String>();
+        for app in &self.pinned {
+            add("pin", &one_line(app));
+        }
         for (app, bytes) in &self.alerts.app_limits {
             add("app_limit", &format!("{bytes} {}", one_line(app)));
         }
@@ -250,11 +270,15 @@ mod tests {
             menu_bar_speeds: false,
             interval: 5000,
             span: 10,
+            history_days: 7,
+            active_only: true,
+            pinned: ["Some = App".into()].into(),
             bits: true,
             site_names: true,
             limit: Some(Limit { bytes: 5_000_000_000, renewal: Renewal::Monthly(31), metered_only: true }),
             alerts: Rules {
                 new_apps: true,
+                behavior: true,
                 long_uploads: true,
                 heavy_use: Some(HEAVY_USE[1]),
                 app_limits: [("Some = App".to_owned(), 5), ("b".to_owned(), 6)].into(),
