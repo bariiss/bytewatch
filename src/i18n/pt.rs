@@ -10,7 +10,7 @@ pub const TEXTS: Texts = Texts {
     app: "App",
     download: "Download",
     upload: "Upload",
-    session_total: "Total da sessão",
+    session_total: "Total",
     latency: "Latência",
     varies_by: "Variação",
     sent_again: "Reenviado",

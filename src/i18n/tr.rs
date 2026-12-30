@@ -10,7 +10,7 @@ pub const TEXTS: Texts = Texts {
     app: "Uygulama",
     download: "İndirme",
     upload: "Yükleme",
-    session_total: "Oturum toplamı",
+    session_total: "Toplam",
     latency: "Gecikme",
     varies_by: "Değişkenlik",
     sent_again: "Yeniden gönd.",
