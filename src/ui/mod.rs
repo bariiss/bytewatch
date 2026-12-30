@@ -190,6 +190,8 @@ pub enum Response {
     /// The user pressed a place that moves the window. Draw it again too.
     MoveWindow,
     Redraw,
+    /// Resize from the bottom edge, keeping the top and width fixed.
+    ResizeSmall,
     /// The user pressed the notice button (see `Notice::action`).
     RequestAccess,
     /// The user wants to see `WEBSITE`.
@@ -250,6 +252,9 @@ enum Link {
 /// The settings while they are open.
 #[derive(Debug, Default)]
 struct OpenPage {
+    /// Stable control indices even if another program starts during a click.
+    small_choices: Vec<String>,
+    return_small: bool,
     ip: [IpCheck; 2],
     days: Option<u8>,
     report: Option<Action>,
@@ -305,6 +310,8 @@ pub struct App {
     history: History,
     last_sample: Option<(Moment, std::time::Instant)>,
     drag: Option<f64>,
+    /// Distance of the initial press from the lower edge, in logical points.
+    small_drag: Option<f32>,
     /// Age of the right edge and width of the zoomed chart.
     range: Option<(f64, f64)>,
     /// Seconds since the used data was stored.
@@ -378,11 +385,16 @@ impl App {
             if languages.contains(&system_language) { system_language } else { Language::English };
         let settings_file = settings_file(&host);
         let mut stored_settings = host.folder.load(settings_file);
-        if stored_settings.is_empty() {
+        let fallback = stored_settings.is_empty();
+        if fallback {
             stored_settings = host.folder.load(Folder::SETTINGS);
         }
         let mut settings = Settings::read(&stored_settings);
         if host.remote.is_some() {
+            if fallback {
+                settings.small_apps.clear();
+                settings.small_custom = false;
+            }
             settings.history_days = 0;
             // The window about this computer takes care of these.
             (settings.limit, settings.alerts) = (None, Rules::default());
@@ -417,6 +429,7 @@ impl App {
             history,
             last_sample: None,
             drag: None,
+            small_drag: None,
             range: None,
             unsaved: 0.0,
             lookup: None,
@@ -660,7 +673,7 @@ impl App {
     /// Size of the small window in logical points.
     pub fn small_size(&self) -> (f32, f32) {
         let zoom = self.settings.text_size as f32 / 100.0;
-        (small::SIZE.0 * zoom, small::SIZE.1 * zoom)
+        (small::WIDTH * zoom, small::height(self.settings.small_rows) * zoom)
     }
 
     /// Chooses the kind of window. The system has to follow.
@@ -672,6 +685,7 @@ impl App {
         self.finish_editing();
         self.finish_typed_limit();
         self.settings.small_window = small;
+        self.small_drag = None;
         if small {
             self.leave_range();
             self.frozen = None; // There is nothing to continue with.
@@ -776,6 +790,9 @@ impl App {
     }
 
     pub fn handle(&mut self, event: Event) -> Response {
+        if matches!(event, Event::Release(_)) && self.small_drag.take().is_some() {
+            return self.change_settings();
+        }
         if let Event::Release(x) = event {
             let Some(start) = self.drag.take() else { return Response::Nothing };
             let end = self.chart_age(x / self.zoom);
@@ -1137,11 +1154,27 @@ impl App {
         (self.scroll, self.cursor, self.menu) = (0.0, None, None);
     }
 
-    /// Everything but the button moves the small window.
+    /// The body moves the window. Only the bottom strip changes the row count.
     fn handle_small(&mut self, event: Event) -> Response {
         match event {
-            Event::PointerMoved(x, y) => self.pointer = Some((x, y)),
+            Event::PointerMoved(x, y) => {
+                self.pointer = Some((x, y));
+                if let Some(offset) = self.small_drag {
+                    let rows = small::rows(y + offset);
+                    if rows != self.settings.small_rows {
+                        self.settings.small_rows = rows;
+                        return Response::ResizeSmall;
+                    }
+                }
+            }
             Event::PointerLeft => self.pointer = None,
+            Event::Click(x, y) if small::grip(self.size.1).contains((x, y)) => {
+                self.small_drag = Some(self.size.1 - y);
+                return Response::ResizeSmall;
+            }
+            Event::Click(x, y) if small::settings_button().contains((x, y)) => {
+                return self.act(Action::SmallOptions);
+            }
             Event::Click(x, y) if small::expand_button().contains((x, y)) => return self.show_small(false),
             Event::Click(..) => return Response::MoveWindow,
             Event::Key(Key::Small | Key::Enter) => return self.show_small(false),
@@ -1523,6 +1556,9 @@ impl App {
             Event::Click(x, y) => return self.click_page((x, y)),
             Event::Key(Key::Enter) => return self.finish_editing(),
             Event::Key(Key::Escape) => {
+                if self.page.as_ref().is_some_and(|page| page.return_small) {
+                    return self.show_small(true);
+                }
                 let open = self.page.take().filter(|open| open.editing.is_some());
                 self.page = open.map(|open| OpenPage { editing: None, ..open });
             }
@@ -1566,6 +1602,9 @@ impl App {
         // Clicking somewhere else is the same as pressing Enter.
         let finished = self.finish_editing();
         if done {
+            if self.page.as_ref().is_some_and(|page| page.return_small) {
+                return self.show_small(true);
+            }
             self.page = None;
             return Response::Redraw.max(finished);
         }
@@ -1604,6 +1643,35 @@ impl App {
     fn act(&mut self, action: Action) -> Response {
         let settings = &mut self.settings;
         match action {
+            Action::SmallOptions => {
+                let return_small = settings.small_window;
+                let mut choices = settings.small_apps.clone();
+                let seen: BTreeSet<_> = self.live.apps.keys().map(|id| &id.name).collect();
+                choices.extend(seen.into_iter().filter(|name| !settings.small_apps.contains(name)).cloned());
+                let response = self.show_settings();
+                self.page = Some(OpenPage {
+                    report: Some(action),
+                    small_choices: choices,
+                    return_small,
+                    ..OpenPage::default()
+                });
+                return response.max(Response::Redraw);
+            }
+            Action::SmallRows(rows) => settings.small_rows = rows.clamp(1, crate::settings::MAX_SMALL_ROWS),
+            Action::SmallCustom(custom) => settings.small_custom = custom,
+            Action::SmallApp(index) => {
+                let Some(name) = self.page.as_ref().and_then(|page| page.small_choices.get(index)) else {
+                    return Response::Nothing;
+                };
+                let apps = &mut settings.small_apps;
+                if let Some(index) = apps.iter().position(|app| app == name) {
+                    apps.remove(index);
+                } else if apps.len() < usize::from(crate::settings::MAX_SMALL_ROWS) {
+                    apps.push(name.clone());
+                    settings.small_rows = settings.small_rows.max(apps.len() as u8);
+                }
+                settings.small_custom = !apps.is_empty();
+            }
             Action::PublicIp | Action::CheckIp | Action::CopyIp(_) if self.host.remote.is_some() => {
                 return Response::Nothing;
             }
@@ -1828,7 +1896,7 @@ impl App {
         // Larger text needs a larger window; everything has to stay reachable.
         let room = (size.0 / MIN_SIZE.0).min(size.1 / MIN_SIZE.1);
         self.zoom = if self.is_small() {
-            (size.0 / small::SIZE.0).min(size.1 / small::SIZE.1).max(0.1)
+            (size.0 / small::WIDTH).max(0.1)
         } else {
             (self.settings.text_size as f32 / 100.0).min(room).max(1.0)
         };
@@ -1881,7 +1949,7 @@ impl App {
             newer,
         };
         if self.settings.small_window {
-            frame.small(model);
+            frame.small(model, &self.settings, size.1, self.small_drag.is_some());
             self.links.clear();
             return &self.canvas.pixels;
         }
@@ -1890,6 +1958,7 @@ impl App {
                 Some(Action::Events) => texts.events,
                 Some(Action::History) => texts.history,
                 Some(Action::PublicIp) => texts.my_ip,
+                Some(Action::SmallOptions) => texts.small_window,
                 _ => texts.settings,
             };
             frame.page_toolbar(title, texts.done);
@@ -3147,6 +3216,65 @@ mod tests {
         let area = link(&mut app, &Link::App("sync".into()));
         click(&mut app, area);
         assert_eq!(app.selected, Some("sync".into()));
+    }
+
+    #[test]
+    fn dragging_the_lower_edge_changes_only_height_and_remembers_it() {
+        let mut app = app(&["a", "b", "c", "d"]);
+        app.show_small(true);
+        app.render(580, 308, 2., true);
+        assert_eq!(app.small_size(), (290., 154.));
+        assert_eq!(app.handle(Event::Click(145., 149.)), Response::ResizeSmall);
+        // Moving horizontally, including off the edge, cannot change the width.
+        app.handle(Event::PointerMoved(720., 149.));
+        assert_eq!(app.small_size(), (290., 154.));
+        app.handle(Event::PointerLeft);
+        assert_eq!(app.handle(Event::PointerMoved(-15., 215.)), Response::ResizeSmall);
+        assert_eq!(app.small_size(), (290., 220.));
+        app.render(580, 440, 2., true);
+        app.handle(Event::PointerMoved(25., 5000.));
+        assert_eq!(app.small_size(), (290., 528.));
+        app.handle(Event::PointerMoved(25., -5.));
+        assert_eq!(app.small_size(), (290., 110.));
+        assert_eq!(app.handle(Event::Release(20.)), Response::SettingsChanged);
+        app.handle(Event::PointerMoved(125., 105.));
+        assert_eq!(Settings::read(&app.settings.write()).small_rows, 1);
+        app.show_small(false);
+        app.show_small(true);
+        assert_eq!(app.small_size(), (290., 110.));
+    }
+
+    #[test]
+    fn small_window_gear_selects_apps_in_order_and_returns_to_the_same_window() {
+        let mut app = app(&["browser", "mail", "terminal"]);
+        app.show_small(true);
+        app.render(290, 154, 1., true);
+        assert_eq!(click(&mut app, small::settings_button()), Response::SettingsChanged);
+        assert!(!app.is_small());
+        press(&mut app, Action::SmallRows(2));
+        press(&mut app, Action::SmallRows(1));
+        press(&mut app, Action::SmallApp(2));
+        measure(&mut app, "another", 100);
+        press(&mut app, Action::SmallApp(0));
+        assert_eq!(app.settings.small_apps, ["terminal", "browser"]);
+        assert!(app.settings.small_custom);
+        assert_eq!(app.settings.small_rows, 2);
+        press(&mut app, Action::SmallCustom(false));
+        assert!(!app.settings.small_custom);
+        press(&mut app, Action::SmallCustom(true));
+        let done = app.layout().done_button(app.button_width(app.texts().done));
+        assert_eq!(click(&mut app, done), Response::SettingsChanged);
+        assert!(app.is_small());
+        assert_eq!(app.small_size(), (290., 132.));
+        app.render(290, 132, 1., false);
+        app.show_settings();
+        press(&mut app, Action::SmallOptions);
+        press(&mut app, Action::SmallApp(0));
+        assert_eq!(app.settings.small_apps, ["browser"]);
+        press(&mut app, Action::SmallApp(1));
+        assert!(app.settings.small_apps.is_empty() && !app.settings.small_custom);
+        key(&mut app, Key::Escape);
+        assert!(!app.is_small());
     }
 
     #[test]

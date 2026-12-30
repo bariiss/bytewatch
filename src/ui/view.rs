@@ -1247,7 +1247,11 @@ impl Frame<'_> {
 
     /// Round button with a gear.
     fn settings_button(&mut self) {
-        let (t, button) = (self.theme, self.layout.settings_button());
+        self.gear(self.layout.settings_button());
+    }
+
+    pub fn gear(&mut self, button: Rect) {
+        let t = self.theme;
         let (x, y) = (button.x + button.w / 2.0, button.y + button.h / 2.0);
         let fill = if self.hovers(button) { t.grid } else { t.raised };
         self.canvas.circle((x, y), button.w / 2.0, fill);

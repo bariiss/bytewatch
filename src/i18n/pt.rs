@@ -4,6 +4,11 @@ use super::Texts;
 use crate::units::{Format, PLAIN};
 
 pub const TEXTS: Texts = Texts {
+    small_rows: "Linhas visíveis",
+    small_drag: "Arraste a borda inferior para ajustar a altura. Os apps aparecem na ordem de seleção.",
+    small_selected: "Escolhidos",
+    small_busiest: "Mais ativos",
+    pick_apps: "Escolher apps",
     my_ip: "Meu IP",
     public_ip: "Endereço IP público",
     check_ip: "Verificar meu IP",

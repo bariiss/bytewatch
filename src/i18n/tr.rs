@@ -4,6 +4,11 @@ use super::Texts;
 use crate::units::{Format, PLAIN};
 
 pub const TEXTS: Texts = Texts {
+    small_rows: "Görünür satır sayısı",
+    small_drag: "Yüksekliği değiştirmek için alt kenarı sürükle. Uygulamalar seçtiğin sırayla görünür.",
+    small_selected: "Seçtiklerim",
+    small_busiest: "En aktifler",
+    pick_apps: "Uygulama seç",
     my_ip: "IP adresim",
     public_ip: "Genel IP adresi",
     check_ip: "IP’mi kontrol et",

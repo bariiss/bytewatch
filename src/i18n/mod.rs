@@ -347,6 +347,11 @@ texts! {
     app_limit_reached,
 
     small_window,
+    small_rows,
+    small_drag,
+    small_selected,
+    small_busiest,
+    pick_apps,
 
     // What slows the connection down. An app, the latency before and now.
     nothing_slow,

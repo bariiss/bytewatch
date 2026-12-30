@@ -4,6 +4,11 @@ use super::Texts;
 use crate::units::PLAIN;
 
 pub const TEXTS: Texts = Texts {
+    small_rows: "দৃশ্যমান সারি",
+    small_drag: "উচ্চতা বদলাতে নিচের প্রান্ত টানুন। অ্যাপ বাছাইয়ের ক্রমে দেখাবে।",
+    small_selected: "নির্বাচিত",
+    small_busiest: "সবচেয়ে সক্রিয়",
+    pick_apps: "অ্যাপ বেছে নিন",
     my_ip: "আমার IP",
     public_ip: "পাবলিক IP ঠিকানা",
     check_ip: "IP যাচাই করুন",

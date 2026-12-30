@@ -249,9 +249,16 @@ in a virtual machine, whose traffic belongs to the program that runs it.
 
 <img src="docs/small.png" alt="The small window: speed, a chart and the three busiest apps (sample data)" width="290">
 
-The small window shows the speed, a chart and the three busiest apps, and stays on
-top of all other windows. Drag it anywhere. The arrows, `Enter` or `Cmd+T`
-(`Ctrl+T`) lead back to the full window. Bytewatch opens the way you left it.
+The small window stays on top and starts with the three busiest apps. Drag the
+bottom edge to show 1–20 rows while keeping the width fixed. Drag anywhere
+else on the body to move the window.
+
+Click the gear in the small window or go to **Settings → Small window**.
+Use **−** and **+** to change the row count. Pick apps to keep them in the
+order you select them, even while idle. Switch back to **Busiest** without
+losing your selection. **Done** returns to the small window if you came from
+there. The arrows, `Enter` or `Cmd+T` (`Ctrl+T`) lead back to the full window.
+Bytewatch remembers the height and selection.
 
 ### Search
 

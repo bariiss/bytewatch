@@ -4,6 +4,11 @@ use super::Texts;
 use crate::units::PLAIN;
 
 pub const TEXTS: Texts = Texts {
+    small_rows: "显示行数",
+    small_drag: "拖动底边调整高度。应用按选择顺序显示。",
+    small_selected: "已选择",
+    small_busiest: "最活跃",
+    pick_apps: "选择应用",
     my_ip: "我的 IP",
     public_ip: "公网 IP 地址",
     check_ip: "查询 IP",

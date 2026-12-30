@@ -4,7 +4,7 @@
 //!
 //! VIEW is one of: apps app quality app-quality search about settings languages limit
 //! alerts alert slow small ports vpn vpn-app countries networks call ways menu version remote
-//! zoom history events commands ip ip-start ip-button
+//! zoom history events commands ip ip-start ip-button small-options small-selected
 
 use bytewatch::collect::{Notice, Update};
 use bytewatch::gfx::{Font, png};
@@ -39,6 +39,9 @@ fn main() {
     let settings = if view == "ip-button" { "" } else { settings };
     let more = match view.as_str() {
         "small" => "small_window = yes\n",
+        "small-options" | "small-selected" => {
+            "small_window = yes\nsmall_rows = 5\nsmall_custom = yes\nsmall_app = Safari\nsmall_app = Photos\nsmall_app = Mail\nsmall_app = Xcode\nsmall_app = Music\n"
+        }
         "history" => "history_days = 7\n",
         "version" => "look_for_new_versions = yes\n",
         _ => "",
@@ -202,6 +205,10 @@ fn main() {
     if view == "about" || view == "version" {
         app.show_about();
     }
+    if view == "small-options" {
+        app.render(290, 198, 1., dark);
+        app.handle(Event::Click(if app.is_rtl() { 48. } else { 242. }, 19.));
+    }
     let page = matches!(view.as_str(), "settings" | "languages" | "limit" | "alerts");
     if page {
         app.handle(Event::Key(Key::Settings));
@@ -216,7 +223,7 @@ fn main() {
         let x = if app.is_rtl() { from_edge } else { width as f32 - from_edge };
         app.handle(Event::Click(x, 146.0));
     }
-    if !page && view != "small" {
+    if !page && !view.starts_with("small") {
         app.handle(Event::PointerMoved(width as f32 * 0.62, 180.0));
     }
     if view == "menu" {

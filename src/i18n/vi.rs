@@ -4,6 +4,11 @@ use super::Texts;
 use crate::units::{Format, PLAIN};
 
 pub const TEXTS: Texts = Texts {
+    small_rows: "Số hàng hiển thị",
+    small_drag: "Kéo cạnh dưới để đổi chiều cao. Ứng dụng hiện theo thứ tự bạn chọn.",
+    small_selected: "Đã chọn",
+    small_busiest: "Bận nhất",
+    pick_apps: "Chọn ứng dụng",
     my_ip: "IP của tôi",
     public_ip: "Địa chỉ IP công cộng",
     check_ip: "Kiểm tra IP",

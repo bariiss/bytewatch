@@ -521,6 +521,12 @@ impl Window {
         };
         Ok(match self.app.handle(event) {
             Response::Nothing => Next::Wait,
+            Response::ResizeSmall => {
+                self.set_size_limits()?;
+                let (_, height) = self.pixels(self.app.small_size());
+                self.x.configure(self.window, [None, None, None, Some(height.into())])?;
+                Next::Redraw
+            }
             Response::MoveWindow => {
                 self.move_window((u16_at(&head, 20).cast_signed(), u16_at(&head, 22).cast_signed()))?;
                 Next::Wait

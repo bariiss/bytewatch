@@ -13,6 +13,7 @@ use std::{fs, io};
 pub const INTERVALS: [u32; 4] = [500, 1000, 2000, 5000];
 /// Minutes that the chart covers.
 pub const SPANS: [u32; 4] = [1, 2, 5, 10];
+pub const MAX_SMALL_ROWS: u8 = 20;
 /// Bytes within an hour that are worth an alert.
 pub const HEAVY_USE: [u64; 4] = [500_000_000, 1_000_000_000, 2_000_000_000, 5_000_000_000];
 
@@ -62,6 +63,10 @@ pub struct Settings {
     pub alerts: Rules,
     /// Whether the window is the small one that stays on top.
     pub small_window: bool,
+    pub small_rows: u8,
+    /// Keep the selection when switching back to the busiest apps.
+    pub small_custom: bool,
+    pub small_apps: Vec<String>,
     /// Whether AI assistants of this user may ask the app.
     pub assistants: bool,
     /// Whether to ask GitHub for the newest version.
@@ -88,6 +93,9 @@ impl Default for Settings {
             limit: None,
             alerts: Rules::default(),
             small_window: false,
+            small_rows: 3,
+            small_custom: false,
+            small_apps: Vec::new(),
             assistants: false,
             new_versions: false,
         }
@@ -144,6 +152,19 @@ impl Settings {
                 "alert_calls" => this.alerts.calls = value == "yes",
                 "alert_new_countries" => this.alerts.new_countries = value == "yes",
                 "small_window" => this.small_window = value == "yes",
+                "small_rows" => {
+                    if let Ok(rows @ 1..=MAX_SMALL_ROWS) = value.parse() {
+                        this.small_rows = rows;
+                    }
+                }
+                "small_custom" => this.small_custom = value == "yes",
+                "small_app"
+                    if !value.is_empty()
+                        && this.small_apps.len() < usize::from(MAX_SMALL_ROWS)
+                        && !this.small_apps.iter().any(|app| app == value) =>
+                {
+                    this.small_apps.push(value.to_owned());
+                }
                 "answer_assistants" => this.assistants = value == "yes",
                 "look_for_new_versions" => this.new_versions = value == "yes",
                 _ => {}
@@ -197,6 +218,11 @@ impl Settings {
         add("alert_calls", yes(self.alerts.calls));
         add("alert_new_countries", yes(self.alerts.new_countries));
         add("small_window", yes(self.small_window));
+        add("small_rows", &self.small_rows.to_string());
+        add("small_custom", yes(self.small_custom));
+        for app in &self.small_apps {
+            add("small_app", &one_line(app));
+        }
         add("answer_assistants", yes(self.assistants));
         add("look_for_new_versions", yes(self.new_versions));
         out
@@ -288,6 +314,9 @@ mod tests {
                 new_countries: true,
             },
             small_window: true,
+            small_rows: 7,
+            small_custom: true,
+            small_apps: vec!["Some = App".into(), "Mail".into()],
             assistants: true,
             new_versions: true,
         };

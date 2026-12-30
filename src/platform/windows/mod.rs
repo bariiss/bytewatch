@@ -32,6 +32,7 @@ const WM_CHAR: u32 = 0x0102;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
+const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MOUSEWHEEL: u32 = 0x020a;
 const WM_MOUSELEAVE: u32 = 0x02a3;
@@ -208,6 +209,8 @@ unsafe extern "system" {
     fn SetWindowLongW(window: Handle, index: i32, value: u32) -> u32;
     fn IsZoomed(window: Handle) -> i32;
     fn ReleaseCapture() -> i32;
+    fn SetCapture(window: Handle) -> Handle;
+    fn GetCapture() -> Handle;
     fn GetDpiForWindow(window: Handle) -> u32;
     fn AdjustWindowRectExForDpi(rect: *mut Rect, style: u32, menu: i32, extended: u32, dpi: u32) -> i32;
     fn GetClientRect(window: Handle, rect: *mut Rect) -> i32;
@@ -1226,6 +1229,29 @@ fn dispatch(window: Handle, event: Event) {
     match response {
         Response::Nothing => {}
         Response::MoveWindow => move_window(window),
+        Response::ResizeSmall => {
+            const NO_MOVE: u32 = 0x0002;
+            const NO_ACTIVATE: u32 = 0x0010;
+            let Some((width, height)) = app().as_ref().map(App::small_size) else { return };
+            let pixels = |points: f32| (points * scale(window)).round() as i32;
+            // SAFETY: live popup window, owned by this thread. Capture keeps
+            // delivering motion and button-up outside its old lower edge.
+            unsafe {
+                if GetCapture() != window {
+                    SetCapture(window);
+                }
+                SetWindowPos(
+                    window,
+                    null_mut(),
+                    0,
+                    0,
+                    pixels(width),
+                    pixels(height),
+                    NO_MOVE | NO_ACTIVATE | SWP_NOZORDER,
+                );
+            }
+            redraw(window);
+        }
         Response::Redraw => redraw(window),
         Response::RequestAccess => restart_as_administrator(window),
         Response::OpenWebsite => open(window, WEBSITE),
@@ -1323,7 +1349,16 @@ unsafe extern "system" fn window_procedure(
             dispatch(window, Event::PointerMoved(x, y));
         }
         WM_MOUSELEAVE => dispatch(window, Event::PointerLeft),
-        WM_LBUTTONUP => dispatch(window, Event::Release(point().0)),
+        WM_LBUTTONUP => {
+            dispatch(window, Event::Release(point().0));
+            // SAFETY: only release capture owned by this window.
+            unsafe {
+                if GetCapture() == window {
+                    ReleaseCapture();
+                }
+            }
+        }
+        WM_CAPTURECHANGED if SMALL.load(Ordering::Relaxed) => dispatch(window, Event::Release(0.)),
         WM_LBUTTONDOWN => {
             let (x, y) = point();
             dispatch(window, Event::Click(x, y));

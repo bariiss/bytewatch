@@ -945,6 +945,22 @@ fn dispatch(view: Id, event: Event) {
             redraw(view);
             move_window();
         }
+        Response::ResizeSmall => {
+            let Some(objects) = OBJECTS.get() else { return };
+            let Some((width, height)) = app().as_ref().map(App::small_size) else { return };
+            let window = objects.window;
+            // SAFETY: main thread, live NSWindow. Its full-size content view
+            // fills the frame. AppKit uses a bottom-left origin.
+            unsafe {
+                let mut frame = rect_of(window, c"frame");
+                let size = Point { x: width.into(), y: height.into() };
+                frame.origin.y += frame.size.y - size.y;
+                frame.size = size;
+                send!(window, c"setContentMinSize:", size => Point; ());
+                send!(window, c"setFrame:display:", frame => RectF, 1 => i8; ());
+            }
+            redraw(view);
+        }
         Response::OpenWebsite => open_address(WEBSITE),
         Response::OpenDownload => open_address(DOWNLOAD),
         Response::Copy | Response::ShowInFolder => {
