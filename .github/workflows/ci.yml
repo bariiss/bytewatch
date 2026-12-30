@@ -91,6 +91,7 @@ jobs:
           dark ports de
           light vpn fr
           light call es
+          dark ways tr
           EOF
       - uses: actions/upload-artifact@v7
         with:

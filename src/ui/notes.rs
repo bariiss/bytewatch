@@ -115,7 +115,7 @@ impl Frame<'_> {
     pub fn origin_mark(&mut self, icon: Rect, origin: Option<&Origin>) {
         let Some(origin) = origin.filter(|origin| origin.is_doubtful()) else { return };
         let (t, center) = (self.theme, (icon.right() - 1.0, icon.bottom() - 2.0));
-        let (sign, color) = if *origin == Origin::Changed { ("!", t.poor) } else { ("?", t.fair) };
+        let (sign, color) = if *origin == Origin::Changed { ("!", t.poor) } else { ("?", t.muted) };
         self.canvas.circle(center, 7.5, t.sheet);
         self.canvas.circle(center, 6.0, color);
         self.label(sign, center, bold(9.5), t.sheet, Align::Center);

@@ -1,6 +1,7 @@
 //! Draws one frame.
 
 use super::layout::{CONNECTION_ROW, Layout, MARGIN, ROW};
+use super::rows::{Place, Row};
 use super::search::{Match, destination_name, route_name};
 use super::theme::Theme;
 use super::{AUTHOR, Group, Icons, Link, TITLE, View, WEBSITE, icon};
@@ -9,8 +10,8 @@ use crate::geo::{self, Country};
 use crate::gfx::{Align, Canvas, Color, Rect, Style, Weight};
 use crate::i18n::{Language, Texts, fill, isolate};
 use crate::model::{
-    AppId, AppTraffic, Connection, Destination, Flow, OpenPort, Quality, Rate, Rating, Reach, Remote, Route,
-    Sample, Series, SortBy, Traffic, UNATTRIBUTED,
+    AppId, Connection, Destination, Flow, OpenPort, Quality, Rate, Rating, Reach, Remote, Route, Sample,
+    Series, SortBy, Traffic, UNATTRIBUTED,
 };
 use crate::origin::Origin;
 use crate::quota::Level;
@@ -19,9 +20,10 @@ use crate::units::Format;
 const RX: fn(&Rate) -> f64 = |rate| rate.rx;
 const TX: fn(&Rate) -> f64 = |rate| rate.tx;
 
-/// Points in the big chart and in the small ones.
+/// Points in the big chart.
 const POINTS: usize = 240;
-const FEW_POINTS: usize = 40;
+/// Width of one in the small charts.
+const POINT_WIDTH: f32 = 3.4;
 
 /// Size of the line that says what the program is for.
 const TAGLINE: f32 = 12.5;
@@ -562,7 +564,7 @@ impl Frame<'_> {
             let name = route_name(*route, self.texts);
             let area = Rect::new(x, y - 8.5, self.canvas.text_width(name, 10.5) + 14.0, 17.0);
             let (fill, color) = match route {
-                Route::Vpn => (self.theme.accent, self.theme.on_accent),
+                Route::Vpn => (self.theme.tint, self.theme.on_tint),
                 _ => (self.theme.raised, self.theme.muted),
             };
             self.canvas.rounded_rect(area, 8.5, fill, 1.0);
@@ -572,16 +574,40 @@ impl Frame<'_> {
         x
     }
 
+    /// Says how many ways a program was started, and shows or hides them. Returns
+    /// where it ends.
+    fn ways(&mut self, (x, y): (f32, f32), row: &Row<'_>, (ways, open): (usize, bool)) -> f32 {
+        let t = self.theme;
+        let number = ways.to_string();
+        let area = Rect::new(x, y - 9.5, self.canvas.text_width(&number, 11.0) + 27.0, 19.0);
+        // Easier to hit than it looks, but only where the list is.
+        let (top, bottom) = (area.y - 6.0, area.bottom() + 6.0);
+        let (top, bottom) = (top.max(self.layout.rows.y), bottom.min(self.layout.rows.bottom()));
+        let target = Rect::new(area.x - 3.0, top, area.w + 6.0, bottom - top);
+        let lit = open || self.hovers(target);
+        self.canvas.rounded_rect(area, area.h / 2.0, if lit { t.grid } else { t.raised }, 1.0);
+        let color = if lit { t.text } else { t.muted };
+        self.label(&number, (area.x + 9.0, y), 11.0, color, Align::Left);
+        let (x, tip) = (area.right() - 11.0, if open { -1.8 } else { 1.8 });
+        self.canvas.polyline(&[(x - 3.2, y - tip), (x, y + tip), (x + 3.2, y - tip)], 1.5, color);
+        if bottom > top {
+            self.links.push((target, Link::Ways(row.name().to_owned())));
+        }
+        area.right() + 6.0
+    }
+
     /// The list of apps. Those found through a connection say which one. While a
-    /// VPN is used, each app says whether it goes through it.
+    /// VPN is used, each app says whether it goes through it. Returns the doubt about
+    /// the app under the pointer.
     pub fn apps(
         &mut self,
-        rows: &[(&AppId, &AppTraffic, Match)],
+        rows: &[Row<'_>],
         sort: (SortBy, bool),
         scroll: f32,
         uses_vpn: bool,
-        origin: impl Fn(&AppId, &AppTraffic) -> Option<Origin>,
-    ) {
+        origin: impl Fn(&Row<'_>) -> Option<Origin>,
+    ) -> Option<Origin> {
+        let mut doubt = None;
         let (t, texts, layout) = (self.theme, self.texts, self.layout);
         let minutes = fill(texts.last_minutes, &[&(self.span / 60.0).to_string()]);
         self.table_header(texts.app, layout.middle.map(|column| (column, minutes.as_str())), sort);
@@ -589,26 +615,45 @@ impl Frame<'_> {
             self.groups(Group::Apps, sort);
         }
         self.canvas.clip(layout.rows);
-        for (index, (id, app, found)) in visible(rows, ROW, scroll, layout.rows) {
+        for (index, entry) in visible(rows, ROW, scroll, layout.rows) {
+            let app = &*entry.app;
             let row = layout.row(index, ROW, scroll);
             let y = row.y + row.h / 2.0;
-            if self.hovers(row) && self.hovers(layout.rows) {
+            let hovered = self.hovers(row) && self.hovers(layout.rows);
+            if hovered {
                 self.canvas.rounded_rect(row, 10.0, t.raised, 0.7);
             }
-            let icon = Rect::new(row.x + 9.0, y - 11.0, 22.0, 22.0);
-            self.app_icon(icon, &id.name, app.path());
-            self.origin_mark(icon, origin(id, app).as_ref());
+            let is_below = entry.place == Place::Below;
+            if is_below {
+                // A line from the icon of the program along all of its ways.
+                self.canvas.rect(Rect::new(row.x + 19.5, row.y, 1.0, row.h), t.grid, 1.0);
+            } else {
+                let icon = Rect::new(row.x + 9.0, y - 11.0, 22.0, 22.0);
+                self.app_icon(icon, entry.name(), app.path());
+                let origin = origin(entry);
+                self.origin_mark(icon, origin.as_ref());
+                if hovered {
+                    doubt = origin.filter(Origin::is_doubtful);
+                }
+            }
             let x = row.x + 41.0;
             let routes = if uses_vpn { app.routes() } else { Vec::new() };
             let labels =
                 routes.iter().map(|route| self.canvas.text_width(route_name(*route, texts), 10.5) + 19.0);
             let labels = labels.sum::<f32>();
-            let name = self.canvas.elide(self.app_name(&id.name), 13.0, layout.name_width() - labels);
+            let via = entry.starters.as_ref().map(|starters| fill(texts.via, &[starters]));
+            // The program is named above it.
+            let name = via.as_deref().filter(|_| is_below).unwrap_or_else(|| self.app_name(entry.name()));
+            let button = if matches!(entry.place, Place::Above { .. }) { 48.0 } else { 0.0 };
+            let name = self.canvas.elide(name, 13.0, layout.name_width() - labels - button);
             self.label(&name, (x, y), 13.0, t.text, Align::Left);
-            let end = x + self.canvas.text_width(&name, 13.0) + 8.0;
+            let mut end = x + self.canvas.text_width(&name, 13.0) + 8.0;
+            if let Place::Above { ways, open } = entry.place {
+                end = self.ways((end, y), entry, (ways, open));
+            }
             let end = self.route_labels((end, y), &routes);
-            let detail = match found {
-                Match::Name => id.starters().map(|starters| fill(texts.via, &[&starters])),
+            let detail = match &entry.found {
+                Match::Name => via.filter(|_| !is_below),
                 Match::Connection(remote, _) => {
                     let connection = app.connections.get(remote).cloned().unwrap_or_default();
                     Some(fill(texts.to, &[&self.describe(*remote, &connection).title]))
@@ -629,6 +674,7 @@ impl Frame<'_> {
         }
         self.canvas.clip_none();
         self.scrollbar(layout.rows, layout.max_scroll(rows.len(), ROW), scroll);
+        doubt
     }
 
     /// Switch between apps, countries and networks, at the place of the first
@@ -704,9 +750,8 @@ impl Frame<'_> {
                 Destination::Network(_) => {
                     self.app_icon(Rect::new(row.x + 9.0, y - 11.0, 22.0, 22.0), name, "");
                 }
-                Destination::LocalNetwork | Destination::Unknown => {
-                    self.canvas.rounded_rect(flag, 3.0, t.raised, 1.0);
-                }
+                Destination::LocalNetwork => self.no_flag(flag, true),
+                Destination::Unknown => self.no_flag(flag, false),
             }
             let part = flow.total.sum() as f64 / sum.max(1) as f64;
             let share = self.units.share(part);
@@ -776,7 +821,7 @@ impl Frame<'_> {
     /// Shows when an app was active. Each has its own scale; the numbers next to
     /// it tell how much it was.
     pub fn small_chart(&mut self, area: Rect, series: &Series) {
-        let history = series.recent(self.span, FEW_POINTS);
+        let history = series.recent(self.span, (area.w / POINT_WIDTH) as usize);
         if self.view == View::Quality {
             return self.small_latency_chart(area, &history);
         }
@@ -815,6 +860,20 @@ impl Frame<'_> {
         }
     }
 
+    /// In place of a flag: a house for devices nearby, or a question mark.
+    fn no_flag(&mut self, area: Rect, is_local: bool) {
+        let t = self.theme;
+        self.canvas.rounded_rect(area, 3.0, t.raised, 1.0);
+        let (x, y) = (area.x + area.w / 2.0, area.y + area.h / 2.0);
+        if is_local {
+            self.canvas.polygon(vec![(x - 5.6, y + 0.2), (x, y - 5.0), (x + 5.6, y + 0.2)], t.muted, 1.0);
+            self.canvas.rect(Rect::new(x - 3.6, y, 7.2, 4.6), t.muted, 1.0);
+            self.canvas.rect(Rect::new(x - 1.1, y + 1.6, 2.2, 3.0), t.raised, 1.0);
+        } else {
+            self.label("?", (x, y), bold(10.0), t.muted, Align::Center);
+        }
+    }
+
     /// Where one app is connected to.
     pub fn connections(&mut self, rows: &[(Option<Remote>, &Connection)], sort: (SortBy, bool), scroll: f32) {
         let (t, texts, layout) = (self.theme, self.texts, self.layout);
@@ -830,7 +889,7 @@ impl Frame<'_> {
             let flag = Rect::new(row.x + 10.0, row.y + row.h / 2.0 - 7.0, 22.0, 14.0);
             match country {
                 Some(country) => self.canvas.image(flag, &country.flag()),
-                None => self.canvas.rounded_rect(flag, 3.0, t.raised, 1.0),
+                None => self.no_flag(flag, remote.is_some_and(|remote| geo::is_local(remote.address))),
             }
             let (first, second) = (row.y + 15.0, row.y + 32.0);
             let mut lines = vec![(x, width, title, detail, false)];
@@ -934,10 +993,12 @@ impl Frame<'_> {
         let optional = |column, value: Option<f64>, format: fn(&Format, f64) -> String| {
             (column, value.map_or_else(|| "–".into(), |value| format(&units, value)), value.is_none())
         };
+        // Most rows are quiet most of the time. A dash lets the busy ones stand out.
+        let speed = |rate: f64| Some(rate).filter(|rate| *rate >= 1.0);
         let cells = match self.view {
             View::Traffic => [
-                (SortBy::Download, units.rate(rate.rx), rate.rx < 1.0),
-                (SortBy::Upload, units.rate(rate.tx), rate.tx < 1.0),
+                optional(SortBy::Download, speed(rate.rx), Format::rate),
+                optional(SortBy::Upload, speed(rate.tx), Format::rate),
                 (SortBy::Total, units.bytes(total.sum() as f64), false),
             ],
             View::Quality => [
@@ -964,11 +1025,11 @@ impl Frame<'_> {
         } else {
             (cell.right() - 8.0, Align::Right)
         };
-        let name = &self.canvas.elide(name, 12.0, cell.w - 24.0);
+        let name = &self.canvas.elide(name, 12.0, cell.w - 16.0);
         self.label(name, (x, y), 12.0, color, align);
         if let Some(descending) = sorted {
             let width = self.canvas.text_width(name, 12.0);
-            let x = if align == Align::Left { x + width + 9.0 } else { x - width - 9.0 };
+            let x = if align == Align::Left { x + width + 7.5 } else { x - width - 7.5 };
             self.sort_arrow((x, y), descending, color);
         }
     }
@@ -1020,6 +1081,23 @@ impl Frame<'_> {
         self.canvas.rounded_rect(Rect::new(x - 0.6, y - 0.6, 5.0, 3.6), 0.8, t.text, 1.0);
     }
 
+    /// Says what the round button under the pointer does.
+    fn button_names(&mut self) {
+        let layout = self.layout;
+        let about = fill(self.texts.about, &[TITLE]);
+        let names = [
+            (layout.small_window_button(), self.texts.small_window),
+            (layout.settings_button(), self.texts.settings),
+            (layout.about_button(), about.as_str()),
+        ];
+        let Some((button, name)) = names.into_iter().find(|(area, _)| self.hovers(*area)) else { return };
+        let width = self.canvas.text_width(name, 12.0) + 22.0;
+        let x = (button.x + (button.w - width) / 2.0).min(layout.width - 12.0 - width);
+        let card = Rect::new(x, button.y - 33.0, width, 26.0);
+        self.card(card, 8.0);
+        self.label(name, (x + width / 2.0, card.y + 13.0), 12.0, self.theme.text, Align::Center);
+    }
+
     /// `offer` is the label of a button that opens the settings.
     pub fn footer(&mut self, notice: Option<Notice>, left: &str, right: &str, offer: Option<&str>) {
         let (t, footer) = (self.theme, self.layout.footer);
@@ -1029,6 +1107,7 @@ impl Frame<'_> {
         let center = (button.x + button.w / 2.0, button.y + button.h / 2.0);
         self.canvas.circle(center, button.w / 2.0, if self.hovers(button) { t.grid } else { t.raised });
         self.label("i", center, bold(12.0), t.text, Align::Center);
+        self.button_names();
 
         let y = footer.y + footer.h / 2.0 + 0.5;
         let end = self.layout.footer_end();

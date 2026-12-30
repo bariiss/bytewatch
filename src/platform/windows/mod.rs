@@ -7,7 +7,6 @@ mod text;
 use crate::collect;
 use crate::gfx::{DrawText, Image, png};
 use crate::i18n::fill;
-use crate::model::AppId;
 use crate::platform::HIDDEN;
 use crate::quota::{Date, Moment};
 use crate::ui::{App, DEFAULT_SIZE, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
@@ -814,14 +813,14 @@ fn show_window(window: Handle) {
 }
 
 /// The menu while it is open, and the apps that it starts with.
-static OPEN_MENU: Mutex<Option<(usize, Vec<AppId>)>> = Mutex::new(None);
+static OPEN_MENU: Mutex<Option<(usize, Vec<String>)>> = Mutex::new(None);
 /// Shows the window, in the menu of the notification area icon.
 const OPEN: usize = 1;
 
-fn menu_line(app: &App, id: &AppId) -> String {
+fn menu_line(app: &App, name: &str) -> String {
     /// Windows does not make an open menu wider, so there is room for a longer speed.
     const ROOM: &str = "\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}";
-    app.app_line(id).replace('&', "&&") + ROOM
+    app.app_line(name).replace('&', "&&") + ROOM
 }
 
 /// Shows new speeds while the menu is open. The apps stay the same, because Windows
@@ -830,7 +829,8 @@ fn refresh_menu() {
     const BY_POSITION: u32 = 0x400;
     let open = OPEN_MENU.lock().unwrap_or_else(PoisonError::into_inner);
     let Some((menu, apps)) = open.as_ref() else { return };
-    let lines: Option<Vec<_>> = app().as_ref().map(|app| apps.iter().map(|id| menu_line(app, id)).collect());
+    let lines: Option<Vec<_>> =
+        app().as_ref().map(|app| apps.iter().map(|name| menu_line(app, name)).collect());
     // SAFETY: the menu exists while it is in `OPEN_MENU`, and Windows copies the texts.
     // It only draws the changes when it is told to; the class is that of all menus.
     unsafe {
@@ -859,7 +859,7 @@ fn show_menu(window: Handle) {
 
     let state = app().as_ref().map(|app| {
         let apps = app.busiest(LISTED);
-        let lines: Vec<_> = apps.iter().map(|id| (0, OPEN, menu_line(app, id))).collect();
+        let lines: Vec<_> = apps.iter().map(|name| (0, OPEN, menu_line(app, name))).collect();
         (app.texts(), app.is_rtl(), apps, lines, app.limit_summary())
     });
     let Some((texts, rtl, apps, mut items, limit)) = state else { return };

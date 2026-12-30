@@ -10,7 +10,6 @@ use super::autostart;
 use crate::collect;
 use crate::gfx::{DrawText, Image};
 use crate::i18n::{Texts, fill};
-use crate::model::AppId;
 use crate::platform::HIDDEN;
 use crate::ui::{App, DEFAULT_SIZE, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -786,7 +785,7 @@ fn open_file(path: &str) {
 static STATUS_MENU_IS_OPEN: AtomicBool = AtomicBool::new(false);
 /// Apps in the menu, which come right after the heading, and whether the data limit
 /// comes after them.
-static LISTED_APPS: Mutex<Vec<AppId>> = Mutex::new(Vec::new());
+static LISTED_APPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static LIMIT_IS_LISTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn status_menu_opens(_: Id, _: Sel, _: Id) {
@@ -799,19 +798,19 @@ extern "C" fn status_menu_closes(_: Id, _: Sel, _: Id) {
 
 /// What changes in the menu: the texts of the app, its heading, the apps and the limit.
 /// Of the apps in `kept`, as many stay as it takes to not get fewer.
-fn status_menu_lines(kept: &[AppId]) -> Option<(&'static Texts, &'static str, Vec<String>, Option<String>)> {
+fn status_menu_lines(kept: &[String]) -> Option<(&'static Texts, &'static str, Vec<String>, Option<String>)> {
     const LISTED: usize = 5;
     let app = app();
     let app = app.as_ref()?;
     let (texts, mut apps) = (app.texts(), app.busiest(LISTED));
     let heading = if apps.is_empty() { texts.nothing_uses_network } else { texts.using_network_now };
     let busy = apps.len();
-    for id in kept {
-        if apps.len() < kept.len() && !apps[..busy].contains(id) {
-            apps.push(id.clone());
+    for name in kept {
+        if apps.len() < kept.len() && !apps[..busy].contains(name) {
+            apps.push(name.clone());
         }
     }
-    let lines = apps.iter().map(|id| app.app_line(id)).collect();
+    let lines = apps.iter().map(|name| app.app_line(name)).collect();
     *LISTED_APPS.lock().unwrap_or_else(PoisonError::into_inner) = apps;
     Some((texts, heading, lines, app.limit_summary()))
 }

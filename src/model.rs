@@ -62,6 +62,13 @@ pub struct Rate {
     pub tx: f64,
 }
 
+impl AddAssign for Rate {
+    fn add_assign(&mut self, other: Self) {
+        self.rx += other.rx;
+        self.tx += other.tx;
+    }
+}
+
 /// How well TCP connections work, from what TCP itself measures all the time.
 /// Collected over one interval, or since the start.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -334,6 +341,21 @@ pub struct Sample {
     pub seconds: f64,
 }
 
+impl Sample {
+    /// Adds traffic of the same moment. The latency of the busier one counts more.
+    fn absorb(&mut self, other: &Self) {
+        let weight = |sample: &Self| sample.rate.rx + sample.rate.tx;
+        self.latency = match (self.latency, other.latency) {
+            (Some(a), Some(b)) => {
+                let (x, y) = (weight(self), weight(other));
+                Some(if x + y > 0.0 { (a * x + b * y) / (x + y) } else { f64::midpoint(a, b) })
+            }
+            (a, b) => a.or(b),
+        };
+        self.rate += other.rate;
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Series {
     pub rate: Rate,
@@ -359,6 +381,23 @@ impl Series {
         self.history.push_back(Sample { rate: self.rate, latency: delta.quality.latency(), seconds });
         self.recorded += seconds;
         self.taken += 1;
+    }
+
+    /// Adds what was measured at the same time for something else.
+    fn absorb(&mut self, other: &Self) {
+        self.rate += other.rate;
+        self.total += other.total;
+        self.quality += other.quality;
+        self.recorded = self.recorded.max(other.recorded);
+        self.taken = self.taken.max(other.taken);
+        // Both end now, but one may have begun earlier.
+        let missing = other.history.len().saturating_sub(self.history.len());
+        for sample in other.history.iter().take(missing).rev() {
+            self.history.push_front(Sample { rate: Rate::default(), latency: None, ..*sample });
+        }
+        for (sum, sample) in self.history.iter_mut().rev().zip(other.history.iter().rev()) {
+            sum.absorb(sample);
+        }
     }
 
     /// Bytes moved in the last `span` seconds, and the seconds there are data for.
@@ -469,6 +508,20 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// Adds the traffic of another program with the same address.
+    fn absorb(&mut self, other: &Self) {
+        self.rate += other.rate;
+        self.total += other.total;
+        self.quality += other.quality;
+        if self.site.is_none() {
+            self.site.clone_from(&other.site);
+        }
+        if self.route.is_none() || (other.idle < self.idle && other.route.is_some()) {
+            self.route = other.route;
+        }
+        self.idle = self.idle.min(other.idle);
+    }
+
     /// Compares the latency with the best one. The first few say little.
     fn strain(&mut self, quality: &Quality, strain: &mut Strain) {
         const FEW: u32 = 3;
@@ -529,9 +582,31 @@ impl AppTraffic {
         }
     }
 
+    /// Everything that the same program did, no matter what started it.
+    pub fn together<'a>(parts: impl IntoIterator<Item = &'a Self>) -> Self {
+        let mut parts = parts.into_iter();
+        let mut sum = parts.next().cloned().unwrap_or_default();
+        for part in parts {
+            sum.add_paths(part.paths.clone());
+            sum.series.absorb(&part.series);
+            for (remote, connection) in &part.connections {
+                match sum.connections.get_mut(remote) {
+                    Some(known) => known.absorb(connection),
+                    None => drop(sum.connections.insert(*remote, connection.clone())),
+                }
+            }
+        }
+        sum
+    }
+
     /// Where its first program is, to find the icon.
     pub fn path(&self) -> &str {
         self.paths.first().map_or("", String::as_str)
+    }
+
+    /// What the list can be sorted by.
+    pub fn numbers(&self) -> (Rate, Traffic, Quality) {
+        (self.series.rate, self.series.total, self.series.quality)
     }
 
     fn add_paths(&mut self, paths: Vec<String>) {
@@ -564,7 +639,7 @@ impl AppTraffic {
 
     pub fn sorted_connections(&self, by: SortBy, descending: bool) -> Vec<(Option<Remote>, &Connection)> {
         let mut rows: Vec<_> = self.connections.iter().map(|(remote, c)| (*remote, c)).collect();
-        sort(&mut rows, by, descending, |remote| *remote, |c| (c.rate, c.total, c.quality));
+        sort(&mut rows, by, descending, |(remote, _)| *remote, |(_, c)| (c.rate, c.total, c.quality));
         rows
     }
 }
@@ -775,45 +850,38 @@ impl Model {
         for (end, flow) in &self.ends {
             let sum = found.entry(end.group(grouping)).or_default();
             sum.total += flow.total;
-            sum.rate.rx += flow.rate.rx;
-            sum.rate.tx += flow.rate.tx;
+            sum.rate += flow.rate;
         }
         let mut rows: Vec<_> = found.into_iter().collect();
         rows.sort_by_cached_key(|(destination, _)| name(destination).to_lowercase());
-        let numbers = |flow: &Flow| (flow.rate, flow.total, Quality::default());
-        sort(&mut rows, by, descending, |destination| name(destination).to_lowercase(), numbers);
+        let numbers = |(_, flow): &(_, Flow)| (flow.rate, flow.total, Quality::default());
+        sort(&mut rows, by, descending, |(destination, _)| name(destination).to_lowercase(), numbers);
         rows
     }
 
     /// Apps in display order.
     pub fn sorted(&self, by: SortBy, descending: bool) -> Vec<(&AppId, &AppTraffic)> {
         let mut rows: Vec<_> = self.apps.iter().collect();
-        sort(
-            &mut rows,
-            by,
-            descending,
-            |id| (id.name.to_lowercase(), *id),
-            |app| (app.series.rate, app.series.total, app.series.quality),
-        );
+        sort(&mut rows, by, descending, |(id, _)| (id.name.to_lowercase(), *id), |(_, app)| app.numbers());
         rows
     }
 }
 
 /// Ties fall back to session total, then name, so idle rows do not jump around
 /// between refreshes.
-fn sort<K, V, N: Ord>(
-    rows: &mut [(K, V)],
+pub fn sort<T, N: Ord>(
+    rows: &mut [T],
     by: SortBy,
     descending: bool,
-    name: impl Fn(&K) -> N,
-    numbers: impl Fn(&V) -> (Rate, Traffic, Quality),
+    name: impl Fn(&T) -> N,
+    numbers: impl Fn(&T) -> (Rate, Traffic, Quality),
 ) {
     // Rows without a value go last either way.
     let missing = if descending { -1.0 } else { f64::INFINITY };
     let compare = |a: Option<f64>, b: Option<f64>| a.unwrap_or(missing).total_cmp(&b.unwrap_or(missing));
-    rows.sort_by(|(a_key, a), (b_key, b)| {
+    rows.sort_by(|a, b| {
         let ((a_rate, a_total, a_quality), (b_rate, b_total, b_quality)) = (numbers(a), numbers(b));
-        let names = || name(a_key).cmp(&name(b_key));
+        let names = || name(a).cmp(&name(b));
         let primary = match by {
             SortBy::Name | SortBy::Port | SortBy::Reach => names(),
             SortBy::Download => a_rate.rx.total_cmp(&b_rate.rx),
@@ -845,6 +913,34 @@ mod tests {
         };
         let apps = apps.iter().map(usage).collect();
         Reading { total, apps, complete, ..Reading::default() }
+    }
+
+    #[test]
+    fn the_same_program_can_be_summed_up() {
+        let via = |starter: &str| AppId { name: "git".into(), via: vec![starter.into()] };
+        let usage = |app: AppId, path: &str, last: u8, rx, latency| Usage {
+            owner: Arc::new(Owner { app, path: path.into(), ..Owner::default() }),
+            remote: Some(Remote { address: [8, 8, 8, last].into(), port: 443, protocol: Protocol::Tcp }),
+            quality: Quality::new(latency, 0.0, 0, t(rx, 0)),
+            traffic: t(rx, 0),
+            ..Usage::default()
+        };
+        let mut m = Model::default();
+        let mut measure = |apps| m.apply(Reading { apps, complete: true, ..Reading::default() }, 1.0);
+        measure(vec![usage(via("a"), "/a/git", 8, 100, 0.1)]);
+        measure(vec![usage(via("a"), "/a/git", 8, 300, 0.1), usage(via("b"), "/b/git", 8, 100, 0.5)]);
+        measure(vec![usage(via("b"), "/b/git", 4, 50, 0.5)]);
+        let sum = AppTraffic::together(m.sorted(SortBy::Total, true).into_iter().map(|(_, app)| app));
+        assert_eq!((sum.series.total, sum.series.rate), (t(550, 0), Rate { rx: 50.0, tx: 0.0 }));
+        assert_eq!(sum.paths, ["/a/git", "/b/git"]);
+        assert_eq!(sum.connections.len(), 2);
+        assert_eq!(sum.connections.values().map(|c| c.total.rx).max(), Some(500));
+        let points = sum.series.recent(60.0, 60);
+        assert_eq!(points.iter().map(|(_, s)| s.rate.rx).collect::<Vec<_>>(), [50.0, 400.0, 100.0]);
+        assert!((points[1].1.latency.unwrap() - 0.2).abs() < 1e-9);
+        // The order does not matter, although one of them began later.
+        let other = AppTraffic::together(m.sorted(SortBy::Total, false).into_iter().map(|(_, app)| app));
+        assert_eq!(other.series.recent(60.0, 60), points);
     }
 
     #[test]

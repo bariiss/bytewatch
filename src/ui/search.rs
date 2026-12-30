@@ -17,7 +17,7 @@ pub struct Search {
 }
 
 /// Why an app is in the results.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Match {
     Name,
     /// The busiest matching connection, and the words that only it explains.

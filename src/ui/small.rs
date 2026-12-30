@@ -1,8 +1,9 @@
 //! The small window, which stays on top of all others.
 
+use super::rows::speeds;
 use super::view::{Frame, bold};
 use crate::gfx::{Align, Rect};
-use crate::model::{AppTraffic, Model};
+use crate::model::{Model, Rate};
 
 /// In logical points, before the text size of the user.
 pub const SIZE: (f32, f32) = (290.0, 154.0);
@@ -60,25 +61,22 @@ impl Frame<'_> {
         let chart = Rect::new(PADDING, 36.0, SIZE.0 - 2.0 * PADDING, 40.0);
         self.left_to_right(chart, |frame, area| frame.small_chart(area, &model.overall));
 
-        let speed = |app: &AppTraffic| {
+        let apps = speeds(model, |app| {
             let (moved, _) = app.series.moved(CALM);
-            per_second(moved.rx + moved.tx)
-        };
-        let mut apps: Vec<_> = model.apps.iter().map(|(id, app)| (speed(app), id, app)).collect();
-        apps.retain(|(speed, ..)| *speed >= 1.0);
-        apps.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+            Rate { rx: per_second(moved.rx), tx: per_second(moved.tx) }
+        });
         if apps.is_empty() {
             let text = self.canvas.elide(texts.nothing_uses_network, 12.0, chart.w);
             self.label(&text, (SIZE.0 / 2.0, 114.0), 12.0, t.muted, Align::Center);
         }
-        for (index, (speed, id, app)) in apps.into_iter().take(LISTED).enumerate() {
+        for (index, (speed, name, path)) in apps.into_iter().take(LISTED).enumerate() {
             let y = 93.0 + index as f32 * 22.0;
-            self.app_icon(Rect::new(PADDING, y - 8.0, 16.0, 16.0), &id.name, app.path());
+            self.app_icon(Rect::new(PADDING, y - 8.0, 16.0, 16.0), name, path);
             let speed = units.rate(speed);
             let end = SIZE.0 - PADDING;
             self.label(&speed, (end, y), 12.0, t.muted, Align::Right);
             let room = chart.w - 24.0 - self.canvas.text_width(&speed, 12.0) - 10.0;
-            let name = self.canvas.elide(self.app_name(&id.name), 12.5, room);
+            let name = self.canvas.elide(self.app_name(name), 12.5, room);
             self.label(&name, (PADDING + 24.0, y), 12.5, t.text, Align::Left);
         }
     }

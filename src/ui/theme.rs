@@ -17,6 +17,9 @@ pub struct Theme {
     /// What is chosen or switched on, and text on it.
     pub accent: Color,
     pub on_accent: Color,
+    /// A quiet label in the color of the accent.
+    pub tint: Color,
+    pub on_tint: Color,
     pub text: Color,
     pub muted: Color,
     pub download: Color,
@@ -37,6 +40,8 @@ pub const LIGHT: Theme = Theme {
     grid: 0xd5dae2,
     accent: 0x1b6fce,
     on_accent: 0xffffff,
+    tint: 0xe1edfb,
+    on_tint: 0x155aab,
     text: 0x14171d,
     muted: 0x5c6573,
     download: 0x1f78dc,
@@ -56,6 +61,8 @@ pub const DARK: Theme = Theme {
     grid: 0x343a46,
     accent: 0x2f7fd9,
     on_accent: 0xffffff,
+    tint: 0x1f3350,
+    on_tint: 0x8dc0ff,
     text: 0xf1f3f6,
     muted: 0x9aa2b1,
     download: 0x3d95f5,

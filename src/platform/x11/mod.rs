@@ -122,7 +122,7 @@ fn look(app: &App) -> Look {
     let texts = app.texts();
     let line = |text: String, choice| Line::Text(text, Some(choice));
     let mut menu: Vec<_> =
-        app.busiest(LISTED).iter().map(|id| line(app.app_line(id), Choice::Open)).collect();
+        app.busiest(LISTED).iter().map(|name| line(app.app_line(name), Choice::Open)).collect();
     if menu.is_empty() {
         menu.push(Line::Text(texts.nothing_uses_network.to_owned(), None));
     }

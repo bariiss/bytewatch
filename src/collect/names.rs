@@ -177,11 +177,24 @@ pub fn from_path(path: &str) -> Option<String> {
     // Self-updating tools live in paths like "tool/versions/1.2.3": skip up to "tool".
     let name = parts.iter().rev().find(|p| !is_version(p) && **p != "versions")?;
     let name = name.trim_suffix(" (deleted)").trim_suffix(NOT_OURS);
+    let name = without_update_mark(name);
     let name = match name.len().checked_sub(4) {
         Some(at) if name.is_char_boundary(at) && name[at..].eq_ignore_ascii_case(".exe") => &name[..at],
         _ => name,
     };
     (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Tools that update themselves move the running program out of the way, for example
+/// to "tool.1798524415706177000.old". It is still the same tool.
+fn without_update_mark(name: &str) -> &str {
+    let is_time = |number: &str| number.len() > 5 && number.chars().all(|c| c.is_ascii_digit());
+    let Some(moved) = name.strip_suffix(".old") else { return name };
+    let tool = match moved.rsplit_once('.') {
+        Some((tool, number)) if is_time(number) => tool,
+        _ => moved,
+    };
+    if tool.is_empty() { name } else { tool }
 }
 
 /// Any program can choose its file name, so make sure it cannot send escape
@@ -222,6 +235,15 @@ mod tests {
         assert_eq!(name("/usr/lib/firefox/firefox (deleted)"), "firefox");
         assert_eq!(name("/usr/bin/curl (in a container or sandbox)"), "curl");
         assert_eq!(name("/opt/çığ/ığü"), "ığü");
+    }
+
+    #[test]
+    fn a_program_keeps_its_name_while_it_is_replaced() {
+        assert_eq!(name("/Users/me/.local/bin/agy.1798524415706177000.old"), "agy");
+        assert_eq!(name(r"C:\Tools\sync.exe.old"), "sync");
+        assert_eq!(name("/opt/python3.13.old"), "python3.13");
+        assert_eq!(name("/opt/.old"), ".old");
+        assert_eq!(name("/opt/report.older"), "report.older");
     }
 
     #[test]

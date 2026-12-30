@@ -79,8 +79,10 @@ impl Layout {
         let rows =
             Rect::new(table_header.x, rows_top, table_header.w, (sheet.bottom() - 6.0 - rows_top).max(0.0));
         let numbers = rows.right() - 3.0 * NUMBER_COLUMN;
-        let middle = (width >= 720.0)
-            .then(|| Rect::new(numbers - MIDDLE_COLUMN, rows.y, MIDDLE_COLUMN - 14.0, rows.h));
+        // Wide windows have more room than the names need.
+        let middle_width = MIDDLE_COLUMN + ((width - 880.0) * 0.4).clamp(0.0, 190.0);
+        let middle =
+            (width >= 720.0).then(|| Rect::new(numbers - middle_width, rows.y, middle_width - 14.0, rows.h));
         let rates_y = 70.0;
         Self {
             width,

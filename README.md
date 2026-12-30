@@ -9,8 +9,9 @@
 ![The Bytewatch window: total speed, a two-minute chart and a list of apps (sample data)](docs/screenshot.png)
 
 - Download and upload speed right now, with a two-minute chart
-- Every app sorted by download, upload or session total
-- What started it: not just `curl`, but `curl via install.sh, Terminal`
+- Every app sorted by session total, download or upload
+- What started it: not just `curl`, but `curl via install.sh, Terminal`. A program that was
+  started in several ways is one row, which opens to show each of them
 - **Countries and networks**: where the traffic of all apps goes, and how much of it
 - Click an app to see where it is connected: site, country, network (ASN) and address
 - **Quality** view: latency, how much it varies and how much data was lost
@@ -99,6 +100,7 @@ cargo install --git https://github.com/bariiss/bytewatch
 | Action | Result |
 | --- | --- |
 | Click an app | Show its chart and connections; press `Esc` to go back |
+| Click the number next to an app | List the ways it was started, each with its own numbers |
 | Click a column title | Sort by it; click again to reverse |
 | `Tab` | Switch between **Traffic**, **Quality** and **Ports** |
 | Start typing | Search; `Enter` opens the first result, `Esc` clears |
@@ -205,10 +207,10 @@ Click an app to read who made it, next to its name:
 - **Linux**: the package it is from, such as *From the package curl*. This works with dpkg,
   RPM, pacman, apk, Snap and Nix.
 
-An app gets a **?** on its icon when it is not signed or not from a package, and a red **!**
+An app gets a gray **?** on its icon when it is not signed or not from a package, and a red **!**
 when it was changed after it was signed. Neither means that the app is dangerous: your own
 programs and most tools from Homebrew are not signed either. It means that nobody confirms
-where the program comes from. When Bytewatch cannot find out, it shows nothing.
+where the program comes from. Point at the row to read the reason at the bottom. When Bytewatch cannot find out, it shows nothing.
 
 ### Connections without encryption
 
@@ -471,7 +473,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: bariiss/bytewatch@v0.9.0
+      - uses: bariiss/bytewatch@v0.9.1
         with:
           command: npm ci
           max-download: 200MB # Optional: fail above this.

@@ -3,7 +3,7 @@
 //! Usage: cargo run --example preview -- OUT.png [light|dark] [WIDTHxHEIGHT] [VIEW] [LANGUAGE]
 //!
 //! VIEW is one of: apps app quality app-quality search about settings languages limit
-//! alerts alert slow small ports vpn vpn-app countries networks call
+//! alerts alert slow small ports vpn vpn-app countries networks call ways
 
 use bytewatch::collect::{Notice, Update};
 use bytewatch::gfx::{Font, png};
@@ -57,7 +57,7 @@ fn main() {
     };
     let mut app = App::new(Font::system().expect("no usable TrueType font found"), host);
     // Name, what started it, download, upload, and how it uses the network.
-    let profile: [(&str, &[&str], f64, f64, Habit); 12] = [
+    let profile: [(&str, &[&str], f64, f64, Habit); 14] = [
         ("Safari", &[], 5.2e6, 1.9e5, Habit::Pages),
         ("FaceTime", &[], 4.6e5, 4.2e5, Habit::Call),
         ("Photos", &[], 3.0e4, 1.9e6, Habit::Transfer(18, 125)),
@@ -70,6 +70,8 @@ fn main() {
         ("sshd", &[], 600.0, 1.0e3, Habit::Call),
         ("Maps", &[], 9.0e4, 4.0e3, Habit::Pages),
         ("Printer", &[], 90.0, 40.0, Habit::Stream(29)),
+        ("git", &["Xcode"], 4.0e5, 9.0e3, Habit::Transfer(60, 66)),
+        ("git", &["deploy.sh", "Terminal"], 9.0e4, 3.0e4, Habit::Stream(37)),
     ];
     // Well-known public services, for the look of the connection list.
     let remotes =
@@ -158,6 +160,9 @@ fn main() {
         for c in "cloudflare".chars() {
             app.handle(Event::Text(c));
         }
+    }
+    if view == "ways" {
+        app.show_ways("git");
     }
     if view == "about" {
         app.show_about();

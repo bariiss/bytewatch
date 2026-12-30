@@ -8,6 +8,7 @@ pub mod icon;
 mod layout;
 mod notes;
 mod page;
+mod rows;
 mod search;
 mod small;
 mod theme;
@@ -25,8 +26,7 @@ use crate::i18n::{Language, Texts, fill};
 use crate::lookup::Lookup;
 use crate::mcp::{self, Desk, Facts, LimitUse};
 use crate::model::{
-    AppId, AppTraffic, Connection, Destination, Flow, Grouping, Model, OpenPort, Rate, Remote, SortBy,
-    UNATTRIBUTED,
+    AppId, AppTraffic, Connection, Destination, Flow, Grouping, Model, OpenPort, Remote, SortBy, UNATTRIBUTED,
 };
 use crate::origin::{self, Origins};
 use crate::quota::{Level, Limit, Meter, Renewal};
@@ -35,8 +35,9 @@ use crate::units::Format;
 use icon::Status;
 use layout::{CONNECTION_ROW, Layout, MARGIN, ROW};
 use page::{Action, Amount, Page, State};
+use rows::{Choice, Row, found_apps, programs};
 use search::{Match, Search, destination_name, destination_query};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -60,7 +61,7 @@ const SAVE_EVERY: f64 = 30.0;
 const FIRST_LIMIT: Limit = Limit { bytes: 5_000_000_000, renewal: Renewal::Monthly(1), metered_only: false };
 
 /// What the window shows about the network.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum View {
     Traffic,
     Quality,
@@ -111,7 +112,7 @@ impl View {
     /// Starts with the most interesting rows.
     fn first_sort(self) -> SortBy {
         match self {
-            Self::Traffic => SortBy::Download,
+            Self::Traffic => SortBy::Total,
             Self::Quality => SortBy::Latency,
             Self::Ports => SortBy::Reach,
         }
@@ -204,6 +205,8 @@ impl Icons {
 enum Link {
     Settings,
     App(AppId),
+    /// Shows or hides the ways a program was started.
+    Ways(String),
     /// To the field for the daily limit of the app that is shown.
     AppLimit,
     /// Turns the alert for the app that is shown on or off.
@@ -261,8 +264,12 @@ pub struct App {
     group: Group,
     sort: SortBy,
     descending: bool,
+    /// How the other views were sorted when the user left them.
+    sorts: HashMap<View, (SortBy, bool)>,
     /// App whose chart and connections are shown.
-    selected: Option<AppId>,
+    selected: Option<Choice>,
+    /// Programs whose ways to start are listed.
+    open: BTreeSet<String>,
     about: bool,
     /// Search words for the app list and for the connections of one app.
     app_query: String,
@@ -272,6 +279,8 @@ pub struct App {
     /// Daily limit of the shown app while it is being typed.
     typed_limit: Option<String>,
     scroll: f32,
+    /// Where the list was before an app was opened.
+    list_scroll: f32,
     pointer: Option<(f32, f32)>,
     size: (f32, f32),
 }
@@ -318,15 +327,18 @@ impl App {
             metered: false,
             view: View::Traffic,
             group: Group::Apps,
-            sort: SortBy::Download,
+            sort: View::Traffic.first_sort(),
             descending: true,
+            sorts: HashMap::new(),
             selected: None,
+            open: BTreeSet::new(),
             about: false,
             app_query: String::new(),
             connection_query: String::new(),
             searching: false,
             typed_limit: None,
             scroll: 0.0,
+            list_scroll: 0.0,
             pointer: None,
             size: DEFAULT_SIZE,
         };
@@ -703,10 +715,10 @@ impl App {
         let bytes =
             if text.trim().is_empty() { Some(0) } else { self.language.texts().units.parse_bytes(&text) };
         match bytes {
-            Some(0) if limits.remove(&app.name).is_none() => Response::Redraw,
+            Some(0) if limits.remove(app.name()).is_none() => Response::Redraw,
             Some(0) => self.change_settings(),
             Some(bytes) => {
-                limits.insert(app.name.clone(), bytes);
+                limits.insert(app.name().to_owned(), bytes);
                 self.change_settings()
             }
             None => Response::Redraw,
@@ -716,10 +728,15 @@ impl App {
     fn follow(&mut self, link: Link) -> Response {
         match link {
             Link::Settings => return self.show_settings(),
-            Link::App(app) => self.select(Some(app)),
+            Link::App(app) => self.select(Some(Choice::Program(app.name))),
+            Link::Ways(name) => {
+                if !self.open.remove(&name) {
+                    self.open.insert(name);
+                }
+            }
             Link::AppLimit => {
                 let app = self.selected.as_ref();
-                let limit = app.and_then(|app| self.settings.alerts.app_limits.get(&app.name));
+                let limit = app.and_then(|app| self.settings.alerts.app_limits.get(app.name()));
                 let text = limit.map(|bytes| self.units().round_bytes(*bytes as f64));
                 self.typed_limit = Some(text.unwrap_or_default());
                 self.searching = false;
@@ -727,8 +744,8 @@ impl App {
             Link::VpnAlert => {
                 if let Some(app) = &self.selected {
                     let apps = &mut self.settings.alerts.vpn_apps;
-                    if !apps.remove(&app.name) {
-                        apps.insert(app.name.clone());
+                    if !apps.remove(app.name()) {
+                        apps.insert(app.name().to_owned());
                     }
                     return self.change_settings();
                 }
@@ -749,25 +766,25 @@ impl App {
             }
             Link::Alert => {
                 let name = self.alerts.pop().map(|alert| alert.app).unwrap_or_default();
-                let apps = self.model().apps.iter().filter(|(id, _)| id.name == name);
-                let app = apps.max_by_key(|(_, app)| app.series.total.sum()).map(|(id, _)| id.clone());
-                if app.is_some() {
-                    self.select(app);
+                let app = Choice::Program(name);
+                if app.find(self.model()).is_some() {
+                    self.select(Some(app));
                 }
             }
         }
         Response::Redraw
     }
 
-    /// Starts each view with the most interesting rows on top.
+    /// Starts each view with the most interesting rows on top, until the user sorts
+    /// it differently.
     fn show(&mut self, view: View) {
         if view == View::Ports {
             self.select(None); // The ports are those of all apps.
         }
+        self.sorts.insert(self.view, (self.sort, self.descending));
         self.view = view;
         self.group = Group::Apps;
-        self.sort = view.first_sort();
-        self.descending = true;
+        (self.sort, self.descending) = self.sorts.get(&view).copied().unwrap_or((view.first_sort(), true));
         self.scroll = 0.0;
         self.about = false;
     }
@@ -858,10 +875,14 @@ impl App {
     /// Chooses what the rows of the traffic view stand for.
     pub fn group(&mut self, group: Group) {
         self.group = group;
-        // The largest part is what the sums are for.
-        self.sort = if group == Group::Apps { self.view.first_sort() } else { SortBy::Total };
+        self.sort = SortBy::Total;
         self.descending = true;
         self.scroll = 0.0;
+    }
+
+    /// Lists the ways a program was started.
+    pub fn show_ways(&mut self, name: &str) {
+        self.open.insert(name.to_owned());
     }
 
     /// Sorting by the same column again reverses the order.
@@ -886,12 +907,12 @@ impl App {
         let sort = (self.sort, self.descending);
         if self.view == View::Ports {
             let rows = found_ports(self.model(), &self.search(), sort);
-            let Some(id) = rows.get(index).filter(|(_, leads)| *leads).map(|(open, _)| open.app.clone())
+            let Some(id) = rows.get(index).filter(|(_, leads)| *leads).map(|(open, _)| open.app.name.clone())
             else {
                 return Response::Nothing;
             };
             self.show(View::Traffic);
-            self.select(Some(id));
+            self.select(Some(Choice::Program(id)));
             return Response::Redraw;
         }
         if let Some(grouping) = self.grouping() {
@@ -903,25 +924,28 @@ impl App {
             self.searching = false;
             return Response::Redraw;
         }
-        let mut rows = found_apps(self.model(), &self.search(), sort);
+        let mut rows = found_apps(self.model(), &self.search(), sort, &self.open);
         if index >= rows.len() {
             return Response::Nothing;
         }
-        let (id, _, found) = rows.swap_remove(index);
-        let id = id.clone();
-        self.select(Some(id));
+        let Row { choice, found, .. } = rows.swap_remove(index);
+        self.select(Some(choice));
         if let Match::Connection(_, words) = found {
             self.connection_query = words;
         }
         Response::Redraw
     }
 
-    fn select(&mut self, app: Option<AppId>) {
+    /// The way back leads to the same place of the list.
+    fn select(&mut self, app: Option<Choice>) {
+        if self.selected.is_none() {
+            self.list_scroll = self.scroll;
+        }
+        self.scroll = if app.is_some() { 0.0 } else { self.list_scroll };
         self.selected = app;
         self.connection_query.clear();
         self.searching = false;
         self.typed_limit = None;
-        self.scroll = 0.0;
     }
 
     fn row_height(&self) -> f32 {
@@ -931,13 +955,13 @@ impl App {
     fn scroll_by(&mut self, by: f32) {
         let sort = (self.sort, self.descending);
         let (selected, search) = (self.selected.as_ref(), self.search());
-        let count = match (selected.and_then(|id| self.model().apps.get(id)), self.grouping()) {
-            (Some(app), _) => found_connections(app, &search, sort).len(),
+        let count = match (selected.and_then(|app| app.find(self.model())), self.grouping()) {
+            (Some((_, app)), _) => found_connections(&app, &search, sort).len(),
             (None, Some(grouping)) => {
                 found_destinations(self.model(), &search, grouping, self.language, sort).0.len()
             }
             (None, None) if self.view == View::Ports => found_ports(self.model(), &search, sort).len(),
-            (None, None) => found_apps(self.model(), &search, sort).len(),
+            (None, None) => found_apps(self.model(), &search, sort, &self.open).len(),
         };
         let end = self.layout().max_scroll(count, self.row_height());
         self.scroll = (self.scroll + by).clamp(0.0, end);
@@ -1185,19 +1209,17 @@ impl App {
         format!("{TITLE}\n{}: {down}\n{}: {up}", texts.download, texts.upload)
     }
 
-    /// The apps that use the network most right now, ready to print.
-    pub fn busiest(&self, count: usize) -> Vec<AppId> {
-        let sum = |rate: Rate| rate.rx + rate.tx;
-        let mut apps: Vec<_> = self.live.apps.iter().map(|(id, app)| (sum(app.series.rate), id)).collect();
-        apps.retain(|(rate, _)| *rate >= 1.0);
-        apps.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-        apps.into_iter().take(count).map(|(_, id)| id.clone()).collect()
+    /// Names of the apps that use the network most right now.
+    pub fn busiest(&self, count: usize) -> Vec<String> {
+        let speeds = rows::speeds(&self.live, |app| app.series.rate);
+        speeds.into_iter().take(count).map(|(_, name, _)| name.to_owned()).collect()
     }
 
     /// An app and its speed, for a menu.
-    pub fn app_line(&self, id: &AppId) -> String {
-        let rate = self.live.apps.get(id).map(|app| app.series.rate).unwrap_or_default();
-        format!("{}   {}", id.name, self.units().rate(rate.rx + rate.tx))
+    pub fn app_line(&self, name: &str) -> String {
+        let speeds = rows::speeds(&self.live, |app| app.series.rate);
+        let speed = speeds.iter().find(|(_, app, _)| *app == name).map_or(0.0, |(speed, ..)| *speed);
+        format!("{name}   {}", self.units().rate(speed))
     }
 
     /// The logo, `size` pixels wide and high.
@@ -1287,8 +1309,8 @@ impl App {
             self.links.clear();
             return &self.canvas.pixels;
         }
-        let selected = self.selected.as_ref().and_then(|id| model.apps.get_key_value(id));
-        let series = selected.map_or(&model.overall, |(_, app)| &app.series);
+        let selected = self.selected.as_ref().and_then(|app| app.find(model));
+        let series = selected.as_ref().map_or(&model.overall, |(_, app)| &app.series);
         frame.tabs(model.diagnosis.finding().is_problem());
         let paused = self.frozen.is_some();
         match self.view {
@@ -1300,7 +1322,7 @@ impl App {
             View::Ports => frame.port_counts(&model.ports),
         }
         frame.chart(series, paused);
-        if let Some((id, app)) = selected {
+        if let Some((id, app)) = &selected {
             let text = self.connection_query.as_str();
             let rows = found_connections(app, &search, sort);
             frame.app_title(id, app.path());
@@ -1347,6 +1369,7 @@ impl App {
             let is_ports = self.view == View::Ports;
             let hint = if is_ports { texts.search_ports } else { texts.search_apps };
             let is_empty;
+            let mut doubt = None;
             frame.search(&Field { text, hint, active: self.searching });
             let (help, counted, shown, all) = match self.view {
                 View::Traffic if let Some(grouping) = grouping => {
@@ -1379,16 +1402,17 @@ impl App {
                     (help, texts.port_count, rows.len(), model.ports.len())
                 }
                 View::Traffic | View::Quality => {
-                    let rows = found_apps(model, &search, sort);
-                    let origin = |id: &AppId, app: &AppTraffic| origin::of_app(id, app, origins);
-                    frame.apps(&rows, sort, self.scroll, model.uses_vpn(), origin);
+                    let rows = found_apps(model, &search, sort, &self.open);
+                    let origin = |row: &Row<'_>| origin::of_app(&row.id(), &row.app, origins);
+                    doubt = frame.apps(&rows, sort, self.scroll, model.uses_vpn(), origin);
                     let is_traffic = self.view == View::Traffic;
                     let help = if is_traffic { texts.help_traffic } else { texts.help_quality };
                     is_empty = model.apps.is_empty();
                     if rows.is_empty() && !is_empty {
                         nothing_found(&mut frame, text);
                     }
-                    (help, texts.app_count, rows.len(), model.apps.len())
+                    let all = model.apps.keys().map(|id| &id.name).collect::<BTreeSet<_>>().len();
+                    (help, texts.app_count, programs(&rows), all)
                 }
             };
             if is_empty && is_ports {
@@ -1396,7 +1420,8 @@ impl App {
             } else if is_empty {
                 frame.empty_list(texts.no_traffic_yet, texts.no_traffic_help);
             }
-            frame.footer(self.notice, &count(texts, counted, shown, all), help, None);
+            let help = doubt.map_or(help.to_owned(), |origin| notes::origin_text(&origin, texts));
+            frame.footer(self.notice, &count(texts, counted, shown, all), &help, None);
         }
         frame.chart_tooltip(series);
         if let Some(alert) = self.alerts.last() {
@@ -1415,15 +1440,6 @@ fn type_into(text: &mut String, c: char) {
     if !c.is_control() && text.chars().count() < LONGEST_AMOUNT {
         text.push(c);
     }
-}
-
-fn found_apps<'a>(
-    model: &'a Model,
-    search: &Search,
-    (by, descending): (SortBy, bool),
-) -> Vec<(&'a AppId, &'a AppTraffic, Match)> {
-    let rows = model.sorted(by, descending).into_iter();
-    rows.filter_map(|(id, app)| Some((id, app, search.app(id, app)?))).collect()
 }
 
 type Flows = Vec<(Destination, Flow)>;
@@ -1529,6 +1545,82 @@ mod tests {
         assert_eq!(app.selected, None);
     }
 
+    /// Traffic of "git", started by each of these.
+    fn started_by(app: &mut App, starters: &[&str]) {
+        let git = |starter: &&str| {
+            let id = AppId { name: "git".into(), via: vec![(*starter).to_owned()] };
+            Usage { owner: Arc::new(Owner { app: id, ..Owner::default() }), ..usage("", 5000, 0) }
+        };
+        let apps = starters.iter().map(git).collect();
+        let reading = Reading { apps, complete: true, ..Reading::default() };
+        app.update(Update { reading, seconds: 1.0, notice: None });
+    }
+
+    #[test]
+    fn a_program_is_one_row_that_opens() {
+        let mut app = app(&["mail"]);
+        started_by(&mut app, &["Terminal", "Editor"]);
+        let rows = |app: &App| {
+            let sort = (app.sort, app.descending);
+            let rows = found_apps(app.model(), &app.search(), sort, &app.open);
+            let total = |row: &Row<'_>| row.app.series.total.sum();
+            rows.iter().map(|row| (row.name().to_owned(), total(row))).collect::<Vec<_>>()
+        };
+        let row = |name: &str, total| (name.to_owned(), total);
+        assert_eq!(rows(&app), [row("git", 10_000), row("mail", 1010)]);
+        assert_eq!(app.app_line("git"), "git   10.0 KB/s");
+        assert_eq!(app.busiest(5), ["git"]);
+
+        let button = link(&mut app, &Link::Ways("git".into()));
+        click(&mut app, button);
+        assert_eq!(rows(&app), [row("git", 10_000), row("git", 5000), row("git", 5000), row("mail", 1010)]);
+        for (width, height) in [(560, 460), (1300, 720)] {
+            app.render(width, height, 1.0, true);
+        }
+        // The program leads to all of it, and each way to its own part.
+        app.render(860, 640, 1.0, true);
+        for (index, choice) in [
+            (0, Choice::Program("git".into())),
+            (1, Choice::Way(AppId { name: "git".into(), via: vec!["Editor".into()] })),
+        ] {
+            app.open_row(index);
+            assert_eq!(app.selected, Some(choice));
+            app.render(860, 640, 1.0, true);
+            app.handle(Event::Key(Key::Escape));
+        }
+        let button = link(&mut app, &Link::Ways("git".into()));
+        click(&mut app, button);
+        assert_eq!(rows(&app).len(), 2);
+
+        // When only one way matches, the row is about that one.
+        type_text(&mut app, "terminal");
+        assert_eq!(rows(&app), [row("git", 5000)]);
+        app.handle(Event::Key(Key::Enter));
+        assert!(matches!(&app.selected, Some(Choice::Way(id)) if id.via == ["Terminal"]));
+    }
+
+    #[test]
+    fn the_way_back_leads_to_the_same_place() {
+        let names: Vec<String> = (0..40).map(|index| format!("app {index}")).collect();
+        let mut app = app(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        app.handle(Event::Scroll(300.0));
+        app.open_row(12);
+        assert_eq!(app.scroll, 0.0);
+        app.handle(Event::Key(Key::Escape));
+        assert_eq!(app.scroll, 300.0);
+    }
+
+    #[test]
+    fn each_view_remembers_how_it_was_sorted() {
+        let mut app = app(&["a", "b"]);
+        assert_eq!((app.sort, app.descending), (SortBy::Total, true));
+        app.sort_by(SortBy::Upload);
+        app.show(View::Quality);
+        assert_eq!(app.sort, SortBy::Latency);
+        app.show(View::Traffic);
+        assert_eq!((app.sort, app.descending), (SortBy::Upload, true));
+    }
+
     #[test]
     fn clicking_below_the_last_row_does_nothing() {
         let mut app = app(&["only"]);
@@ -1588,7 +1680,7 @@ mod tests {
         app.handle(Event::Key(Key::Tab));
         assert_eq!((app.view, app.sort), (View::Ports, SortBy::Reach));
         app.handle(Event::Key(Key::Tab));
-        assert_eq!((app.view, app.sort), (View::Traffic, SortBy::Download));
+        assert_eq!((app.view, app.sort), (View::Traffic, SortBy::Total));
     }
 
     #[test]
@@ -1639,7 +1731,7 @@ mod tests {
         let first = app.layout().row(0, ROW, 0.0);
         click(&mut app, first);
         assert_eq!((app.group, app.query()), (Group::Apps, "United States"));
-        assert_eq!(found_apps(app.model(), &app.search(), (app.sort, true)).len(), 2);
+        assert_eq!(found_apps(app.model(), &app.search(), (app.sort, true), &app.open).len(), 2);
         app.handle(Event::Key(Key::Escape));
 
         let networks = link(&mut app, &Link::Group(Group::Networks));
@@ -1647,7 +1739,7 @@ mod tests {
         type_text(&mut app, "google");
         app.handle(Event::Key(Key::Enter));
         assert_eq!((app.group, app.query()), (Group::Apps, "AS15169"));
-        assert_eq!(found_apps(app.model(), &app.search(), (app.sort, true)).len(), 2);
+        assert_eq!(found_apps(app.model(), &app.search(), (app.sort, true), &app.open).len(), 2);
     }
 
     #[test]
@@ -1710,9 +1802,9 @@ mod tests {
     #[test]
     fn menus_list_the_busiest_apps() {
         let app = app(&["small", "large"]);
-        assert_eq!(app.busiest(1), ["large".into()]);
-        assert_eq!(app.app_line(&"large".into()), "large   2.01 KB/s");
-        assert_eq!(app.app_line(&"gone".into()), "gone   0 B/s");
+        assert_eq!(app.busiest(1), ["large"]);
+        assert_eq!(app.app_line("large"), "large   2.01 KB/s");
+        assert_eq!(app.app_line("gone"), "gone   0 B/s");
         assert_eq!(app.status_text(), "Bytewatch\nDownload: 9.00 KB/s\nUpload: 90 B/s");
     }
 
@@ -2145,8 +2237,8 @@ mod tests {
         let reading = Reading { apps: vec![plain], ..Reading::default() };
         app.update(Update { reading, seconds: 1.0, notice: None });
         app.app_query = ENGLISH.not_encrypted.to_owned();
-        let rows = found_apps(&app.live, &app.search(), (SortBy::Name, false));
-        assert_eq!(rows.iter().map(|(id, ..)| id.name.as_str()).collect::<Vec<_>>(), ["b"]);
+        let rows = found_apps(&app.live, &app.search(), (SortBy::Name, false), &app.open);
+        assert_eq!(rows.iter().map(Row::name).collect::<Vec<_>>(), ["b"]);
     }
 
     #[test]
