@@ -4,8 +4,6 @@ use super::Texts;
 use crate::units::PLAIN;
 
 pub const TEXTS: Texts = Texts {
-    small_rows: "दिखने वाली पंक्तियाँ",
-    small_drag: "ऊँचाई बदलने के लिए निचला किनारा खींचें। ऐप आपके चुने हुए क्रम में दिखेंगे।",
     small_selected: "चुने हुए",
     small_busiest: "सबसे सक्रिय",
     pick_apps: "ऐप चुनें",

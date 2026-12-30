@@ -4,8 +4,6 @@ use super::Texts;
 use crate::units::{Format, PLAIN};
 
 pub const TEXTS: Texts = Texts {
-    small_rows: "Filas visibles",
-    small_drag: "Arrastra el borde inferior para ajustar la altura. Las apps aparecen en el orden elegido.",
     small_selected: "Elegidas",
     small_busiest: "Más activas",
     pick_apps: "Elegir apps",

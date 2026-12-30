@@ -4,8 +4,6 @@ use super::Texts;
 use crate::units::PLAIN;
 
 pub const TEXTS: Texts = Texts {
-    small_rows: "الصفوف الظاهرة",
-    small_drag: "اسحب الحافة السفلية لتغيير الارتفاع. تظهر التطبيقات بترتيب اختيارك لها.",
     small_selected: "المحددة",
     small_busiest: "الأكثر نشاطًا",
     pick_apps: "اختر التطبيقات",

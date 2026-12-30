@@ -4,8 +4,6 @@ use super::Texts;
 use crate::units::PLAIN;
 
 pub const TEXTS: Texts = Texts {
-    small_rows: "表示行数",
-    small_drag: "下端をドラッグして高さを変更できます。アプリは選択した順に表示されます。",
     small_selected: "選択したアプリ",
     small_busiest: "通信量順",
     pick_apps: "アプリを選択",

@@ -32,7 +32,6 @@ pub enum Action {
     Events,
     History,
     SmallOptions,
-    SmallRows(u8),
     SmallCustom(bool),
     SmallApp(usize),
     PublicIp,
@@ -135,11 +134,13 @@ const FLAG: (f32, f32) = (22.0, 14.0);
 impl Page {
     pub fn report(app: &super::App, report: Action, selected: Option<u8>) -> Self {
         let (canvas, layout, texts, units) = (&app.canvas, app.layout(), app.texts(), app.units());
-        let width = (layout.width - 40.).min(640.);
+        let width =
+            if report == Action::SmallOptions { layout.width - 16. } else { (layout.width - 40.).min(640.) };
         let left = (layout.width - width) / 2.;
         let mut page = Builder { canvas, left, width, y: layout.page().y, card: 0, parts: Vec::new() };
         if report == Action::SmallOptions {
             page.small_options(app);
+            return Self { height: page.y + 6. - layout.page().y, parts: page.parts };
         } else if report == Action::PublicIp {
             page.ip_report(app);
         } else if report == Action::History {
@@ -357,44 +358,29 @@ struct Builder<'a> {
 
 impl Builder<'_> {
     fn small_options(&mut self, app: &super::App) {
-        use crate::settings::MAX_SMALL_ROWS;
         let Some(open) = &app.page else { return };
-        let (settings, texts) = (&app.settings, app.texts());
-        let rows = settings.small_rows;
-        self.open_card(texts.general);
-        let label = format!("{}    {rows}", texts.small_rows);
-        let area = self.row(&label, Some(texts.small_drag), 92.);
-        for (offset, text, next) in [(0., "−", rows - 1), (48., "+", rows + 1)] {
-            let button = Rect { x: area.x + offset, w: 44., ..area };
-            let action = (1..=MAX_SMALL_ROWS).contains(&next).then_some(Action::SmallRows(next));
-            self.add(button, Shape::Button(text.into()), action);
-        }
-        self.choice(texts.apps, None, [false, true], settings.small_custom, Action::SmallCustom, |custom| {
-            if custom { texts.small_selected } else { texts.small_busiest }.into()
-        });
-        self.close_card();
-        let selected = &settings.small_apps;
-        let count = format!("{} / {MAX_SMALL_ROWS}", selected.len());
-        let count = if app.is_rtl() { crate::i18n::isolate(&count) } else { count };
-        self.open_card(&format!("{}    {count}", texts.pick_apps));
+        let selected = &app.settings.small_apps;
+        // Fit complete rows at the resting position, including the shortest
+        // window. Leave space for rounded bottom corners.
+        let space = (app.layout().page().h - 6.).max(32.);
+        let row_height = (space / (space / 32.).floor()).floor().min(38.);
         if open.small_choices.is_empty() {
-            self.row(texts.no_traffic_yet, None, 0.);
+            let text = self.canvas.elide(app.texts().no_traffic_yet, TEXT, self.width - 12.);
+            self.add(Rect::new(self.left + 6., self.y, self.width - 12., 36.), Shape::Help(text), None);
+            self.y += 36.;
         }
         for (index, name) in open.small_choices.iter().enumerate() {
             let order = selected.iter().position(|app| app == name);
             let path = app.live.apps.get(&name.as_str().into()).map_or("", |app| app.path());
-            let area = Rect::new(self.left, self.y, self.width, 44.);
-            let enabled = order.is_some() || selected.len() < usize::from(MAX_SMALL_ROWS);
+            let area = Rect::new(self.left, self.y, self.width, row_height);
+            let enabled = order.is_some() || selected.len() < usize::from(crate::settings::MAX_SMALL_ROWS);
             self.add(
                 area,
                 Shape::SmallApp(name.clone(), path.to_owned(), order),
                 enabled.then_some(Action::SmallApp(index)),
             );
-            let toggle = Rect::new(area.right() - PADDING - 42., self.y + 10., 42., 24.);
-            self.add(toggle, Shape::Toggle(order.is_some()), None);
             self.y += area.h;
         }
-        self.close_card();
     }
 
     fn ip_report(&mut self, app: &super::App) {
@@ -785,17 +771,20 @@ impl Frame<'_> {
             }
             Shape::Button(text) => self.button(area, text),
             Shape::SmallApp(name, path, order) => {
-                let x = area.x + PADDING;
+                let x = area.x + 8.;
                 if hovered {
-                    self.canvas.rounded_rect(area, 12., t.raised, 0.65);
+                    self.canvas.rounded_rect(area, 9., t.raised, 0.85);
                 }
                 self.app_icon(Rect::new(x, y - 10., 20., 20.), name, path);
-                let text = self.canvas.elide(self.app_name(name), TEXT, area.w - 166.);
-                self.label(&text, (x + 30., y), TEXT, t.text, Align::Left);
+                let text = self.canvas.elide(self.app_name(name), TEXT, area.w - 80.);
+                self.label(&text, (x + 28., y), TEXT, t.text, Align::Left);
+                let cx = area.right() - 22.;
                 if let Some(index) = order {
-                    let cx = area.right() - 84.;
-                    self.canvas.circle((cx, y), 11., t.tint);
-                    self.label(&(index + 1).to_string(), (cx, y), bold(11.), t.on_tint, Align::Center);
+                    self.canvas.circle((cx, y), 10., t.accent);
+                    self.label(&(index + 1).to_string(), (cx, y), bold(11.), t.on_accent, Align::Center);
+                } else {
+                    self.canvas.circle((cx, y), 9., t.neutral);
+                    self.canvas.circle((cx, y), 7.5, if hovered { t.raised } else { t.surface });
                 }
             }
             Shape::Primary(text) => {

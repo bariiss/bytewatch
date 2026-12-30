@@ -27,6 +27,14 @@ pub fn settings_button() -> Rect {
     Rect::new(WIDTH - 60., 7., 24., 24.)
 }
 
+pub fn mode(custom: bool) -> Rect {
+    Rect::new(if custom { 123. } else { 10. }, 10., 113., 32.)
+}
+
+pub fn confirm() -> Rect {
+    Rect::new(WIDTH - 42., 10., 32., 32.)
+}
+
 const PADDING: f32 = 14.0;
 /// All speeds are averages over this many seconds, so that the list stays calm.
 const CALM: f64 = 3.0;
@@ -37,6 +45,41 @@ pub fn expand_button() -> Rect {
 }
 
 impl Frame<'_> {
+    pub fn small_options_bar(&mut self, selected: bool) {
+        let t = self.theme;
+        let track = Rect { w: 2. * mode(false).w, ..mode(false) };
+        self.canvas.rounded_rect(track, 16., t.raised, 1.);
+        for (custom, label) in [(false, self.texts.small_busiest), (true, self.texts.small_selected)] {
+            let area = mode(custom);
+            let active = custom == selected;
+            if active {
+                self.canvas.rounded_rect(
+                    Rect::new(area.x + 2., area.y + 2., area.w - 4., 28.),
+                    14.,
+                    t.accent,
+                    1.,
+                );
+            }
+            let color = if active {
+                t.on_accent
+            } else if self.hovers(area) {
+                t.text
+            } else {
+                t.muted
+            };
+            let size = if self.canvas.text_width(label, 12.) > area.w - 12. { 10. } else { 12. };
+            let text = self.canvas.elide(label, size, area.w - 10.);
+            self.label(&text, (area.x + area.w / 2., 26.), size, color, Align::Center);
+        }
+        let button = confirm();
+        let fill = if self.hovers(button) { t.grid } else { t.tint };
+        self.canvas.rounded_rect(button, 16., fill, 1.);
+        self.left_to_right(button, |frame, area| {
+            let (x, y) = (area.x + 16., area.y + 16.);
+            frame.canvas.polyline(&[(x - 6., y), (x - 2., y + 4.), (x + 6., y - 5.)], 2., t.on_tint);
+        });
+    }
+
     pub fn small(&mut self, model: &Model, settings: &Settings, height: f32, resizing: bool) {
         let (t, texts, units) = (self.theme, self.texts, self.units);
         if !cfg!(target_os = "macos") {

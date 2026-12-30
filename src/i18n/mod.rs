@@ -347,8 +347,6 @@ texts! {
     app_limit_reached,
 
     small_window,
-    small_rows,
-    small_drag,
     small_selected,
     small_busiest,
     pick_apps,

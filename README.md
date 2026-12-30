@@ -254,10 +254,11 @@ bottom edge to show 1–20 rows while keeping the width fixed. Drag anywhere
 else on the body to move the window.
 
 Click the gear in the small window or go to **Settings → Small window**.
-Use **−** and **+** to change the row count. Pick apps to keep them in the
-order you select them, even while idle. Switch back to **Busiest** without
-losing your selection. **Done** returns to the small window if you came from
-there. The arrows, `Enter` or `Cmd+T` (`Ctrl+T`) lead back to the full window.
+Scroll the compact list and click apps to keep them in the order you select
+them, even while idle. Switch back to **Busiest** without losing your selection.
+The checkmark, Enter or Esc returns to the previous view. Drag the bottom edge
+of the traffic display to make room for more selected apps. The arrows,
+`Enter` or `Cmd+T` (`Ctrl+T`) lead back to the full window.
 Bytewatch remembers the height and selection.
 
 ### Search

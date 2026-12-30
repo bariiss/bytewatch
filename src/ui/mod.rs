@@ -254,7 +254,6 @@ enum Link {
 struct OpenPage {
     /// Stable control indices even if another program starts during a click.
     small_choices: Vec<String>,
-    return_small: bool,
     ip: [IpCheck; 2],
     days: Option<u8>,
     report: Option<Action>,
@@ -667,7 +666,22 @@ impl App {
 
     /// Whether the window is the small one that stays on top.
     pub fn is_small(&self) -> bool {
-        self.settings.small_window
+        self.settings.small_window || self.small_options()
+    }
+
+    fn small_options(&self) -> bool {
+        self.page.as_ref().is_some_and(|open| open.report == Some(Action::SmallOptions))
+    }
+
+    fn close_small_options(&mut self) -> Response {
+        self.pointer = None;
+        if self.settings.small_window {
+            self.page = None;
+            Response::Redraw
+        } else {
+            self.page = Some(OpenPage::default());
+            Response::SettingsChanged
+        }
     }
 
     /// Size of the small window in logical points.
@@ -678,7 +692,7 @@ impl App {
 
     /// Chooses the kind of window. The system has to follow.
     pub fn show_small(&mut self, small: bool) -> Response {
-        if self.settings.small_window == small {
+        if self.settings.small_window == small && !self.small_options() {
             return Response::Redraw;
         }
         // Takes over what was being typed.
@@ -864,7 +878,7 @@ impl App {
     }
 
     fn handle_placed(&mut self, event: Event) -> Response {
-        if self.is_small() {
+        if self.is_small() && !self.small_options() {
             return self.handle_small(event);
         }
         if self.page.is_some() && !self.about {
@@ -1542,6 +1556,9 @@ impl App {
     }
 
     fn handle_page(&mut self, event: Event) -> Response {
+        if self.small_options() && matches!(event, Event::Key(Key::Enter | Key::Escape | Key::Small)) {
+            return self.close_small_options();
+        }
         if matches!(event, Event::Key(Key::Enter))
             && self.page.as_ref().is_some_and(|open| open.report == Some(Action::PublicIp))
         {
@@ -1556,9 +1573,6 @@ impl App {
             Event::Click(x, y) => return self.click_page((x, y)),
             Event::Key(Key::Enter) => return self.finish_editing(),
             Event::Key(Key::Escape) => {
-                if self.page.as_ref().is_some_and(|page| page.return_small) {
-                    return self.show_small(true);
-                }
                 let open = self.page.take().filter(|open| open.editing.is_some());
                 self.page = open.map(|open| OpenPage { editing: None, ..open });
             }
@@ -1596,15 +1610,24 @@ impl App {
     fn click_page(&mut self, at: (f32, f32)) -> Response {
         let layout = self.layout();
         let scroll = self.page.as_ref().map_or_default(|open| open.scroll);
-        let done = layout.done_button(self.button_width(self.texts().done)).contains(at);
+        if self.small_options() && at.1 < layout.page().y {
+            if small::confirm().contains(at) {
+                return self.close_small_options();
+            }
+            for custom in [false, true] {
+                if small::mode(custom).contains(at) {
+                    return self.act(Action::SmallCustom(custom));
+                }
+            }
+            return Response::MoveWindow;
+        }
+        let done =
+            !self.small_options() && layout.done_button(self.button_width(self.texts().done)).contains(at);
         let page = self.page().filter(|_| layout.page().contains(at));
         let action = page.and_then(|page| page.action_at(at, scroll));
         // Clicking somewhere else is the same as pressing Enter.
         let finished = self.finish_editing();
         if done {
-            if self.page.as_ref().is_some_and(|page| page.return_small) {
-                return self.show_small(true);
-            }
             self.page = None;
             return Response::Redraw.max(finished);
         }
@@ -1644,20 +1667,14 @@ impl App {
         let settings = &mut self.settings;
         match action {
             Action::SmallOptions => {
-                let return_small = settings.small_window;
                 let mut choices = settings.small_apps.clone();
                 let seen: BTreeSet<_> = self.live.apps.keys().map(|id| &id.name).collect();
                 choices.extend(seen.into_iter().filter(|name| !settings.small_apps.contains(name)).cloned());
-                let response = self.show_settings();
-                self.page = Some(OpenPage {
-                    report: Some(action),
-                    small_choices: choices,
-                    return_small,
-                    ..OpenPage::default()
-                });
-                return response.max(Response::Redraw);
+                self.pointer = None;
+                self.page =
+                    Some(OpenPage { report: Some(action), small_choices: choices, ..OpenPage::default() });
+                return if settings.small_window { Response::Redraw } else { Response::SettingsChanged };
             }
-            Action::SmallRows(rows) => settings.small_rows = rows.clamp(1, crate::settings::MAX_SMALL_ROWS),
             Action::SmallCustom(custom) => settings.small_custom = custom,
             Action::SmallApp(index) => {
                 let Some(name) = self.page.as_ref().and_then(|page| page.small_choices.get(index)) else {
@@ -1668,7 +1685,6 @@ impl App {
                     apps.remove(index);
                 } else if apps.len() < usize::from(crate::settings::MAX_SMALL_ROWS) {
                     apps.push(name.clone());
-                    settings.small_rows = settings.small_rows.max(apps.len() as u8);
                 }
                 settings.small_custom = !apps.is_empty();
             }
@@ -1948,6 +1964,14 @@ impl App {
             cursor,
             newer,
         };
+        if let (Some(page), Some(open)) = (&page, &self.page)
+            && open.report == Some(Action::SmallOptions)
+        {
+            frame.small_options_bar(self.settings.small_custom);
+            frame.page(page, open.scroll);
+            self.links.clear();
+            return &self.canvas.pixels;
+        }
         if self.settings.small_window {
             frame.small(model, &self.settings, size.1, self.small_drag.is_some());
             self.links.clear();
@@ -1958,7 +1982,6 @@ impl App {
                 Some(Action::Events) => texts.events,
                 Some(Action::History) => texts.history,
                 Some(Action::PublicIp) => texts.my_ip,
-                Some(Action::SmallOptions) => texts.small_window,
                 _ => texts.settings,
             };
             frame.page_toolbar(title, texts.done);
@@ -3246,35 +3269,59 @@ mod tests {
 
     #[test]
     fn small_window_gear_selects_apps_in_order_and_returns_to_the_same_window() {
+        fn toggle(app: &mut App, index: usize) {
+            app.render(290, 154, 1., true);
+            let row = app.page().unwrap().area_of(Action::SmallApp(index)).unwrap();
+            let scroll = app.page.as_ref().unwrap().scroll;
+            click(app, Rect { y: row.y - scroll, ..row });
+        }
         let mut app = app(&["browser", "mail", "terminal"]);
         app.show_small(true);
         app.render(290, 154, 1., true);
-        assert_eq!(click(&mut app, small::settings_button()), Response::SettingsChanged);
-        assert!(!app.is_small());
-        press(&mut app, Action::SmallRows(2));
-        press(&mut app, Action::SmallRows(1));
-        press(&mut app, Action::SmallApp(2));
+        assert_eq!(click(&mut app, small::settings_button()), Response::Redraw);
+        assert!(app.is_small() && app.small_options() && app.settings.small_window);
+        assert_eq!(app.small_size(), (290., 154.));
+        app.handle(Event::Scroll(100.));
+        toggle(&mut app, 2);
         measure(&mut app, "another", 100);
-        press(&mut app, Action::SmallApp(0));
+        app.handle(Event::Scroll(-100.));
+        toggle(&mut app, 0);
         assert_eq!(app.settings.small_apps, ["terminal", "browser"]);
         assert!(app.settings.small_custom);
-        assert_eq!(app.settings.small_rows, 2);
-        press(&mut app, Action::SmallCustom(false));
+        assert_eq!(app.settings.small_rows, 3);
+        click(&mut app, small::mode(false));
         assert!(!app.settings.small_custom);
-        press(&mut app, Action::SmallCustom(true));
-        let done = app.layout().done_button(app.button_width(app.texts().done));
-        assert_eq!(click(&mut app, done), Response::SettingsChanged);
-        assert!(app.is_small());
-        assert_eq!(app.small_size(), (290., 132.));
-        app.render(290, 132, 1., false);
+        click(&mut app, small::mode(true));
+        assert_eq!(click(&mut app, small::confirm()), Response::Redraw);
+        assert!(app.is_small() && app.page.is_none());
+        assert_eq!(app.small_size(), (290., 154.));
+        app.render(290, 154, 1., false);
         app.show_settings();
-        press(&mut app, Action::SmallOptions);
-        press(&mut app, Action::SmallApp(0));
+        assert_eq!(press(&mut app, Action::SmallOptions), Response::SettingsChanged);
+        assert!(app.is_small() && !app.settings.small_window);
+        toggle(&mut app, 0);
         assert_eq!(app.settings.small_apps, ["browser"]);
-        press(&mut app, Action::SmallApp(1));
+        toggle(&mut app, 1);
         assert!(app.settings.small_apps.is_empty() && !app.settings.small_custom);
-        key(&mut app, Key::Escape);
+        assert_eq!(key(&mut app, Key::Escape), Response::SettingsChanged);
         assert!(!app.is_small());
+        assert!(app.page.as_ref().unwrap().report.is_none());
+    }
+
+    #[test]
+    fn app_picker_does_not_resize_an_eleven_row_window_or_show_window_controls() {
+        let mut app = app(&["a", "b"]);
+        app.settings.small_rows = 11;
+        app.show_small(true);
+        app.render(580, 660, 2., true);
+        assert_eq!(click(&mut app, small::settings_button()), Response::Redraw);
+        app.render(580, 660, 2., true);
+        assert_eq!(app.small_size(), (290., 330.));
+        assert_eq!(app.page().unwrap().actions(), [Action::SmallApp(0), Action::SmallApp(1)]);
+        assert!(app.is_small() && app.links.is_empty());
+        assert_eq!(key(&mut app, Key::Enter), Response::Redraw);
+        assert!(app.is_small() && app.page.is_none());
+        assert_eq!(app.small_size(), (290., 330.));
     }
 
     #[test]
