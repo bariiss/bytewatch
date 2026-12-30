@@ -80,8 +80,7 @@ pub fn remote_shell() -> Command {
 /// A program of Windows. The name alone would also find one in our own folder.
 #[cfg(windows)]
 fn system_program(name: &str) -> std::path::PathBuf {
-    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    std::path::PathBuf::from(windows).join("System32").join(name)
+    os::system_folder().join(name)
 }
 
 /// Keeps Windows from opening a terminal window for a program.

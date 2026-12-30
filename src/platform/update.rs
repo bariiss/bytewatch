@@ -14,6 +14,9 @@ pub fn newest() -> Option<Version> {
     #[cfg(target_os = "linux")]
     let answer = answer.or_else(|_| {
         let mut wget = Command::new("wget");
+        // Without the settings of the user, like below. The small wget of BusyBox has none,
+        // and no option to leave them out.
+        wget.env("HOME", "/").env_remove("WGETRC");
         ask(wget.args(["-q", "-T", "20", "-U", "bytewatch", "-O", "-", ADDRESS]))
     });
     Version::of_release(&answer.ok()?)
@@ -25,6 +28,9 @@ fn curl() -> Command {
         windows => super::system_program("curl.exe"),
         _ => "curl",
     });
+    // Bytewatch can have more rights than the user, so the settings of the user must not
+    // decide what curl does. This only works as the first option.
+    curl.arg("--disable").env_remove("SSLKEYLOGFILE");
     curl.args(["--silent", "--fail", "--location", "--proto", "=https", "--max-time", "30"]);
     curl.args(["--user-agent", "bytewatch", ADDRESS]);
     curl
@@ -67,6 +73,11 @@ mod tests {
         assert!(command_for("/opt/homebrew/Cellar/bytewatch/0.9.1/bin/bytewatch").starts_with("brew"));
         assert!(command_for(r"\\?\C:\Users\me\.cargo\bin\bytewatch.exe").starts_with("cargo"));
         assert_eq!(command_for("/usr/bin/bytewatch"), "");
+    }
+
+    #[test]
+    fn curl_ignores_the_settings_of_the_user() {
+        assert_eq!(curl().get_args().next().unwrap(), "--disable");
     }
 
     #[test]

@@ -15,6 +15,9 @@ pub const LONGEST_SPAN: f64 = 600.0;
 /// Connections remembered per app. The longest idle ones are dropped first.
 const MAX_CONNECTIONS: usize = 500;
 
+/// Apps remembered. The longest idle ones are dropped first.
+const MAX_APPS: usize = 5000;
+
 /// Programs remembered per app. Few apps consist of more.
 const MAX_PROGRAMS: usize = 16;
 
@@ -588,13 +591,12 @@ impl AppTraffic {
             }
         }
         self.series.push(sum, seconds);
-        if self.connections.len() > MAX_CONNECTIONS {
-            let mut idle: Vec<u32> = self.connections.values().map(|c| c.idle).collect();
-            // Leave some room, so this does not run after every reading.
-            let (_, limit, _) = idle.select_nth_unstable(MAX_CONNECTIONS / 10 * 9);
-            let limit = (*limit).max(1);
-            self.connections.retain(|_, connection| connection.idle < limit);
-        }
+        drop_idle(&mut self.connections, MAX_CONNECTIONS, |connection| connection.idle);
+    }
+
+    /// Readings since the last traffic.
+    fn idle(&self) -> u32 {
+        self.connections.values().map(|connection| connection.idle).min().unwrap_or(u32::MAX)
     }
 
     /// Everything that the same program did, no matter what started it.
@@ -656,6 +658,17 @@ impl AppTraffic {
         let mut rows: Vec<_> = self.connections.iter().map(|(remote, c)| (*remote, c)).collect();
         sort(&mut rows, by, descending, |(remote, _)| *remote, |(_, c)| (c.rate, c.total, c.quality));
         rows
+    }
+}
+
+/// Drops the longest idle entries when there are too many. Those that are busy stay.
+fn drop_idle<K, V>(entries: &mut HashMap<K, V>, most: usize, idle: impl Fn(&V) -> u32) {
+    if entries.len() > most {
+        let mut all: Vec<u32> = entries.values().map(&idle).collect();
+        // Leave some room, so this does not run after every reading.
+        let (_, limit, _) = all.select_nth_unstable(most / 10 * 9);
+        let limit = (*limit).max(1);
+        entries.retain(|_, entry| idle(entry) < limit);
     }
 }
 
@@ -805,6 +818,7 @@ impl Model {
                 self.apps.insert(id, app);
             }
         }
+        drop_idle(&mut self.apps, MAX_APPS, AppTraffic::idle);
         self.calls.update(&in_calls, seconds);
         self.diagnosis.update(&self.overall, &self.apps, strain, seconds);
     }
@@ -1116,6 +1130,21 @@ mod tests {
         assert_eq!(rows[0].0.unwrap().to_string(), "0.0.0.1:443 TCP");
         assert_eq!((rows[0].1.total, rows[0].1.rate), (t(15, 1), Rate::default()));
         assert_eq!((rows[1].1.total, rows[1].1.rate.rx), (t(5, 0), 2.0));
+    }
+
+    #[test]
+    fn old_apps_make_room_for_new_ones() {
+        let mut m = Model::default();
+        for round in 0..14 {
+            let names: Vec<String> = (0..500).map(|number| format!("{round}-{number}")).collect();
+            let mut apps: Vec<_> = names.iter().map(|name| (&name[..], t(1, 0))).collect();
+            apps.push(("busy", t(1, 0)));
+            m.apply(reading(t(501, 0), &apps, true), 1.0);
+        }
+        assert!(m.apps.len() <= MAX_APPS && m.apps.len() > MAX_APPS / 2, "{}", m.apps.len());
+        assert!(m.apps.contains_key(&"13-0".into()) && !m.apps.contains_key(&"0-0".into()));
+        assert_eq!(m.apps[&"busy".into()].series.total, t(14, 0));
+        assert_eq!(m.overall.total, t(14 * 501, 0));
     }
 
     #[test]

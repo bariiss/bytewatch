@@ -36,9 +36,11 @@ echo "measured $measured MB, expected about $expected MB"
 # One command, measured by "bytewatch run". Several requests over one connection,
 # because Windows only measures the latency when a program sends something.
 part="https://speed.cloudflare.com/__down?bytes=$((megabytes / downloads))000000"
-# It can still miss it, so there are several attempts.
+# It can still miss it, so there are several attempts. What curl itself counted tells whether
+# a wrong number comes from Bytewatch or from the download.
 for _ in 1 2 3 4 5 6 7 8; do
-	${run[@]+"${run[@]}"} "$bytewatch" run -- curl --silent --fail --limit-rate 10M \
+	${run[@]+"${run[@]}"} "$bytewatch" run -- curl --silent --show-error --fail \
+		--limit-rate 10M --write-out 'curl: status %{http_code}, %{size_download} bytes in %{time_total} s\n' \
 		--output /dev/null "$part" --output /dev/null "$part" --output /dev/null "$part" 2> "$output"
 	cat "$output"
 	! grep -q '^Latency ' "$output" || break

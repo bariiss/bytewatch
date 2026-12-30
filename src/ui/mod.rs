@@ -212,7 +212,12 @@ pub struct Icons {
 
 impl Icons {
     fn get(&mut self, path: &str) -> Option<&Image> {
+        /// Drawn icons to keep. Another computer could make up paths without end.
+        const MOST: usize = 5000;
         if !self.known.contains_key(path) {
+            if self.known.len() >= MOST {
+                self.known.clear();
+            }
             self.known.insert(path.to_owned(), (self.load)(path));
         }
         self.known[path].as_ref()
@@ -445,7 +450,9 @@ impl App {
             self.save_usage();
         }
         self.live.apply(update.reading, update.seconds);
-        self.origins.update(self.live.programs());
+        if !self.is_remote() {
+            self.origins.update(self.live.programs()); // The files are on this computer.
+        }
         if let Some(alert) = self.watcher.call(&self.live, update.seconds, &self.settings.alerts) {
             messages.push(notes::alert_text(&alert, self.language, &self.units()));
             self.alerts.push(alert);

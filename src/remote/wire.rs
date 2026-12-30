@@ -15,6 +15,8 @@ const FORMAT: u64 = 1;
 const MAX_PROGRAMS: usize = 5000;
 const LONGEST_NAME: usize = 200;
 const LONGEST_PATH: usize = 4096;
+/// Open ports, and connections with traffic, in one line.
+const MAX_ENTRIES: usize = 50_000;
 /// Programs that started another one, and so on.
 const MAX_STARTERS: usize = 32;
 
@@ -159,16 +161,17 @@ impl Reader {
                 let owner = Arc::clone(self.program(program)?);
                 Some(Listener { owner, address: address.text()?.parse().ok()?, port: small(port)? })
             };
-            self.listeners = ports.list().iter().filter_map(listener).collect();
+            self.listeners = ports.list().iter().take(MAX_ENTRIES).filter_map(listener).collect();
         }
         let flag = |name| line.get(name) == Some(&Value::Bool(true));
         let sites = list(&line, "sites").iter().filter_map(|site| {
             let [address, name] = site.list() else { return None };
             Some((address.text()?.parse().ok()?, clean_name(name.text()?)?))
         });
+        let apps = list(&line, "apps").iter().take(MAX_ENTRIES);
         let reading = Reading {
             total: read_traffic(line.get("total")?)?,
-            apps: list(&line, "apps").iter().filter_map(|usage| self.usage(usage)).collect(),
+            apps: apps.filter_map(|usage| self.usage(usage)).collect(),
             complete: flag("complete"),
             interfaces: Vec::new(),
             sites: sites.collect(),

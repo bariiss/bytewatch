@@ -97,10 +97,14 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("bw-open-{}", std::process::id()));
         fs::create_dir_all(folder.join("mcp")).unwrap();
         fs::set_permissions(folder.join("mcp"), fs::Permissions::from_mode(0o755)).unwrap();
-        let _socket = UnixListener::bind(folder.join("mcp/socket")).unwrap();
+        let socket = UnixListener::bind(folder.join("mcp/socket")).unwrap();
         assert_eq!(connect(&folder).err().unwrap().kind(), ErrorKind::PermissionDenied);
-        drop(_socket);
-        // Whoever listens closes the folder first, and takes over what a crash left.
+        drop(socket);
+        // A program that another test starts can keep the socket open for a while. So what
+        // a crash left is a file here that nobody can answer.
+        fs::remove_file(folder.join("mcp/socket")).unwrap();
+        fs::write(folder.join("mcp/socket"), "").unwrap();
+        // Whoever listens closes the folder first, and takes over.
         let listener = Listener::open(&folder).unwrap();
         let mode = |path: &str| fs::metadata(folder.join(path)).unwrap().mode() & 0o777;
         assert_eq!((mode("mcp"), mode("mcp/socket")), (0o700, 0o600));

@@ -359,6 +359,7 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLocalTime(time: *mut [u16; 8]);
+    fn GetSystemDirectoryW(folder: *mut u16, len: u32) -> u32;
     fn GetUserPreferredUILanguages(flags: u32, count: *mut u32, names: *mut u16, len: *mut u32) -> i32;
     fn OpenProcess(access: u32, inherit: i32, process: u32) -> Handle;
     fn CloseHandle(handle: Handle) -> i32;
@@ -386,6 +387,17 @@ fn wide(text: &str) -> Vec<u16> {
 
 pub fn draw_text() -> Option<DrawText> {
     Some(text::draw)
+}
+
+/// Asks the system, because the user can change environment variables, and we may have
+/// more rights than the user.
+pub fn system_folder() -> PathBuf {
+    let mut folder = [0u16; 260];
+    // SAFETY: the pointer and length describe `folder`.
+    let len = unsafe { GetSystemDirectoryW(folder.as_mut_ptr(), folder.len() as u32) } as usize;
+    // A longer folder would give the length that it needs instead.
+    let folder = folder.get(..len).filter(|folder| !folder.is_empty());
+    folder.map_or_else(|| r"C:\Windows\System32".into(), |folder| String::from_utf16_lossy(folder).into())
 }
 
 pub fn settings_folder() -> Option<PathBuf> {
@@ -1011,7 +1023,7 @@ fn show_in_folder(window: Handle, path: &str) {
 }
 
 fn explorer() -> Option<String> {
-    PathBuf::from(std::env::var_os("SystemRoot")?).join("explorer.exe").into_os_string().into_string().ok()
+    system_folder().parent()?.join("explorer.exe").into_os_string().into_string().ok()
 }
 
 /// Starts Windows Explorer with the rights of the desktop instead of our own. It opens
