@@ -478,6 +478,7 @@ texts! {
     no_latency,
     selected_range,
     active_only,
+    show_all_apps,
     pin_app,
     unpin_app,
     coverage,

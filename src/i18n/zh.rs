@@ -241,6 +241,7 @@ pub const TEXTS: Texts = Texts {
     no_latency: "未测量",
     selected_range: "选区",
     active_only: "仅显示活跃应用",
+    show_all_apps: "显示所有应用",
     pin_app: "置顶",
     unpin_app: "取消置顶",
     coverage: "测量范围",

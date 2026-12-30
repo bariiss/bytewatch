@@ -246,6 +246,7 @@ pub const TEXTS: Texts = Texts {
     no_latency: "Non mesuré",
     selected_range: "Sélection",
     active_only: "Apps actives uniquement",
+    show_all_apps: "Afficher toutes les apps",
     pin_app: "Épingler",
     unpin_app: "Désépingler",
     coverage: "Portée des mesures",

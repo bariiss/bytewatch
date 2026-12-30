@@ -256,9 +256,12 @@ else on the body to move the window.
 Click the gear in the small window or go to **Settings → Small window**.
 Scroll the compact list and click apps to keep them in the order you select
 them, even while idle. Switch back to **Busiest** without losing your selection.
-The checkmark, Enter or Esc returns to the previous view. Drag the bottom edge
-of the traffic display to make room for more selected apps. The arrows,
-`Enter` or `Cmd+T` (`Ctrl+T`) lead back to the full window.
+In **Selected**, choose at least one app to enable the checkmark and Enter.
+Esc returns to the previous view, using **Busiest** if the selection is empty.
+Drag the bottom edge in either view to change the height. If your selection
+exceeds the available rows, scroll or use ↑ and ↓ to see the rest.
+From the traffic display, the expand button, `Enter` or `Cmd+T` (`Ctrl+T`)
+lead back to the full window.
 Bytewatch remembers the height and selection.
 
 ### Search

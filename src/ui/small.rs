@@ -8,7 +8,7 @@ use crate::settings::{MAX_SMALL_ROWS, Settings};
 
 /// In logical points, before the text size of the user.
 pub const WIDTH: f32 = 290.;
-const ROW: f32 = 22.;
+pub const ROW: f32 = 22.;
 const BASE: f32 = 88.;
 
 pub fn height(rows: u8) -> f32 {
@@ -21,6 +21,13 @@ pub fn rows(height: f32) -> u8 {
 
 pub fn grip(height: f32) -> Rect {
     Rect::new(0., height - 10., WIDTH, 10.)
+}
+
+pub fn max_scroll(settings: &Settings) -> f32 {
+    if !settings.small_custom {
+        return 0.;
+    }
+    settings.small_apps.len().saturating_sub(usize::from(settings.small_rows)) as f32 * ROW
 }
 
 pub fn settings_button() -> Rect {
@@ -45,13 +52,14 @@ pub fn expand_button() -> Rect {
 }
 
 impl Frame<'_> {
-    pub fn small_options_bar(&mut self, selected: bool) {
+    pub fn small_options_bar(&mut self, selected: bool, needs_app: bool) {
         let t = self.theme;
         let track = Rect { w: 2. * mode(false).w, ..mode(false) };
         self.canvas.rounded_rect(track, 16., t.raised, 1.);
-        for (custom, label) in [(false, self.texts.small_busiest), (true, self.texts.small_selected)] {
+        let selected_label = if needs_app { self.texts.pick_apps } else { self.texts.small_selected };
+        for (custom, label) in [(false, self.texts.small_busiest), (true, selected_label)] {
             let area = mode(custom);
-            let active = custom == selected;
+            let active = custom == (selected || needs_app);
             if active {
                 self.canvas.rounded_rect(
                     Rect::new(area.x + 2., area.y + 2., area.w - 4., 28.),
@@ -72,15 +80,22 @@ impl Frame<'_> {
             self.label(&text, (area.x + area.w / 2., 26.), size, color, Align::Center);
         }
         let button = confirm();
-        let fill = if self.hovers(button) { t.grid } else { t.tint };
+        let fill = if needs_app {
+            t.raised
+        } else if self.hovers(button) {
+            t.grid
+        } else {
+            t.tint
+        };
+        let ink = if needs_app { t.neutral } else { t.on_tint };
         self.canvas.rounded_rect(button, 16., fill, 1.);
         self.left_to_right(button, |frame, area| {
             let (x, y) = (area.x + 16., area.y + 16.);
-            frame.canvas.polyline(&[(x - 6., y), (x - 2., y + 4.), (x + 6., y - 5.)], 2., t.on_tint);
+            frame.canvas.polyline(&[(x - 6., y), (x - 2., y + 4.), (x + 6., y - 5.)], 2., ink);
         });
     }
 
-    pub fn small(&mut self, model: &Model, settings: &Settings, height: f32, resizing: bool) {
+    pub fn small(&mut self, model: &Model, settings: &Settings, height: f32, scroll: f32) {
         let (t, texts, units) = (self.theme, self.texts, self.units);
         if !cfg!(target_os = "macos") {
             // Elsewhere the window has no edge of its own.
@@ -133,7 +148,7 @@ impl Frame<'_> {
             let (moved, _) = app.series.moved(CALM);
             Rate { rx: per_second(moved.rx), tx: per_second(moved.tx) }
         });
-        if settings.small_custom {
+        if settings.small_custom && !settings.small_apps.is_empty() {
             apps = settings
                 .small_apps
                 .iter()
@@ -141,12 +156,15 @@ impl Frame<'_> {
                 .collect();
         }
         if apps.is_empty() {
-            let hint = if settings.small_custom { texts.pick_apps } else { texts.nothing_uses_network };
-            let text = self.canvas.elide(hint, 12.0, chart.w);
+            let text = self.canvas.elide(texts.nothing_uses_network, 12.0, chart.w);
             self.label(&text, (WIDTH / 2.0, (height + 70.) / 2.), 12.0, t.muted, Align::Center);
         }
-        for (index, (speed, name, path)) in apps.into_iter().take(usize::from(rows(height))).enumerate() {
-            let y = 92.0 + index as f32 * ROW;
+        let list = Rect::new(0., 80., WIDTH, (grip(height).y - 80.).max(0.));
+        self.canvas.clip(list);
+        let first = (scroll / ROW).floor() as usize;
+        let count = usize::from(rows(height)) + 1;
+        for (index, (speed, name, path)) in apps.into_iter().enumerate().skip(first).take(count) {
+            let y = 91.0 + index as f32 * ROW - scroll;
             self.app_icon(Rect::new(PADDING, y - 8.0, 16.0, 16.0), name, path);
             let speed = units.rate(speed);
             let end = WIDTH - PADDING;
@@ -155,6 +173,12 @@ impl Frame<'_> {
             let name = self.canvas.elide(self.app_name(name), 12.5, room);
             self.label(&name, (PADDING + 24.0, y), 12.5, t.text, Align::Left);
         }
+        self.canvas.clip_none();
+        self.scrollbar(Rect { w: WIDTH - 9., ..list }, max_scroll(settings), scroll);
+    }
+
+    pub fn small_grip(&mut self, height: f32, resizing: bool) {
+        let t = self.theme;
         let color = if resizing || self.hovers(grip(height)) { t.accent } else { t.neutral };
         self.canvas.rounded_rect(Rect::new(WIDTH / 2. - 18., height - 6.5, 36., 3.), 1.5, color, 1.);
     }

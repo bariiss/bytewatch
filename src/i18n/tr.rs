@@ -241,6 +241,7 @@ pub const TEXTS: Texts = Texts {
     no_latency: "Ölçülmedi",
     selected_range: "Seçim",
     active_only: "Yalnızca etkin uygulamalar",
+    show_all_apps: "Tüm uygulamaları göster",
     pin_app: "Sabitle",
     unpin_app: "Sabitlemeyi kaldır",
     coverage: "Ölçüm kapsamı",

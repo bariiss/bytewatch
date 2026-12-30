@@ -212,7 +212,8 @@ impl Layout {
 
     /// Leads from one app back to the list. The app's name is left of it.
     pub fn back_button(&self, width: f32) -> Rect {
-        Rect::new(self.width - MARGIN - width, self.rates_y - 13.0, width, 26.0)
+        let y = if self.finding.h > 0. { self.finding.y + self.finding.h / 2. } else { self.rates_y };
+        Rect::new(self.width - MARGIN - width, y - 13.0, width, 26.0)
     }
 
     /// Daily limit of one app, below the way back.

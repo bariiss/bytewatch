@@ -241,6 +241,7 @@ pub const TEXTS: Texts = Texts {
     no_latency: "لم يُقَس",
     selected_range: "التحديد",
     active_only: "التطبيقات النشطة فقط",
+    show_all_apps: "عرض كل التطبيقات",
     pin_app: "تثبيت",
     unpin_app: "فك التثبيت",
     coverage: "نطاق القياس",

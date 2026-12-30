@@ -241,6 +241,7 @@ pub const TEXTS: Texts = Texts {
     no_latency: "پیمائش نہیں ہوئی",
     selected_range: "انتخاب",
     active_only: "صرف فعال ایپس",
+    show_all_apps: "تمام ایپس دکھائیں",
     pin_app: "پن کریں",
     unpin_app: "پن ہٹائیں",
     coverage: "پیمائش کا دائرہ",

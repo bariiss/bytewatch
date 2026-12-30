@@ -241,6 +241,7 @@ pub const TEXTS: Texts = Texts {
     no_latency: "Chưa đo",
     selected_range: "Vùng chọn",
     active_only: "Chỉ ứng dụng đang hoạt động",
+    show_all_apps: "Hiện tất cả ứng dụng",
     pin_app: "Ghim",
     unpin_app: "Bỏ ghim",
     coverage: "Phạm vi đo",

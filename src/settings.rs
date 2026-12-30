@@ -171,6 +171,7 @@ impl Settings {
             }
         }
         this.limit = (limit.bytes > 0).then_some(limit);
+        this.small_custom &= !this.small_apps.is_empty();
         this
     }
 

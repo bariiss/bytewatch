@@ -241,6 +241,7 @@ pub const TEXTS: Texts = Texts {
     no_latency: "Belum diukur",
     selected_range: "Pilihan",
     active_only: "Hanya aplikasi aktif",
+    show_all_apps: "Tampilkan semua aplikasi",
     pin_app: "Sematkan",
     unpin_app: "Lepas sematan",
     coverage: "Cakupan pengukuran",

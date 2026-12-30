@@ -249,6 +249,7 @@ pub const TEXTS: Texts = Texts {
     no_latency: "Нет замера",
     selected_range: "Выделение",
     active_only: "Только активные приложения",
+    show_all_apps: "Показать все приложения",
     pin_app: "Закрепить",
     unpin_app: "Открепить",
     coverage: "Что учитывает измерение",

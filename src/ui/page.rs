@@ -140,7 +140,7 @@ impl Page {
         let mut page = Builder { canvas, left, width, y: layout.page().y, card: 0, parts: Vec::new() };
         if report == Action::SmallOptions {
             page.small_options(app);
-            return Self { height: page.y + 6. - layout.page().y, parts: page.parts };
+            return Self { height: page.y + 2. - layout.page().y, parts: page.parts };
         } else if report == Action::PublicIp {
             page.ip_report(app);
         } else if report == Action::History {
@@ -362,8 +362,8 @@ impl Builder<'_> {
         let selected = &app.settings.small_apps;
         // Fit complete rows at the resting position, including the shortest
         // window. Leave space for rounded bottom corners.
-        let space = (app.layout().page().h - 6.).max(32.);
-        let row_height = (space / (space / 32.).floor()).floor().min(38.);
+        let space = (app.layout().page().h - 2.).max(30.);
+        let row_height = (space / (space / 30.).floor()).floor().min(38.);
         if open.small_choices.is_empty() {
             let text = self.canvas.elide(app.texts().no_traffic_yet, TEXT, self.width - 12.);
             self.add(Rect::new(self.left + 6., self.y, self.width - 12., 36.), Shape::Help(text), None);

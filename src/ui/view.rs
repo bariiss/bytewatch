@@ -355,7 +355,9 @@ impl Frame<'_> {
         let button = self.layout.back_button(self.button_width(self.texts.back_to_apps));
         self.button(button, self.texts.back_to_apps);
         let (y, right) = (button.y + button.h / 2.0, button.x - 12.0);
-        let room = right - self.figures_end - 16.0 - ICON - 8.0;
+        let separate_row = self.layout.finding.h > 0.;
+        let left = if separate_row { MARGIN } else { self.figures_end + 16. };
+        let room = right - left - ICON - 8.0;
         if room < 0.0 {
             return;
         }
@@ -364,8 +366,9 @@ impl Frame<'_> {
             name = format!("{name} {}", fill(self.texts.via, &[&starters]));
         }
         let name = self.canvas.elide(&name, bold(14.0), room);
-        self.label(&name, (right, y), bold(14.0), self.theme.text, Align::Right);
-        let x = right - self.canvas.text_width(&name, bold(14.0)) - 8.0 - ICON;
+        let x =
+            if separate_row { left } else { right - self.canvas.text_width(&name, bold(14.0)) - 8.0 - ICON };
+        self.label(&name, (x + ICON + 8., y), bold(14.0), self.theme.text, Align::Left);
         self.app_icon(Rect::new(x, y - ICON / 2.0, ICON, ICON), &id.name, path);
     }
 
@@ -1169,6 +1172,16 @@ impl Frame<'_> {
         }
     }
 
+    pub fn inactive_apps(&mut self) {
+        self.empty_list(self.texts.active_only, "");
+        let rows = self.layout.rows;
+        let width = self.button_width(self.texts.show_all_apps);
+        let y = rows.y + (rows.h / 2.).min(82.);
+        let button = Rect::new((self.layout.width - width) / 2., y, width, 26.);
+        self.button(button, self.texts.show_all_apps);
+        self.links.push((button, Link::ShowAllApps));
+    }
+
     /// Says why the list is empty and what to do about it.
     pub fn empty_list(&mut self, title: &str, help: &str) {
         let rows = self.layout.rows;
@@ -1234,7 +1247,7 @@ impl Frame<'_> {
 
     pub fn scrollbar(&mut self, rows: Rect, max: f32, scroll: f32) {
         if max > 0.0 {
-            let height = (rows.h * rows.h / (rows.h + max)).max(24.0);
+            let height = (rows.h * rows.h / (rows.h + max)).max(24.0).min(rows.h);
             let y = rows.y + (rows.h - height) * (scroll / max);
             self.canvas.rounded_rect(
                 Rect::new(rows.right() + 1.0, y, 4.0, height),

@@ -241,6 +241,7 @@ pub const TEXTS: Texts = Texts {
     no_latency: "मापा नहीं गया",
     selected_range: "चयन",
     active_only: "सिर्फ़ सक्रिय ऐप",
+    show_all_apps: "सभी ऐप दिखाएँ",
     pin_app: "पिन करें",
     unpin_app: "पिन हटाएँ",
     coverage: "माप का दायरा",

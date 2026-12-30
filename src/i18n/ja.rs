@@ -241,6 +241,7 @@ pub const TEXTS: Texts = Texts {
     no_latency: "未測定",
     selected_range: "選択範囲",
     active_only: "通信中のアプリのみ",
+    show_all_apps: "すべてのアプリを表示",
     pin_app: "ピン留め",
     unpin_app: "ピン留めを外す",
     coverage: "測定範囲",
