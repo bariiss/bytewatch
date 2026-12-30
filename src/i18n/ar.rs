@@ -4,6 +4,14 @@ use super::Texts;
 use crate::units::PLAIN;
 
 pub const TEXTS: Texts = Texts {
+    my_ip: "عنوان IP الخاص بي",
+    public_ip: "عنوان IP العام",
+    check_ip: "تحقق من العنوان",
+    refresh_ip: "تحديث",
+    local_ip: "عنوان IP المحلي",
+    not_checked: "لم يُفحص بعد",
+    ip_failed: "تعذر جلب العنوان",
+    ip_help: "تحقق من العنوان الذي يراه ipify.org عبر HTTPS. قد يظهر عنوان الخروج عند استخدام VPN أو خادم وكيل. لا تُحفظ النتائج.",
     units: PLAIN,
     traffic: "الحركة",
     quality: "الجودة",

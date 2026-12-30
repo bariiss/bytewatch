@@ -304,6 +304,33 @@ impl Frame<'_> {
         self.links.push((area, Link::Settings));
     }
 
+    pub fn ip_button(&mut self) {
+        let text = self.texts.my_ip;
+        let w = self.button_width(text) + 20.;
+        let x = self.layout.limit().right() - w;
+        if x < self.figures_end + 18. {
+            return;
+        }
+        let y = self.layout.rates_y + 10.;
+        let area = Rect::new(x, y - 15., w, 30.);
+        let t = self.theme;
+        let fill = if self.hovers(area) { t.grid } else { t.tint };
+        self.canvas.rounded_rect(area, 15., fill, 1.);
+        let cx = x + 18.;
+        self.canvas.circle((cx, y), 7., t.on_tint);
+        self.canvas.circle((cx, y), 5.7, fill);
+        self.canvas.polyline(&[(cx - 6., y), (cx + 6., y)], 1.15, t.on_tint);
+        for d in [-1., 1.] {
+            self.canvas.polyline(
+                &[(cx, y - 6.), (cx + d * 2.5, y - 3.), (cx + d * 2.5, y + 3.), (cx, y + 6.)],
+                1.1,
+                t.on_tint,
+            );
+        }
+        self.label(text, (x + 33., y), 12., t.on_tint, Align::Left);
+        self.links.push((area, Link::PublicIp));
+    }
+
     /// Which computer this is about, in the place of the data limit.
     pub fn other_computer(&mut self, name: &str) {
         let (t, texts, area) = (self.theme, self.texts, self.layout.limit());

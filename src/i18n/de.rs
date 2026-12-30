@@ -4,6 +4,14 @@ use super::Texts;
 use crate::units::{Format, PLAIN};
 
 pub const TEXTS: Texts = Texts {
+    my_ip: "Meine IP",
+    public_ip: "Öffentliche IP-Adresse",
+    check_ip: "IP prüfen",
+    refresh_ip: "Aktualisieren",
+    local_ip: "Lokale IP",
+    not_checked: "Noch nicht geprüft",
+    ip_failed: "Adresse nicht verfügbar",
+    ip_help: "Die HTTPS-Abfrage zeigt die für ipify.org sichtbare Adresse. Bei VPN oder Proxy kann das die Ausgangsadresse sein. Ergebnisse werden nicht gespeichert.",
     units: Format { decimal: ',', bit_rates: ["Bit/s", "kbit/s", "Mbit/s", "Gbit/s", "Tbit/s"], ..PLAIN },
     traffic: "Verkehr",
     quality: "Qualität",

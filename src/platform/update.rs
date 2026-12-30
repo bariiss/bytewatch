@@ -1,7 +1,9 @@
-//! Asks GitHub for the newest version, with the download program of the system.
+//! On-demand HTTPS lookups using the download program of the system.
 
 use crate::newest::Version;
+use crate::ui::{Family, IpInfo};
 use std::io::{self, Read};
+use std::net::IpAddr;
 use std::process::{Command, Stdio};
 
 const ADDRESS: &str = "https://api.github.com/repos/bariiss/bytewatch/releases/latest";
@@ -22,7 +24,7 @@ pub fn newest() -> Option<Version> {
     Version::of_release(&answer.ok()?)
 }
 
-fn curl() -> Command {
+fn system_curl() -> Command {
     let mut curl = Command::new(cfg_select! {
         target_os = "macos" => "/usr/bin/curl",
         windows => super::system_program("curl.exe"),
@@ -31,9 +33,47 @@ fn curl() -> Command {
     // Bytewatch can have more rights than the user, so the settings of the user must not
     // decide what curl does. This only works as the first option.
     curl.arg("--disable").env_remove("SSLKEYLOGFILE");
-    curl.args(["--silent", "--fail", "--location", "--proto", "=https", "--max-time", "30"]);
+    curl.args(["--silent", "--fail", "--proto", "=https"]);
+    curl
+}
+
+fn curl() -> Command {
+    let mut curl = system_curl();
+    curl.args(["--location", "--max-time", "30"]);
     curl.args(["--user-agent", "bytewatch", ADDRESS]);
     curl
+}
+
+pub fn public_ip(family: Family) -> Option<IpInfo> {
+    let mut curl = system_curl();
+    let url = match family {
+        Family::V4 => "https://api.ipify.org",
+        Family::V6 => "https://api6.ipify.org",
+    };
+    // Keep the system's proxy settings. The local end of the actual socket
+    // can differ from the source address of an unrelated route.
+    curl.args([
+        "--max-time",
+        "8",
+        "--max-filesize",
+        "128",
+        "--write-out",
+        "\n%{local_ip}\n%{http_code}",
+        url,
+    ]);
+    parse_ip(family, &ask(&mut curl).ok()?)
+}
+
+fn parse_ip(family: Family, answer: &str) -> Option<IpInfo> {
+    let (body, local) = answer.strip_suffix("\n200")?.rsplit_once('\n')?;
+    let public: IpAddr = body.trim().parse().ok()?;
+    if public.is_ipv4() != (family == Family::V4)
+        || crate::geo::is_local(public)
+        || public != public.to_canonical()
+    {
+        return None;
+    }
+    Some(IpInfo { public, local: local.parse().ok()? })
 }
 
 fn ask(program: &mut Command) -> io::Result<String> {
@@ -42,8 +82,11 @@ fn ask(program: &mut Command) -> io::Result<String> {
     let mut child = program.spawn()?;
     let mut answer = String::new();
     let read = child.stdout.take().map(|out| out.take(LONGEST_ANSWER).read_to_string(&mut answer));
-    child.wait()?;
+    let status = child.wait()?;
     read.transpose()?;
+    if !status.success() {
+        return Err(io::Error::other("download failed"));
+    }
     Ok(answer)
 }
 
@@ -67,6 +110,19 @@ fn command_for(program: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_accepts_an_address_of_the_requested_family_and_a_successful_response() {
+        let answer = parse_ip(Family::V4, "8.8.8.8\n\n192.168.1.2\n200").unwrap();
+        assert_eq!(answer.local.to_string(), "192.168.1.2");
+        assert_eq!(answer.public.to_string(), "8.8.8.8");
+        assert!(parse_ip(Family::V6, "2606:4700:4700::1111\n::1\n200").is_some());
+        for bad in ["<html>", "10.0.1.1", "100.64.0.1", "8.8.8.8\n1.1.1.1", "::1", "2606:4700:4700::1111"] {
+            assert!(parse_ip(Family::V4, &format!("{bad}\n10.0.0.1\n200")).is_none());
+        }
+        assert!(parse_ip(Family::V4, "8.8.8.8\n10.0.0.1\n302").is_none());
+        assert!(parse_ip(Family::V6, "::ffff:8.8.8.8\n::1\n200").is_none());
+    }
 
     #[test]
     fn each_installation_has_its_command() {

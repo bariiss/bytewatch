@@ -56,6 +56,7 @@ pub fn host() -> Host {
         hides_system_ports: cfg!(target_os = "macos"),
         file,
         newest: update::newest,
+        public_ip: update::public_ip,
         update_command: update::command(),
         remote: None,
     }

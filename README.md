@@ -55,10 +55,9 @@
 ![The connections of one app, with flag, site, network and address (sample data)](docs/connections.png)
 
 Bytewatch only counts bytes. It does not read, store or send what your apps
-transfer. It makes no network connections itself: countries and networks come
-from a database inside the app, so no address leaves your computer. There are two
-exceptions, both off until you turn them on: [looking up site names](#site-names), and
-asking GitHub for [new versions](#new-versions). A window about
+transfer. Countries and networks come from a database inside the app.
+[Site name lookups](#site-names) and GitHub checks for [new versions](#new-versions)
+start off. [My IP](#my-ip) contacts ipify.org only when you request a check. A window about
 [another computer](#another-computer) uses the SSH connection that you ask for. An
 [AI assistant](#ai-assistants) that you connect yourself sends what it reads to the
 company behind it.
@@ -160,6 +159,23 @@ Under **Settings → History**, choose 1, 7 or 30 days to start keeping
 usage summaries locally. The report shows hourly activity for each day
 and totals per app. From an app's detail view, use Cmd+K or Ctrl+K and
 choose History for that program. See [storage and export](docs/history.md).
+
+### My IP
+
+Choose **My IP** from the Traffic view, **Settings** or the commands menu
+(`Cmd+K` or `Ctrl+K`). The shortcut next to the speeds appears when there is
+room and no data limit is shown. This feature is available in local windows only.
+
+Click **Check my IP** or press Enter to check IPv4 and IPv6 independently.
+Bytewatch uses the system's `curl` to contact `api.ipify.org` and
+`api6.ipify.org` over HTTPS. Each shows the public address the service sees,
+which may belong to your VPN, proxy or provider. The local address comes from
+the same connection. Country and network estimates use the built-in database.
+You can copy either address. A failed check can mean that this network lacks
+IPv6, the service is unreachable or `curl` is unavailable.
+
+Use **Refresh** after switching networks. Closing this page discards the
+results. They are never written to usage history.
 
 ### In the terminal
 

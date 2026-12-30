@@ -15,7 +15,7 @@ mod small;
 mod theme;
 mod view;
 
-pub use host::Host;
+pub use host::{Family, Host, IpInfo};
 pub use layout::MIN_SIZE;
 pub use notes::{origin_text, state_text};
 
@@ -230,6 +230,7 @@ impl Icons {
 /// Where a click on some part of the window leads.
 #[derive(Clone, Debug, PartialEq)]
 enum Link {
+    PublicIp,
     Settings,
     App(AppId),
     /// Shows or hides the ways a program was started.
@@ -249,12 +250,40 @@ enum Link {
 /// The settings while they are open.
 #[derive(Debug, Default)]
 struct OpenPage {
+    ip: [IpCheck; 2],
     days: Option<u8>,
     report: Option<Action>,
     scroll: f32,
     listing_languages: bool,
     /// Amount that is being typed.
     editing: Option<(Amount, String)>,
+}
+
+#[derive(Debug, Default)]
+enum IpCheck {
+    #[default]
+    Idle,
+    Waiting(std::sync::mpsc::Receiver<Option<IpInfo>>),
+    Finished(Option<IpInfo>, Moment),
+}
+
+impl IpCheck {
+    fn start(lookup: fn(Family) -> Option<IpInfo>, family: Family) -> Self {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(lookup(family)));
+        Self::Waiting(receive)
+    }
+
+    fn poll(&mut self, now: fn() -> Moment) {
+        if let Self::Waiting(receiver) = self {
+            let result = match receiver.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(_) => None,
+                Ok(info) => info,
+            };
+            *self = Self::Finished(result, now());
+        }
+    }
 }
 
 pub struct App {
@@ -944,6 +973,7 @@ impl App {
         items.push(Item { name: texts.events, command: Command::Action(Action::Events) });
         if !self.is_remote() {
             items.push(Item { name: texts.history, command: Command::Action(Action::History) });
+            items.push(Item { name: texts.my_ip, command: Command::Action(Action::PublicIp) });
         }
         items.push(Item {
             name: texts.active_only,
@@ -1165,6 +1195,7 @@ impl App {
     fn follow(&mut self, link: Link) -> Response {
         match link {
             Link::Settings => return self.show_settings(),
+            Link::PublicIp => return self.act(Action::PublicIp),
             Link::App(app) => self.select(Some(Choice::Program(app.name))),
             Link::Ways(name) => {
                 if !self.open.remove(&name) {
@@ -1478,6 +1509,11 @@ impl App {
     }
 
     fn handle_page(&mut self, event: Event) -> Response {
+        if matches!(event, Event::Key(Key::Enter))
+            && self.page.as_ref().is_some_and(|open| open.report == Some(Action::PublicIp))
+        {
+            return self.act(Action::CheckIp);
+        }
         match event {
             Event::PointerMoved(x, y) => self.pointer = Some((x, y)),
             Event::PointerLeft => self.pointer = None,
@@ -1568,7 +1604,22 @@ impl App {
     fn act(&mut self, action: Action) -> Response {
         let settings = &mut self.settings;
         match action {
-            Action::Events | Action::History => {
+            Action::PublicIp | Action::CheckIp | Action::CopyIp(_) if self.host.remote.is_some() => {
+                return Response::Nothing;
+            }
+            Action::CheckIp => {
+                if let Some(open) = &mut self.page
+                    && open.report == Some(Action::PublicIp)
+                    && !open.ip.iter().any(|check| matches!(check, IpCheck::Waiting(_)))
+                {
+                    open.scroll = 0.;
+                    open.ip =
+                        [Family::V4, Family::V6].map(|family| IpCheck::start(self.host.public_ip, family));
+                }
+                return Response::Redraw;
+            }
+            Action::CopyIp(ip) => return self.hand_over(ip.to_string(), Response::Copy),
+            Action::Events | Action::History | Action::PublicIp => {
                 self.show_settings();
                 self.page = Some(OpenPage { report: Some(action), ..OpenPage::default() });
                 return Response::Redraw;
@@ -1768,6 +1819,11 @@ impl App {
     /// Draws a frame and returns its pixels (0x00RRGGBB, top row first).
     /// `system_dark` says which colors the system uses.
     pub fn render(&mut self, width: usize, height: usize, scale: f32, system_dark: bool) -> &[u32] {
+        if let Some(open) = &mut self.page {
+            for check in &mut open.ip {
+                check.poll(self.host.now);
+            }
+        }
         let size = (width as f32 / scale, height as f32 / scale);
         // Larger text needs a larger window; everything has to stay reachable.
         let room = (size.0 / MIN_SIZE.0).min(size.1 / MIN_SIZE.1);
@@ -1833,6 +1889,7 @@ impl App {
             let title = match open.report {
                 Some(Action::Events) => texts.events,
                 Some(Action::History) => texts.history,
+                Some(Action::PublicIp) => texts.my_ip,
                 _ => texts.settings,
             };
             frame.page_toolbar(title, texts.done);
@@ -1903,6 +1960,8 @@ impl App {
             }
             if let Some(computer) = &self.host.remote {
                 frame.other_computer(computer);
+            } else if limit.is_none() && self.view == View::Traffic {
+                frame.ip_button();
             }
             let is_ports = self.view == View::Ports;
             let hint = if is_ports { texts.search_ports } else { texts.search_apps };
@@ -2677,6 +2736,57 @@ mod tests {
         app.open_row(0);
         assert!(app.range.is_none() && app.frozen.is_none());
         assert_eq!(app.selected, Some("later".into()));
+    }
+
+    #[test]
+    fn public_ip_is_explicit_independent_and_only_in_the_local_window() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let host = Host {
+            public_ip: |family| {
+                CALLS.fetch_add(1, Ordering::Relaxed);
+                (family == Family::V4)
+                    .then_some(IpInfo { public: [8, 8, 8, 8].into(), local: [192, 168, 1, 8].into() })
+            },
+            ..Host::default()
+        };
+        let mut app = app_on(host.clone(), &[]);
+        let button = link(&mut app, &Link::PublicIp);
+        click(&mut app, button);
+        assert_eq!(app.page.as_ref().unwrap().report, Some(Action::PublicIp));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+        press(&mut app, Action::CheckIp);
+        key(&mut app, Key::Enter); // A second press while waiting must not send more requests.
+        for _ in 0..100 {
+            app.render(560, 460, 1., false);
+            if app.page().unwrap().area_of(Action::CheckIp).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+        assert!(matches!(app.page.as_ref().unwrap().ip[1], IpCheck::Finished(None, _)));
+        for address in ["8.8.8.8", "192.168.1.8"] {
+            assert_eq!(press(&mut app, Action::CopyIp(address.parse().unwrap())), Response::Copy);
+            assert_eq!(app.subject(), address);
+        }
+        key(&mut app, Key::Escape);
+        app.show_settings();
+        press(&mut app, Action::PublicIp);
+        assert!(matches!(app.page.as_ref().unwrap().ip, [IpCheck::Idle, IpCheck::Idle]));
+        key(&mut app, Key::Escape);
+        key(&mut app, Key::Commands);
+        choose(&mut app, ENGLISH.my_ip);
+        assert_eq!(app.page.as_ref().unwrap().report, Some(Action::PublicIp));
+
+        let mut remote = app_on(host.watching("server", false), &[]);
+        assert!(!remote.links.iter().any(|(_, link)| *link == Link::PublicIp));
+        key(&mut remote, Key::Commands);
+        assert!(!remote.menu.as_ref().unwrap().names().contains(&ENGLISH.my_ip));
+        remote.show_settings();
+        assert!(remote.page().unwrap().area_of(Action::PublicIp).is_none());
+        assert_eq!(remote.act(Action::CheckIp), Response::Nothing);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
     }
 
     #[test]

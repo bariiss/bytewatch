@@ -4,6 +4,14 @@ use super::Texts;
 use crate::units::PLAIN;
 
 pub const TEXTS: Texts = Texts {
+    my_ip: "میرا IP",
+    public_ip: "عوامی IP پتہ",
+    check_ip: "IP چیک کریں",
+    refresh_ip: "دوبارہ دیکھیں",
+    local_ip: "مقامی IP",
+    not_checked: "ابھی جانچ نہیں ہوئی",
+    ip_failed: "پتہ دستیاب نہیں",
+    ip_help: "HTTPS کے ذریعے دیکھیں کہ ipify.org کو کون سا پتہ نظر آتا ہے۔ VPN یا پراکسی استعمال کرنے پر اس کا خارجی پتہ نظر آ سکتا ہے۔ نتائج محفوظ نہیں ہوتے۔",
     units: PLAIN,
     traffic: "ٹریفک",
     quality: "معیار",

@@ -4,6 +4,14 @@ use super::Texts;
 use crate::units::{Format, PLAIN};
 
 pub const TEXTS: Texts = Texts {
+    my_ip: "Meu IP",
+    public_ip: "Endereço IP público",
+    check_ip: "Verificar meu IP",
+    refresh_ip: "Atualizar",
+    local_ip: "IP local",
+    not_checked: "Ainda não verificado",
+    ip_failed: "Endereço indisponível",
+    ip_help: "Consulta por HTTPS o endereço visto por ipify.org. Se você usa uma VPN ou um proxy, pode ser o endereço de saída. Os resultados não são salvos.",
     units: Format { decimal: ',', ..PLAIN },
     traffic: "Tráfego",
     quality: "Qualidade",

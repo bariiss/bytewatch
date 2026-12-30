@@ -31,6 +31,9 @@ pub enum Action {
     Behavior(bool),
     Events,
     History,
+    PublicIp,
+    CheckIp,
+    CopyIp(std::net::IpAddr),
     ClearEvents,
     Bits(bool),
     SiteNames(bool),
@@ -97,6 +100,9 @@ enum Shape {
     Segment(String, bool),
     Toggle(bool),
     Button(String),
+    Primary(String),
+    Address(String, f32),
+    Provider(Option<Country>, String),
     Field(String, bool),
     Language(Option<Country>, String, bool),
     /// Opens and closes the list of languages.
@@ -127,7 +133,9 @@ impl Page {
         let width = (layout.width - 40.).min(640.);
         let left = (layout.width - width) / 2.;
         let mut page = Builder { canvas, left, width, y: layout.page().y, card: 0, parts: Vec::new() };
-        if report == Action::History {
+        if report == Action::PublicIp {
+            page.ip_report(app);
+        } else if report == Action::History {
             let retention = app.settings.history_days;
             let days = selected.unwrap_or(retention).min(retention);
             let now = (app.host.now)();
@@ -213,6 +221,7 @@ impl Page {
         let mut reports = vec![(texts.events, Action::Events)];
         if !state.is_remote {
             reports.push((texts.history, Action::History));
+            reports.push((texts.my_ip, Action::PublicIp));
         }
         page.buttons(&reports);
         page.open_card(texts.general);
@@ -339,6 +348,81 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
+    fn ip_report(&mut self, app: &super::App) {
+        use super::IpCheck;
+
+        let Some(open) = &app.page else { return };
+        let texts = app.texts();
+        let busy = open.ip.iter().any(|state| matches!(state, IpCheck::Waiting(_)));
+        let idle = matches!(open.ip[0], IpCheck::Idle);
+        self.open_card(texts.public_ip);
+        let label = if busy {
+            texts.checking
+        } else if idle {
+            texts.check_ip
+        } else {
+            texts.refresh_ip
+        };
+        let area = self.row("ipify.org", Some(texts.ip_help), self.canvas.text_width(label, 12.) + 32.);
+        if busy {
+            self.add(area, Shape::Button(label.into()), None);
+        } else {
+            self.add(area, Shape::Primary(label.into()), Some(Action::CheckIp));
+        }
+        self.close_card();
+        for (protocol, state) in ["IPv4", "IPv6"].into_iter().zip(&open.ip) {
+            let title = match state {
+                IpCheck::Finished(_, at) => format!("{protocol}    ·    {}", super::timestamp(*at)),
+                _ => protocol.into(),
+            };
+            self.open_card(&title);
+            match state {
+                IpCheck::Idle => {
+                    self.row(texts.not_checked, None, 0.);
+                }
+                IpCheck::Waiting(_) => {
+                    self.row(texts.checking, None, 0.);
+                }
+                IpCheck::Finished(None, _) => {
+                    self.row(texts.ip_failed, None, 0.);
+                }
+                IpCheck::Finished(Some(info), _) => {
+                    let x = self.left + PADDING;
+                    let inner = self.width - 2. * PADDING;
+                    let copy = self.canvas.text_width(texts.copy, 12.) + 28.;
+                    let address = info.public.to_string();
+                    let room = inner - copy - 14.;
+                    let size = [22., 20., 18., 16., 14., 12.]
+                        .into_iter()
+                        .find(|size| self.canvas.text_width(&address, bold(*size)) <= room)
+                        .unwrap_or(12.);
+                    let area = Rect::new(x, self.y + 9., room, 34.);
+                    self.add(area, Shape::Address(address, size), None);
+                    let button = Rect::new(x + inner - copy, self.y + 12., copy, CONTROL);
+                    self.add(button, Shape::Button(texts.copy.into()), Some(Action::CopyIp(info.public)));
+                    self.y += 47.;
+                    let place = crate::geo::place(info.public);
+                    let mut details = Vec::new();
+                    if let Some(country) = place.country {
+                        details.push(country.name(app.language).to_owned());
+                    }
+                    if let Some(network) = place.network {
+                        details.push(format!("AS{}", network.number));
+                        details.push(network.name.to_owned());
+                    }
+                    if !details.is_empty() {
+                        let area = Rect::new(x, self.y, inner, 20.);
+                        self.add(area, Shape::Provider(place.country, details.join("   ·   ")), None);
+                        self.y += 28.;
+                    }
+                    let local = format!("{}    {}", texts.local_ip, info.local);
+                    self.button(&local, None, texts.copy, Action::CopyIp(info.local));
+                }
+            }
+            self.close_card();
+        }
+    }
+
     fn add(&mut self, area: Rect, shape: Shape, action: Option<Action>) {
         self.parts.push(Part { area, shape, action });
     }
@@ -651,6 +735,19 @@ impl Frame<'_> {
                 self.canvas.circle((knob, y), area.h / 2.0 - 3.0, 0xffffff);
             }
             Shape::Button(text) => self.button(area, text),
+            Shape::Primary(text) => {
+                self.canvas.rounded_rect(area, area.h / 2., t.accent, if hovered { 0.85 } else { 1. });
+                self.label(text, (middle, y), 12., t.on_accent, Align::Center);
+            }
+            Shape::Address(text, size) => {
+                self.label(text, (area.x, y), bold(*size), t.on_tint, Align::Left);
+            }
+            Shape::Provider(country, text) => {
+                self.flag(*country, (area.x, y));
+                let pad = if country.is_some() { FLAG.0 + 9. } else { 0. };
+                let label = self.canvas.elide(text, 12., area.w - pad);
+                self.label(&label, (area.x + pad, y), 12., t.muted, Align::Left);
+            }
             Shape::Field(text, active) => {
                 if *active {
                     let ring = Rect::new(area.x - 1.5, area.y - 1.5, area.w + 3.0, area.h + 3.0);

@@ -4,6 +4,14 @@ use super::Texts;
 use crate::units::{Format, PLAIN};
 
 pub const TEXTS: Texts = Texts {
+    my_ip: "IP của tôi",
+    public_ip: "Địa chỉ IP công cộng",
+    check_ip: "Kiểm tra IP",
+    refresh_ip: "Làm mới",
+    local_ip: "IP cục bộ",
+    not_checked: "Chưa kiểm tra",
+    ip_failed: "Không lấy được địa chỉ",
+    ip_help: "Kiểm tra địa chỉ mà ipify.org thấy qua HTTPS. Nếu dùng VPN hoặc proxy, bạn có thể thấy địa chỉ đầu ra của dịch vụ đó. Kết quả không được lưu.",
     units: Format { decimal: ',', ..PLAIN },
     traffic: "Lưu lượng",
     quality: "Chất lượng",

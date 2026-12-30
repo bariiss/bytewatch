@@ -4,6 +4,14 @@ use super::Texts;
 use crate::units::PLAIN;
 
 pub const TEXTS: Texts = Texts {
+    my_ip: "自分の IP",
+    public_ip: "グローバル IP アドレス",
+    check_ip: "IP を確認",
+    refresh_ip: "更新",
+    local_ip: "ローカル IP",
+    not_checked: "未確認",
+    ip_failed: "アドレスを取得できません",
+    ip_help: "HTTPS で ipify.org から見えるアドレスを確認します。VPN やプロキシを使うと、その出口のアドレスが表示される場合があります。結果は保存されません。",
     units: PLAIN,
     traffic: "通信量",
     quality: "品質",

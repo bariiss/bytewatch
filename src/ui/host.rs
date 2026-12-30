@@ -7,6 +7,19 @@ use crate::quota::Moment;
 use crate::settings::Folder;
 use std::net::IpAddr;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    V4,
+    V6,
+}
+
+/// Two ends of the same measurement, even when a VPN or proxy is in use.
+#[derive(Clone, Copy, Debug)]
+pub struct IpInfo {
+    pub public: IpAddr,
+    pub local: IpAddr,
+}
+
 /// The default does nothing and remembers nothing, for tests and pictures.
 #[derive(Clone)]
 pub struct Host {
@@ -42,6 +55,8 @@ pub struct Host {
     pub file: fn(&str) -> Option<String>,
     /// Asks GitHub for the newest version, which can take seconds.
     pub newest: fn() -> Option<Version>,
+    /// Only called on a worker after an explicit request in a local window.
+    pub public_ip: fn(Family) -> Option<IpInfo>,
     /// What to type for the newest version. Empty when it has to be downloaded.
     pub update_command: &'static str,
     /// The other computer, if the window shows one.
@@ -57,6 +72,7 @@ impl Host {
             icon: nothing.icon,
             origins: nothing.origins,
             program: nothing.program,
+            public_ip: nothing.public_ip,
             open_at_login: nothing.open_at_login,
             has_status_item: false,
             status_item_has_text: false,
@@ -87,6 +103,7 @@ impl Default for Host {
             hides_system_ports: false,
             file: |_| None,
             newest: || None,
+            public_ip: |_| None,
             update_command: "",
             remote: None,
         }

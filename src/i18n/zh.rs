@@ -4,6 +4,14 @@ use super::Texts;
 use crate::units::PLAIN;
 
 pub const TEXTS: Texts = Texts {
+    my_ip: "我的 IP",
+    public_ip: "公网 IP 地址",
+    check_ip: "查询 IP",
+    refresh_ip: "刷新",
+    local_ip: "本地 IP",
+    not_checked: "尚未查询",
+    ip_failed: "无法获取地址",
+    ip_help: "通过 HTTPS 查询 ipify.org 看到的地址。如果使用 VPN 或代理，可能会显示其出口地址。查询结果不会保存。",
     units: PLAIN,
     traffic: "流量",
     quality: "质量",

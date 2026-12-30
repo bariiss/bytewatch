@@ -4,7 +4,7 @@
 //!
 //! VIEW is one of: apps app quality app-quality search about settings languages limit
 //! alerts alert slow small ports vpn vpn-app countries networks call ways menu version remote
-//! zoom history events commands
+//! zoom history events commands ip ip-start ip-button
 
 use bytewatch::collect::{Notice, Update};
 use bytewatch::gfx::{Font, png};
@@ -13,7 +13,7 @@ use bytewatch::origin::{Origin, Source};
 use bytewatch::platform;
 use bytewatch::quota::{Date, Moment};
 use bytewatch::settings::Folder;
-use bytewatch::ui::{App, Event, Group, Host, Key};
+use bytewatch::ui::{App, Event, Family, Group, Host, IpInfo, Key};
 use std::sync::Arc;
 
 fn main() {
@@ -36,6 +36,7 @@ fn main() {
     let settings = "limit_bytes = 50000000000\nlimit_renews = monthly 1\nkeep_running = yes\n\
         alert_new_apps = yes\nalert_long_uploads = yes\nalert_heavy_use = 2000000000\n\
         app_limit = 5000000000 Safari\napp_limit = 2000000000 Photos\n";
+    let settings = if view == "ip-button" { "" } else { settings };
     let more = match view.as_str() {
         "small" => "small_window = yes\n",
         "history" => "history_days = 7\n",
@@ -62,6 +63,13 @@ fn main() {
         open_at_login: |_| Some(true),
         has_status_item: true,
         newest: || None,
+        public_ip: |family| {
+            let (public, local) = match family {
+                Family::V4 => ("1.1.1.1", "192.168.1.42"),
+                Family::V6 => ("2606:4700:4700::1111", "fd00:1234::42"),
+            };
+            Some(IpInfo { public: public.parse().ok()?, local: local.parse().ok()? })
+        },
         update_command: "brew update && brew upgrade bytewatch",
         ..platform::host()
     };
@@ -223,14 +231,23 @@ fn main() {
         app.handle(Event::Click(width as f32 * 0.46, 166.));
         app.handle(Event::Release(width as f32 * 0.81));
     }
-    if matches!(view.as_str(), "history" | "events" | "commands") {
+    if matches!(view.as_str(), "history" | "events" | "commands" | "ip" | "ip-start") {
         app.render(width, height, 1., dark);
         app.handle(Event::Key(Key::Commands));
         if view != "commands" {
-            for _ in 0..if view == "history" { 5 } else { 4 } {
+            let steps = match view.as_str() {
+                "events" => 4,
+                "history" => 5,
+                _ => 6,
+            };
+            for _ in 0..steps {
                 app.handle(Event::Key(Key::Down));
             }
             app.handle(Event::Key(Key::Enter));
+            if view == "ip" {
+                app.handle(Event::Key(Key::Enter));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
         }
     }
 
