@@ -141,7 +141,18 @@ fn main() {
             total += delta;
             let via = via.iter().map(|starter| on_server(starter).to_owned()).collect();
             let app = AppId { name: shown.to_owned(), via };
-            let owner = Arc::new(Owner { path: program(name), app, ..Owner::default() });
+            let processes = if view == "processes" {
+                let mut ids = vec![2200 + i as u32];
+                ids.extend(app.via.iter().map(|s| match s.as_str() {
+                    "Terminal" => 1820,
+                    "Xcode" => 2207,
+                    _ => 2000 + i as u32,
+                }));
+                ids
+            } else {
+                Vec::new()
+            };
+            let owner = Arc::new(Owner { path: program(name), app, processes, ..Owner::default() });
             for (nth, mut remote) in remotes.into_iter().enumerate() {
                 match (*name, nth) {
                     ("FaceTime", _) => (remote.port, remote.protocol) = (3478, Protocol::Udp),
@@ -183,6 +194,13 @@ fn main() {
         let listeners = listeners.to_vec();
         let mut reading = Reading { total, apps, complete: true, sites, listeners, ..Reading::default() };
         if second == 124 {
+            if view == "processes" {
+                // The report only samples while open. Feed it one real fixture update.
+                app.render(width, height, 1., dark);
+                app.handle(Event::Key(Key::Commands));
+                let label = app.texts().processes;
+                choose(&mut app, label);
+            }
             if view == "idle" {
                 reading.apps.clear();
                 reading.total = Traffic::default();
@@ -263,25 +281,18 @@ fn main() {
         app.handle(Event::Click(width as f32 * 0.46, 166.));
         app.handle(Event::Release(width as f32 * 0.81));
     }
-    if matches!(view.as_str(), "history" | "events" | "commands" | "processes" | "fleet" | "ip" | "ip-start")
-    {
+    if matches!(view.as_str(), "history" | "events" | "commands" | "fleet" | "ip" | "ip-start") {
         app.render(width, height, 1., dark);
         app.handle(Event::Key(Key::Commands));
         if view != "commands" {
             let texts = app.texts();
             let label = match view.as_str() {
                 "events" => texts.events,
-                "processes" => texts.processes,
                 "fleet" => texts.fleet,
                 "history" => texts.history,
                 _ => texts.my_ip,
             };
-            let steps = app.menu_labels().iter().position(|name| *name == label).expect("preview command");
-            // The first Down selects row zero, since the menu opens without a selection.
-            for _ in 0..=steps {
-                app.handle(Event::Key(Key::Down));
-            }
-            app.handle(Event::Key(Key::Enter));
+            choose(&mut app, label);
             if view == "ip" {
                 app.handle(Event::Key(Key::Enter));
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -295,6 +306,15 @@ fn main() {
     std::fs::write(&path, png::encode(width as u32 * 2, height as u32 * 2, &rgba)).expect("could not write");
     let _ = std::fs::remove_dir_all(folder);
     println!("wrote {path}");
+}
+
+fn choose(app: &mut App, label: &str) {
+    let steps = app.menu_labels().iter().position(|name| *name == label).expect("preview command");
+    // The first Down selects row zero, since the menu opens without a selection.
+    for _ in 0..=steps {
+        app.handle(Event::Key(Key::Down));
+    }
+    app.handle(Event::Key(Key::Enter));
 }
 
 fn now() -> Moment {
