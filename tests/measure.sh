@@ -21,13 +21,23 @@ measure_action() {
 		MAX_DOWNLOAD='' MAX_UPLOAD='' MAX_DOWNLOAD_INCREASE=10% MAX_UPLOAD_INCREASE=20% \
 		NEW_DESTINATIONS=true SEED_BASELINE="$1" bash packaging/action/measure.sh
 }
+measure_without_baseline() {
+	# Only the two empty-cache fixtures expect this workflow annotation.
+	# Forward every other line to the runner, including unexpected warnings.
+	local expected='::warning::No default-branch measurement. Percentage limits cannot be checked.'
+	measure_action "$1" | awk -v expected="$expected" '
+		$0 == expected { seen++; next }
+		{ print }
+		END { if (seen != 1) { print "Expected exactly one missing baseline warning"; exit 1 } }
+	'
+}
 if [ "$(uname -s)" != Linux ]; then
 	# On Linux the CI job gives the binary capabilities after this test.
-	measure_action false
+	measure_without_baseline false
 	grep -qx 'code=4' "$folder/outputs"
 	mv "$folder/usage.json" "$folder/first.json"
 	: > "$folder/outputs"
-	measure_action true
+	measure_without_baseline true
 	grep -qx 'code=0' "$folder/outputs"
 	grep -qx 'complete=true' "$folder/outputs"
 	grep -q 'Saving the first baseline' "$folder/report.md"
