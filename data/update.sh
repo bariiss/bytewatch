@@ -7,8 +7,10 @@
 #               https://github.com/hampusborgos/country-flags (public domain)
 # countries.bin Country names in the languages of the window, from the Unicode
 #               CLDR: https://github.com/unicode-org/cldr-json (Unicode license)
+# world.bin     World map shapes and label points, from Natural Earth:
+#               https://www.naturalearthdata.com (public domain)
 #
-# Usage: data/update.sh [networks|flags|countries]   Flags also need rsvg-convert and magick.
+# Usage: data/update.sh [networks|flags|countries|world]   Flags also need rsvg-convert and magick.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -45,8 +47,16 @@ countries)
 	touch data/countries.bin
 	cargo run --quiet --release --example pack -- countries "$work" data/countries.bin
 	;;
+world)
+	for scale in 110 50; do
+		curl --silent --show-error --fail --location --proto '=https' --output "$work/countries$scale.geojson" \
+			"https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_${scale}m_admin_0_countries.geojson"
+	done
+	touch data/world.bin
+	cargo run --quiet --release --example pack -- world "$work" data/world.bin
+	;;
 *)
-	echo "usage: data/update.sh [networks|flags|countries]" >&2
+	echo "usage: data/update.sh [networks|flags|countries|world]" >&2
 	exit 2
 	;;
 esac

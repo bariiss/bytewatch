@@ -9,6 +9,8 @@ pub enum Command {
     Pin(String),
     View(super::View),
     Action(super::page::Action),
+    /// Shows the map or the chart in the countries view.
+    CountryMap(bool),
     Settings,
     /// The same as a click on the row.
     Open(Target),

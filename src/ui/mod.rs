@@ -250,11 +250,15 @@ enum Link {
     App(AppId),
     /// Shows or hides the ways a program was started.
     Ways(String),
+    /// To the apps that reach a country, network or other place.
+    Destination(Destination),
     /// To the field for the daily limit of the app that is shown.
     AppLimit,
     /// Turns the alert for the app that is shown on or off.
     VpnAlert,
     Group(Group),
+    /// Switches the countries view between its chart and its map.
+    CountryMap(bool),
     Alert,
     CloseAlert,
     CheckVersions,
@@ -399,6 +403,8 @@ pub struct App {
     metered: bool,
     view: View,
     group: Group,
+    /// Whether the countries view shows the map instead of the chart.
+    country_map: bool,
     sort: SortBy,
     descending: bool,
     /// How the other views were sorted when the user left them.
@@ -524,6 +530,7 @@ impl App {
             metered: false,
             view: View::Traffic,
             group: Group::Apps,
+            country_map: false,
             sort: View::Traffic.first_sort(),
             descending: true,
             sorts: HashMap::new(),
@@ -1154,6 +1161,10 @@ impl App {
                 self.show(view);
                 Response::Redraw
             }
+            Some(Command::CountryMap(map)) => {
+                self.country_map = map;
+                Response::Redraw
+            }
             Some(Command::Settings) => self.show_settings(),
             Some(Command::Action(action)) => self.act(action),
             Some(Command::Copy(text)) => self.hand_over(text, Response::Copy),
@@ -1173,6 +1184,12 @@ impl App {
             .into_iter()
             .map(|view| Item { name: view.name(texts), command: Command::View(view) })
             .collect();
+        if self.view == View::Traffic && self.group == Group::Countries && self.selected.is_none() {
+            items.push(Item {
+                name: if self.country_map { texts.chart } else { texts.map },
+                command: Command::CountryMap(!self.country_map),
+            });
+        }
         items.push(Item { name: texts.events, command: Command::Action(Action::Events) });
         if !self.is_remote() {
             if !self.settings.privacy {
@@ -1466,6 +1483,7 @@ impl App {
             Link::PublicIp => return self.act(Action::PublicIp),
             Link::ShowAllApps => return self.act(Action::ActiveOnly(false)),
             Link::App(app) => self.select(Some(Choice::Program(app.name))),
+            Link::Destination(destination) => return self.open(Target::Destination(destination)),
             Link::Ways(name) => {
                 if !self.open.remove(&name) {
                     self.open.insert(name);
@@ -1489,6 +1507,12 @@ impl App {
             }
             Link::Group(group) if group == self.group => self.sort_by(SortBy::Name),
             Link::Group(group) => self.group(group),
+            Link::CountryMap(map) => {
+                if self.country_map == map {
+                    return Response::Nothing;
+                }
+                self.country_map = map;
+            }
             Link::CloseAlert => {
                 self.alerts.pop();
             }
@@ -1643,6 +1667,10 @@ impl App {
             self.clear_search();
         } else if layout.search.contains(at) {
             self.searching = true;
+        } else if self.grouping() == Some(Grouping::Countries)
+            && let Some(destination) = self.country_at_map(at)
+        {
+            return self.open(Target::Destination(destination));
         } else if self.selected.is_some()
             && layout.back_button(self.button_width(self.back_label())).contains(at)
         {
@@ -1665,6 +1693,11 @@ impl App {
             return Response::Nothing;
         }
         Response::Redraw
+    }
+
+    /// Shows the world map instead of the chart in the countries view.
+    pub fn show_country_map(&mut self, map: bool) {
+        self.country_map = map;
     }
 
     /// Chooses what the rows of the traffic view stand for.
@@ -1695,6 +1728,33 @@ impl App {
     /// How the rows are summed up, unless they are apps.
     fn grouping(&self) -> Option<Grouping> {
         self.group.grouping().filter(|_| self.view == View::Traffic && self.selected.is_none())
+    }
+
+    /// The country drawn under a click on the map, if its traffic is listed.
+    fn country_at_map(&self, at: (f32, f32)) -> Option<Destination> {
+        if !self.country_map || self.settings.privacy {
+            return None;
+        }
+        let map = self.layout().map();
+        if !map.contains(at) {
+            return None;
+        }
+        let x = if self.is_rtl() {
+            (map.right() - at.0) / map.w.max(1.0)
+        } else {
+            (at.0 - map.x) / map.w.max(1.0)
+        };
+        let y = (at.1 - map.y) / map.h.max(1.0);
+        let country = geo::world().country_at((x, y))?;
+        let destination = Destination::Country(country);
+        let (rows, _) = found_destinations(
+            self.model(),
+            &self.search(),
+            Grouping::Countries,
+            self.language,
+            (self.sort, self.descending),
+        );
+        rows.iter().any(|(found, _)| *found == destination).then_some(destination)
     }
 
     /// Shows the connections of an app in the list. When it was found through a
@@ -2550,6 +2610,8 @@ impl App {
         let series = selected.as_ref().map_or(&model.overall, |(_, app)| &app.series);
         frame.tabs(model.diagnosis.finding().is_problem());
         let paused = self.frozen.is_some() && self.drag.is_none();
+        let countries = grouping == Some(Grouping::Countries);
+        let mapping = countries && self.country_map;
         match self.view {
             View::Traffic => frame.rates(series),
             View::Quality => {
@@ -2560,11 +2622,14 @@ impl App {
             }
             View::Ports => frame.port_counts(&model.ports),
         }
-        frame.chart(series, paused);
-        let over_marker = self.frozen.is_none()
+        if !mapping {
+            frame.chart(series, paused);
+        }
+        let over_marker = !mapping
+            && self.frozen.is_none()
             && self.selected.is_none()
             && self.view != View::Ports
-            && frame.timeline_markers(&self.events, self.live.measured);
+            && frame.timeline_markers(&self.events, self.live.measured, countries);
         if let Some((id, app)) = &selected {
             let text = frame.mask_query(&self.connection_query);
             let rows = found_connections(app, &search, sort);
@@ -2625,7 +2690,7 @@ impl App {
                 View::Traffic if let Some(grouping) = grouping => {
                     let (rows, all) = found_destinations(model, &search, grouping, language, sort);
                     let sum = all.iter().map(|(_, flow)| flow.total.sum()).sum();
-                    frame.destinations(self.group, &rows, sum, sort, self.scroll);
+                    frame.destinations(self.group, &rows, sum, sort, self.scroll, mapping);
                     let is_named = |(destination, _): &&(Destination, Flow)| {
                         matches!(destination, Destination::Country(_) | Destination::Network(_))
                     };
@@ -2638,7 +2703,11 @@ impl App {
                         nothing_found(&mut frame, text);
                     }
                     is_empty = all.is_empty();
-                    (texts.help_destinations, counted, count(&rows), count(&all))
+                    let help = match grouping {
+                        Grouping::Countries if mapping => texts.help_countries,
+                        Grouping::Countries | Grouping::Networks => texts.help_destinations,
+                    };
+                    (help, counted, count(&rows), count(&all))
                 }
                 View::Ports => {
                     let rows = found_ports(model, &search, sort);
@@ -2680,8 +2749,12 @@ impl App {
             let help = doubt.map_or(help.to_owned(), |origin| notes::origin_text(&origin, texts));
             frame.footer(self.notice, &count(texts, counted, shown, all), &help, None);
         }
-        if !over_marker {
+        let over_switch = countries && frame.pointer.is_some_and(|point| frame.on_country_switch(point));
+        if !mapping && !over_switch && !over_marker {
             frame.chart_tooltip(series, selected.is_none().then_some(model), self.drag);
+        }
+        if countries {
+            frame.country_switch(self.country_map);
         }
         if self.view == View::Traffic && selected.is_none() {
             frame.coverage(model);
@@ -2780,6 +2853,7 @@ fn count(texts: &Texts, name: &str, shown: usize, all: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geo::Country;
     use crate::gfx::{Coverage, Drawn};
     use crate::i18n::ENGLISH;
     use crate::model::{Listener, Owner, Protocol, Quality, Reading, Remote, Route, Traffic, Usage};
@@ -3410,6 +3484,295 @@ mod tests {
         app.handle(Event::Key(Key::Enter));
         assert_eq!((app.group, app.query()), (Group::Apps, "AS15169"));
         assert_eq!(found_apps(app.model(), &app.search(), (app.sort, true), &app.open).len(), 2);
+    }
+
+    fn app_with_countries_on(host: Host, entries: &[(&str, &str, u64, u64)]) -> App {
+        let mut app = App::new(Font::system().expect("a system font"), host);
+        let apps = entries
+            .iter()
+            .map(|(name, address, rx, tx)| {
+                let remote = Remote {
+                    address: address.parse().expect("an address"),
+                    port: 443,
+                    protocol: Protocol::Tcp,
+                };
+                let traffic = Traffic { rx: *rx, tx: *tx };
+                Usage {
+                    owner: Arc::new(Owner::from(*name)),
+                    remote: Some(remote),
+                    route: None,
+                    traffic,
+                    quality: Quality::new(*rx as f64 / 1e6, 0.001, 0, traffic),
+                }
+            })
+            .collect();
+        let total = Traffic {
+            rx: entries.iter().map(|entry| entry.2).sum(),
+            tx: entries.iter().map(|entry| entry.3).sum(),
+        };
+        let reading = Reading { total, apps, complete: true, ..Reading::default() };
+        app.update(Update { reading, seconds: 1.0, notice: None });
+        app.render(860, 640, 1.0, true);
+        app
+    }
+
+    fn app_with_countries(entries: &[(&str, &str, u64, u64)]) -> App {
+        app_with_countries_on(Host::default(), entries)
+    }
+
+    /// A point inside the country, away from its circles.
+    fn open_point(app: &App, country: Country) -> Option<(f32, f32)> {
+        let map = app.layout().map();
+        let world = geo::world();
+        for shape in world.shapes_of(country) {
+            let ring = &shape.rings[0];
+            let (mut left, mut top, mut right, mut bottom) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for &(x, y) in ring {
+                (left, right) = (left.min(x), right.max(x));
+                (top, bottom) = (top.min(y), bottom.max(y));
+            }
+            for step in 1..24 {
+                for other in 1..24 {
+                    let unit = (
+                        left + (right - left) * step as f32 / 24.0,
+                        top + (bottom - top) * other as f32 / 24.0,
+                    );
+                    if !shape.contains(unit) {
+                        continue;
+                    }
+                    let point = (map.x + unit.0 * map.w, map.y + unit.1 * map.h);
+                    if app.links.iter().all(|(area, _)| !area.contains(point)) {
+                        return Some(point);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn country_switch_and_timeline_have_separate_click_targets() {
+        let mut app = app_with_countries(&[("browser", "8.8.8.8", 4000, 100)]);
+        app.group(Group::Countries);
+        app.events.record(
+            (app.host.now)(),
+            events::Category::Network,
+            "sample".into(),
+            None,
+            Some(app.live.measured),
+        );
+        app.render(560, 460, 1., true);
+        let marker = app.links.iter().find(|(_, link)| matches!(link, Link::Timeline(..))).unwrap().0;
+        let map = app.links.iter().find(|(_, link)| *link == Link::CountryMap(true)).unwrap().0;
+        assert!(marker.y >= map.bottom());
+        click(&mut app, map);
+        app.render(560, 460, 1., true);
+        assert!(app.country_map);
+        assert!(!app.links.iter().any(|(_, link)| matches!(link, Link::Timeline(..))));
+    }
+
+    #[test]
+    fn the_country_map_opens_apps_and_respects_privacy() {
+        let mut app = app_with_countries(&[
+            ("browser", "8.8.8.8", 4000, 100),
+            ("mail", "193.140.0.1", 3000, 50),
+            ("sync", "195.186.1.1", 2000, 25),
+        ]);
+        // The chart is what the countries view shows first.
+        app.group(Group::Countries);
+        app.render(880, 720, 1.0, true);
+        assert!(!app.country_map);
+        let chart_choice =
+            app.links.iter().find(|(_, link)| *link == Link::CountryMap(false)).expect("the chart choice").0;
+        let map_choice =
+            app.links.iter().find(|(_, link)| *link == Link::CountryMap(true)).expect("the map choice").0;
+        assert!(app.layout().plot.contains(center(chart_choice)));
+        assert!(app.layout().plot.contains(center(map_choice)));
+        assert!(chart_choice.h >= 24.0 && map_choice.h >= 24.0);
+        assert!(!app.links.iter().any(|(_, link)| matches!(link, Link::Destination(_))));
+        assert_eq!(click(&mut app, chart_choice), Response::Nothing);
+
+        // The switch shows the map, and the keyboard menu reaches it too.
+        assert_eq!(click(&mut app, map_choice), Response::Redraw);
+        assert!(app.country_map);
+        app.render(880, 720, 1.0, true);
+        assert!(app.links.iter().any(|(_, link)| matches!(link, Link::Destination(_))));
+        let chart_choice = app.links.iter().find(|(_, link)| *link == Link::CountryMap(false)).unwrap().0;
+        click(&mut app, chart_choice);
+        assert!(!app.country_map);
+        app.render(880, 720, 1.0, true);
+        assert!(!app.links.iter().any(|(_, link)| matches!(link, Link::Destination(_))));
+        app.handle(Event::Key(Key::Commands));
+        let names = app.menu.as_ref().expect("the commands menu").names();
+        let index = names.iter().position(|name| *name == ENGLISH.map).expect("the map command");
+        for _ in 0..=index {
+            app.handle(Event::Key(Key::Down));
+        }
+        app.handle(Event::Key(Key::Enter));
+        assert!(app.country_map && app.menu.is_none());
+        app.handle(Event::Key(Key::Commands));
+        let names = app.menu.as_ref().expect("the commands menu").names();
+        assert!(names.contains(&ENGLISH.chart), "{names:?}");
+        app.handle(Event::Key(Key::Escape));
+        assert!(app.menu.is_none());
+        app.render(880, 720, 1.0, true);
+
+        for (width, height) in [(560, 460), (880, 720), (1440, 900)] {
+            for dark in [true, false] {
+                app.render(width, height, 1.0, dark);
+                assert!(app.layout().plot.contains(center(app.layout().map())));
+                assert!(app.layout().map().h > 80.0);
+            }
+        }
+        app.settings.text_size = 130;
+        app.render(880, 720, 1.0, true);
+        assert!(app.layout().plot.contains(center(app.layout().map())));
+        app.settings.text_size = 100;
+        app.render(880, 720, 1.0, true);
+        let turkey_country = Country::by_code(*b"TR").unwrap();
+        let turkey = Destination::Country(turkey_country);
+        let bubble = app
+            .links
+            .iter()
+            .find(|(_, link)| *link == Link::Destination(turkey))
+            .expect("a circle for Türkiye")
+            .0;
+        click(&mut app, bubble);
+        assert_eq!((app.group, app.query()), (Group::Apps, "Türkiye"));
+        app.handle(Event::Key(Key::Escape));
+
+        app.group(Group::Countries);
+        app.render(880, 720, 1.0, true);
+        assert!(app.country_map, "the chosen view stays while the app runs");
+        let us_country = Country::by_code(*b"US").unwrap();
+        let point = open_point(&app, us_country).expect("a point inside the United States");
+        app.handle(Event::Click(point.0, point.1));
+        assert_eq!((app.group, app.query()), (Group::Apps, "United States"));
+
+        // The keyboard reaches the map through the rows and opens them too.
+        app.handle(Event::Key(Key::Escape));
+        app.group(Group::Countries);
+        app.render(880, 720, 1.0, true);
+        assert_eq!(key(&mut app, Key::Down), Response::Redraw);
+        app.render(880, 720, 1.0, true);
+        let first = Destination::Country(Country::by_code(*b"US").unwrap());
+        assert!(matches!(app.chosen(), Some((_, Target::Destination(destination))) if destination == first));
+        assert_eq!(key(&mut app, Key::Enter), Response::Redraw);
+        assert_eq!((app.group, app.query()), (Group::Apps, "United States"));
+        app.handle(Event::Key(Key::Escape));
+
+        // Privacy hides the countries on the map and under the pointer.
+        app.group(Group::Countries);
+        app.render(880, 720, 1.0, true);
+        assert!(app.country_map);
+        let point = open_point(&app, us_country).expect("a point inside the United States");
+        app.settings.privacy = true;
+        app.render(880, 720, 1.0, true);
+        assert!(!app.links.iter().any(|(_, link)| matches!(link, Link::Destination(_))));
+        assert_eq!(app.country_at_map(point), None);
+        assert_eq!(app.handle(Event::Click(point.0, point.1)), Response::Nothing);
+        assert_eq!(app.group, Group::Countries);
+
+        // Apps and networks keep the chart, without circles or the switch.
+        app.settings.privacy = false;
+        app.group(Group::Apps);
+        app.render(880, 720, 1.0, true);
+        assert!(!app.links.iter().any(|(_, link)| matches!(link, Link::Destination(_))));
+        assert!(!app.links.iter().any(|(_, link)| matches!(link, Link::CountryMap(_))));
+        app.group(Group::Networks);
+        app.render(880, 720, 1.0, true);
+        assert!(!app.links.iter().any(|(_, link)| matches!(link, Link::Destination(_))));
+        assert!(!app.links.iter().any(|(_, link)| matches!(link, Link::CountryMap(_))));
+    }
+
+    #[test]
+    fn the_country_map_keeps_its_geography_in_arabic() {
+        let draw_text: crate::gfx::DrawText =
+            |_, _, _, _| Some(Drawn { coverage: Coverage::default(), advance: 20.0 });
+        let host = Host { languages: vec!["ar".into()], draw_text: Some(draw_text), ..Host::default() };
+        let mut app = app_with_countries_on(
+            host,
+            &[("browser", "8.8.8.8", 4000, 100), ("mail", "193.140.0.1", 3000, 50)],
+        );
+        assert!(app.is_rtl());
+        app.group(Group::Countries);
+        app.render(880, 720, 1.0, true);
+        let map_choice =
+            app.links.iter().find(|(_, link)| *link == Link::CountryMap(true)).expect("the map choice").0;
+        let (x, y) = center(map_choice);
+        assert_eq!(app.handle(Event::Click(880.0 - x, y)), Response::Redraw);
+        assert!(app.country_map);
+        app.render(880, 720, 1.0, true);
+        let turkey_country = Country::by_code(*b"TR").unwrap();
+        let turkey = Destination::Country(turkey_country);
+        let bubble = app
+            .links
+            .iter()
+            .find(|(_, link)| *link == Link::Destination(turkey))
+            .expect("a circle for Türkiye")
+            .0;
+        let (x, y) = center(bubble);
+        app.handle(Event::Click(880.0 - x, y));
+        assert_eq!(app.group, Group::Apps);
+        assert_eq!(app.query(), "تركيا");
+
+        app.handle(Event::Key(Key::Escape));
+        app.group(Group::Countries);
+        app.render(880, 720, 1.0, true);
+        let us_country = Country::by_code(*b"US").unwrap();
+        let point = open_point(&app, us_country).expect("a point inside the United States");
+        app.handle(Event::Click(point.0, point.1));
+        assert_eq!(app.group, Group::Apps);
+        assert_eq!(app.query(), destination_query(&Destination::Country(us_country), Language::Arabic));
+    }
+
+    #[test]
+    fn the_country_view_switch_fits_every_language() {
+        let draw_text: crate::gfx::DrawText = |text, size, _, _| {
+            Some(Drawn { coverage: Coverage::default(), advance: size * 0.6 * text.chars().count() as f32 })
+        };
+        let host = Host {
+            languages: Language::ALL.iter().map(|language| language.code().to_owned()).collect(),
+            draw_text: Some(draw_text),
+            ..Host::default()
+        };
+        let mut app = app_with_countries_on(
+            host,
+            &[("browser", "8.8.8.8", 4000, 100), ("mail", "193.140.0.1", 3000, 50)],
+        );
+        assert_eq!(app.languages.len(), Language::ALL.len());
+        app.group(Group::Countries);
+        for language in Language::ALL {
+            (app.settings.language, app.language) = (Some(language), language);
+            for map in [false, true] {
+                app.show_country_map(map);
+                app.render(560, 460, 1.0, true);
+                let plot = app.layout().plot;
+                let chart = app.links.iter().find(|(_, link)| *link == Link::CountryMap(false)).unwrap().0;
+                let map_choice =
+                    app.links.iter().find(|(_, link)| *link == Link::CountryMap(true)).unwrap().0;
+                for area in [chart, map_choice] {
+                    assert!(area.x >= plot.x && area.right() <= plot.right(), "{language:?} {map}: {area:?}");
+                    assert!(
+                        area.y >= plot.y && area.bottom() <= plot.bottom(),
+                        "{language:?} {map}: {area:?}"
+                    );
+                    assert!(area.w >= 24.0 && area.h >= 24.0, "{language:?} {map}: {area:?}");
+                }
+                assert!(chart.right() <= map_choice.x + 0.01);
+                if map {
+                    assert!(
+                        app.links.iter().any(|(_, link)| matches!(link, Link::Destination(_))),
+                        "{language:?}"
+                    );
+                } else {
+                    assert!(
+                        !app.links.iter().any(|(_, link)| matches!(link, Link::Destination(_))),
+                        "{language:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

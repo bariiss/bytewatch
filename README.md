@@ -14,7 +14,7 @@
 - Every app sorted by session total, download or upload
 - What started it: not just `curl`, but `curl via install.sh, Terminal`. A program that was
   started in several ways is one row, which opens to show each of them
-- **Countries and networks**: where the traffic of all apps goes, and how much of it
+- **Countries and networks**: a chart or a live world map of where the traffic of all apps goes, and how much of it
 - Click an app to see where it is connected: site, country, network (ASN) and address
 - **Quality** view: latency, how much it varies and how much data was lost
 - **Ports** view: which programs wait for connections, and whether your network can
@@ -325,12 +325,16 @@ narrow the result, and accents do not matter. You can search for:
 
 ### Countries and networks
 
-![The list of countries, each with its share of the traffic (sample data)](docs/countries.png)
+![A world map of the countries traffic goes to, and the list of countries with their share (sample data)](docs/countries.png)
 
 Click **Countries** or **Networks** above the list to see where the traffic of all apps
-went since Bytewatch started. Click a row to see the apps behind it. Your local network
-has a row of its own. **Unknown address** is traffic for which the system did not tell
-the address, or whose address is in no database.
+went since Bytewatch started. In **Countries**, the Chart / Map switch at the top of the
+chart opens a world map: countries with traffic are shaded, and a circle at each one
+shows its share. The chart is shown first, and the switch keeps its choice while Bytewatch
+runs. On the map, point at a country or a row to highlight both and read its share, speed
+and total in the line under the map. Click a country, a circle, a label or a row to see
+the apps behind it. Your local network has a row of its own. **Unknown address** is
+traffic for which the system did not tell the address, or whose address is in no database.
 
 ### Site names
 
@@ -792,3 +796,5 @@ The code is under the [MIT](LICENSE) license. The app also contains:
   [country-flags](https://github.com/hampusborgos/country-flags), public domain
 - Country names from the [Unicode CLDR](https://cldr.unicode.org), under the
   [Unicode License](THIRD-PARTY.txt)
+- World map shapes and label points from [Natural Earth](https://www.naturalearthdata.com),
+  public domain

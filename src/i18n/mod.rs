@@ -448,6 +448,10 @@ texts! {
     network_count,
     share,
     help_destinations,
+    help_countries,
+    /// The two ways to show the countries view.
+    chart,
+    map,
     alert_new_ports,
     alert_new_ports_help,
     vpn_apps,
@@ -602,6 +606,22 @@ mod tests {
             for ((name, text), (_, english)) in language.texts().all().into_iter().zip(ENGLISH.all()) {
                 assert!(!text.trim().is_empty() && text.trim() == text, "{language:?} {name}");
                 assert_eq!(gaps(text), gaps(english), "{language:?} {name}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_country_view_labels_are_translated() {
+        for language in Language::ALL {
+            let texts = language.texts();
+            for (name, text) in
+                [("chart", texts.chart), ("map", texts.map), ("help_countries", texts.help_countries)]
+            {
+                assert!(!text.trim().is_empty(), "{language:?} {name}");
+                if language != Language::English {
+                    let english = ENGLISH.all().into_iter().find(|(key, _)| *key == name).unwrap().1;
+                    assert_ne!(text, english, "{language:?} {name} was left in English");
+                }
             }
         }
     }

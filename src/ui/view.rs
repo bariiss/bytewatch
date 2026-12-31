@@ -1,5 +1,7 @@
 //! Draws one frame.
 
+mod map;
+
 use super::layout::{CONNECTION_ROW, Layout, MARGIN, ROW};
 use super::rows::{Place, Row};
 use super::search::{Match, destination_name, route_name};
@@ -932,6 +934,46 @@ impl Frame<'_> {
         }
     }
 
+    /// Where the countries view switches between its chart and its map.
+    pub(super) fn country_switch_areas(&self) -> (Rect, Rect, Rect) {
+        let (texts, plot) = (self.texts, self.layout.plot);
+        let width = |name: &str| self.canvas.text_width(name, 11.5) + 22.0;
+        let (chart, map) = (width(texts.chart), width(texts.map));
+        let track = Rect::new(
+            self.layout.width - MARGIN - (chart + map + 4.0),
+            plot.y + 8.0,
+            chart + map + 4.0,
+            28.0,
+        );
+        let chart = Rect::new(track.x + 2.0, track.y + 2.0, chart, track.h - 4.0);
+        let map = Rect::new(chart.right(), track.y + 2.0, map, track.h - 4.0);
+        (track, chart, map)
+    }
+
+    /// Whether a point is on the chart/map switch.
+    pub fn on_country_switch(&self, point: (f32, f32)) -> bool {
+        self.country_switch_areas().0.contains(point)
+    }
+
+    /// Draws the chart/map switch over the plot, after the chart and its tooltip.
+    pub fn country_switch(&mut self, map_shown: bool) {
+        let (track, chart, map) = self.country_switch_areas();
+        let (t, texts) = (self.theme, self.texts);
+        self.canvas.rounded_rect(track, track.h / 2.0, t.raised, 1.0);
+        for (area, name, chosen, link) in [
+            (chart, texts.chart, !map_shown, Link::CountryMap(false)),
+            (map, texts.map, map_shown, Link::CountryMap(true)),
+        ] {
+            if chosen {
+                self.canvas.rounded_rect(area, area.h / 2.0, t.tab, 1.0);
+            }
+            let color = if chosen || self.hovers(area) { t.text } else { t.muted };
+            let at = (area.x + area.w / 2.0, area.y + area.h / 2.0);
+            self.label(name, at, 11.5, color, Align::Center);
+            self.links.push((area, link));
+        }
+    }
+
     /// Where the traffic goes. `sum` is that of all rows, also of those that are
     /// not shown.
     pub fn destinations(
@@ -941,15 +983,35 @@ impl Frame<'_> {
         sum: u64,
         sort: (SortBy, bool),
         scroll: f32,
+        map_shown: bool,
     ) {
         let (t, texts, layout) = (self.theme, self.texts, self.layout);
         self.table_header("", layout.middle.map(|column| (column, texts.share)), sort);
         self.groups(group, sort);
+        let switch = (group == Group::Countries).then(|| self.country_switch_areas());
+        let avoid = switch.as_ref().map(
+            |(track, _, _)| {
+                if self.canvas.mirror { self.canvas.flip(*track) } else { *track }
+            },
+        );
+        let pointer_row = self
+            .pointer
+            .filter(|point| layout.rows.contains(*point))
+            .and_then(|point| layout.row_at(point, ROW, scroll))
+            .filter(|index| *index < rows.len());
+        let map = (group == Group::Countries && map_shown)
+            .then(|| self.destination_map(rows, sum, pointer_row, avoid));
         self.canvas.clip(layout.rows);
         for (index, (destination, flow)) in visible(rows, ROW, scroll, layout.rows) {
             let row = layout.row(index, ROW, scroll);
             let y = row.y + row.h / 2.0;
-            self.highlight(row, index, true);
+            let hovered =
+                pointer_row == Some(index) || map.as_ref().is_some_and(|map| map.hovered == Some(index));
+            if self.cursor == Some(index) {
+                self.canvas.rounded_rect(row, 10.0, t.tint, 1.0);
+            } else if hovered {
+                self.canvas.rounded_rect(row, 10.0, t.raised, 0.7);
+            }
             let destination = if self.privacy { &Destination::Unknown } else { destination };
             let name = if self.privacy {
                 texts.privacy_hidden
@@ -991,6 +1053,9 @@ impl Frame<'_> {
         }
         self.canvas.clip_none();
         self.scrollbar(layout.rows, layout.max_scroll(rows.len(), ROW), scroll);
+        if let Some(map) = map {
+            self.destination_strip(rows, sum, map.focus);
+        }
     }
 
     /// Programs that wait for connections. Those with traffic lead to it.

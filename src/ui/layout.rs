@@ -1,5 +1,6 @@
 //! Where everything sits, in logical points. Drawing and hit-testing share it.
 
+use crate::geo::MAP_ASPECT;
 use crate::gfx::Rect;
 use crate::model::SortBy;
 
@@ -148,6 +149,21 @@ impl Layout {
     /// Addresses need more room than the small charts of the app list.
     pub fn address_column(&self) -> Option<Rect> {
         self.middle.map(|m| Rect::new(m.x - 60.0, m.y, m.w + 60.0, m.h))
+    }
+
+    /// The world map that replaces the chart in the countries view.
+    pub fn map(&self) -> Rect {
+        let pad = 6.0;
+        let h = (self.plot.h - 2.0 * pad).max(0.0);
+        let w = (h * MAP_ASPECT).min(self.plot.w - 2.0 * MARGIN).max(0.0);
+        let h = w / MAP_ASPECT;
+        Rect::new(self.plot.x + (self.plot.w - w) / 2.0, self.plot.y + (self.plot.h - h) / 2.0, w, h)
+    }
+
+    /// The row between the map and the list, where the time axis sits for the chart.
+    pub fn map_strip(&self) -> Rect {
+        let top = self.plot.bottom();
+        Rect::new(MARGIN, top, self.width - 2.0 * MARGIN, (self.sheet.y - top).max(0.0))
     }
 
     /// Clickable header cell of a column. Numbers are right-aligned to its end.

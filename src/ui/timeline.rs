@@ -119,7 +119,9 @@ impl App {
 }
 
 impl Frame<'_> {
-    pub(super) fn timeline_markers(&mut self, events: &Events, measured: f64) -> bool {
+    pub(super) fn timeline_markers(&mut self, events: &Events, measured: f64, countries: bool) -> bool {
+        // Keep the chart/map switch clear of both dots and their hit areas.
+        let top = if countries { self.country_switch_areas().0.bottom() } else { self.layout.plot.y };
         let mirror = self.canvas.mirror;
         let mut hovered = false;
         self.left_to_right(self.layout.plot, |frame, plot| {
@@ -146,7 +148,7 @@ impl Frame<'_> {
                 while let Some((_, _, older)) = marks.next_if(|(at, _, _)| dot - at < 16.) {
                     first = older.id;
                 }
-                let y = plot.y + 9.;
+                let y = top + 9.;
                 let target = Rect::new(dot - 8., y - 8., 16., 16.);
                 let color = entry.category.color(frame.theme);
                 let active = frame.hovers(target);

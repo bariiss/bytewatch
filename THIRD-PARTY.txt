@@ -48,3 +48,8 @@ SPDX-License-Identifier: Unicode-3.0
 IP geolocation by DB-IP (https://db-ip.com), converted to a compact format,
 under the Creative Commons Attribution 4.0 International License:
 https://creativecommons.org/licenses/by/4.0/
+
+----------------------------------------------------------------------------
+
+World map shapes and label points from Natural Earth (https://www.naturalearthdata.com),
+public domain.

@@ -249,6 +249,12 @@ impl Canvas {
         self.shape(vec![outline], color, |_| alpha);
     }
 
+    /// Fills several outlines at once. Outlines with the same winding merge
+    /// into one shape, opposite directions cut holes.
+    pub fn polygons(&mut self, outlines: Vec<Vec<Point>>, color: Color, alpha: f32) {
+        self.shape(outlines, color, |_| alpha);
+    }
+
     /// Fills a shape whose opacity changes evenly between two heights, each
     /// given as (y, opacity).
     pub fn gradient(&mut self, outline: Vec<Point>, color: Color, from: (f32, f32), to: (f32, f32)) {

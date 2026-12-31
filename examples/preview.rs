@@ -3,7 +3,7 @@
 //! Usage: cargo run --example preview -- OUT.png [light|dark] [WIDTHxHEIGHT] [VIEW] [LANGUAGE]
 //!
 //! VIEW is one of: apps app quality app-quality search about settings languages limit
-//! alerts alert slow small ports vpn vpn-app countries networks call ways menu version remote
+//! alerts alert slow small ports vpn vpn-app countries countries-map networks call ways menu version remote
 //! zoom history events commands processes fleet ip ip-start ip-button small-options small-selected small-empty idle settings-search
 
 use bytewatch::collect::{Notice, Update};
@@ -216,9 +216,12 @@ fn main() {
     if view == "ports" {
         app.handle(Event::Key(Key::Tab));
     }
-    if matches!(view.as_str(), "countries" | "networks") {
+    if matches!(view.as_str(), "countries" | "countries-map" | "networks") {
         app.render(width, height, 1.0, dark);
-        app.group(if view == "countries" { Group::Countries } else { Group::Networks });
+        app.group(if view == "networks" { Group::Networks } else { Group::Countries });
+        if view == "countries-map" {
+            app.show_country_map(true);
+        }
     }
     if view.starts_with("app-") || matches!(view.as_str(), "app" | "vpn-app") {
         app.render(width, height, 1.0, dark);

@@ -1,0 +1,431 @@
+//! The world map that shows where traffic goes.
+//!
+//! It takes the place of the traffic chart in the countries view. Countries
+//! that have traffic are filled with the accent color, and a circle at the
+//! name of each one shows its share of the traffic. The row under the pointer
+//! and the country under the pointer highlight each other.
+
+use super::{Frame, bold};
+use crate::geo::{self, Country};
+use crate::gfx::{Align, Canvas, Color, Rect};
+use crate::model::{Destination, Flow};
+use crate::ui::Link;
+use crate::ui::layout::{Layout, MARGIN};
+use crate::ui::search::destination_name;
+
+/// Which row the list should highlight, and which row the strip shows.
+pub(super) struct MapResult {
+    pub hovered: Option<usize>,
+    pub focus: Option<usize>,
+}
+
+struct Node {
+    row: usize,
+    destination: Destination,
+    country: Country,
+    part: f64,
+    active: bool,
+    center: (f32, f32),
+    radius: f32,
+}
+
+struct Legend {
+    rect: Rect,
+    title: String,
+    /// Radius and label of each sample share.
+    samples: Vec<(f32, String)>,
+}
+
+struct Label {
+    node: usize,
+    rect: Rect,
+    name: String,
+    name_w: f32,
+    share: String,
+}
+
+/// Radius of a circle whose area stands for `part` of the traffic.
+fn bubble_radius(part: f64) -> f32 {
+    (17.0 * part.clamp(0.0, 1.0).sqrt() as f32).max(2.8)
+}
+
+fn on_map(map: Rect, (x, y): (f32, f32)) -> (f32, f32) {
+    (map.x + x * map.w, map.y + y * map.h)
+}
+
+fn outlines_of(map: Rect, country: Country) -> Vec<Vec<(f32, f32)>> {
+    geo::world()
+        .shapes_of(country)
+        .flat_map(|shape| shape.rings.iter())
+        .map(|ring| ring.iter().map(|&point| on_map(map, point)).collect())
+        .collect()
+}
+
+fn ring(canvas: &mut Canvas, center: (f32, f32), radius: f32, width: f32, color: Color) {
+    const STEPS: usize = 28;
+    let mut points: Vec<(f32, f32)> = (0..=STEPS)
+        .map(|step| {
+            let angle = step as f32 / STEPS as f32 * std::f32::consts::TAU;
+            (center.0 + radius * angle.cos(), center.1 + radius * angle.sin())
+        })
+        .collect();
+    if let Some(&first) = points.first() {
+        points.push(first);
+    }
+    canvas.polyline(&points, width, color);
+}
+
+fn overlaps(a: Rect, b: Rect, margin: f32) -> bool {
+    a.x < b.right() + margin
+        && a.right() + margin > b.x
+        && a.y < b.bottom() + margin
+        && a.bottom() + margin > b.y
+}
+
+fn circle_hits_rect(center: (f32, f32), radius: f32, rect: Rect) -> bool {
+    let x = center.0.clamp(rect.x, rect.right());
+    let y = center.1.clamp(rect.y, rect.bottom());
+    (center.0 - x).hypot(center.1 - y) < radius
+}
+
+/// The space beside the map for its legend.
+fn legend_area(layout: Layout, map: Rect, mirrored: bool) -> Option<Rect> {
+    let (x, width) = if mirrored {
+        let x = map.right() + 16.0;
+        (x, layout.width - MARGIN - x)
+    } else {
+        (MARGIN, map.x - 16.0 - MARGIN)
+    };
+    (width >= 80.0 && map.h >= 110.0).then_some(Rect::new(x, layout.plot.y, width, layout.plot.h))
+}
+
+impl Frame<'_> {
+    pub(super) fn destination_map(
+        &mut self,
+        rows: &[(Destination, Flow)],
+        sum: u64,
+        pointer_row: Option<usize>,
+        avoid: Option<Rect>,
+    ) -> MapResult {
+        let (world, layout, map, plot) = (geo::world(), self.layout, self.layout.map(), self.layout.plot);
+        let (theme, mirrored) = (self.theme, self.canvas.mirror);
+        let mut nodes: Vec<Node> = Vec::new();
+        if !self.privacy {
+            for (row, (destination, flow)) in rows.iter().enumerate() {
+                let Destination::Country(country) = destination else { continue };
+                let Some(unit) = world.centroid(*country) else { continue };
+                let part = flow.total.sum() as f64 / sum.max(1) as f64;
+                nodes.push(Node {
+                    row,
+                    destination: *destination,
+                    country: *country,
+                    part,
+                    active: flow.rate.rx + flow.rate.tx >= 1.0,
+                    center: on_map(map, unit),
+                    radius: bubble_radius(part),
+                });
+            }
+        }
+        // The map is not mirrored for languages written from right to left.
+        // Drawing and the pointer use the same place on the window.
+        let pointer_screen = self.pointer.map(|(x, y)| if mirrored { (layout.width - x, y) } else { (x, y) });
+        let mut map_hover = None;
+        let covered = |point: &(f32, f32)| avoid.is_some_and(|area| area.contains(*point));
+        if let Some(point) = pointer_screen.filter(|point| plot.contains(*point) && !covered(point)) {
+            let found = nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(at, node)| {
+                    let distance = (point.0 - node.center.0).hypot(point.1 - node.center.1);
+                    let reach = (node.radius + 6.0).max(12.0);
+                    (distance <= reach).then_some((distance - node.radius, at))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            map_hover = if let Some((_, at)) = found {
+                Some(nodes[at].row)
+            } else if map.contains(point) {
+                let unit = ((point.0 - map.x) / map.w.max(1.0), (point.1 - map.y) / map.h.max(1.0));
+                world.country_at(unit).and_then(|country| {
+                    nodes.iter().find(|node| node.country == country).map(|node| node.row)
+                })
+            } else {
+                None
+            };
+        }
+        let cursor = self.cursor.filter(|row| *row < rows.len());
+        let top = (0..rows.len()).max_by_key(|&row| rows[row].1.total.sum());
+        let focus = pointer_row.or(map_hover).or(cursor).or(top);
+        let result = MapResult { hovered: map_hover, focus };
+
+        // Labels keep clear of the legend too.
+        let legend =
+            (!nodes.is_empty()).then(|| legend_area(layout, map, mirrored)).flatten().and_then(|area| {
+                let title = self.texts.share;
+                let samples = [
+                    (0.5, self.units.share(0.5)),
+                    (0.1, self.units.share(0.1)),
+                    (0.01, self.units.share(0.01)),
+                ];
+                let max_r = bubble_radius(0.5);
+                let label_x = 2.0 * max_r + 8.0;
+                let title_w = self.canvas.text_width(title, bold(11.5));
+                let widest = samples
+                    .iter()
+                    .map(|(_, label)| self.canvas.text_width(label, 12.0))
+                    .fold(0.0_f32, f32::max);
+                let width = title_w.max(label_x + widest);
+                let height = 16.0 + 8.0 + 24.0 * samples.len() as f32;
+                if width > area.w {
+                    return None;
+                }
+                let x = if mirrored { area.x } else { area.x + area.w - width };
+                let rect = Rect::new(x, area.y + ((area.h - height) / 2.0).max(0.0), width, height);
+                Some(Legend {
+                    rect,
+                    title: title.to_owned(),
+                    samples: samples.into_iter().map(|(part, label)| (bubble_radius(part), label)).collect(),
+                })
+            });
+
+        // Labels for the busiest destinations, and always for the focused one.
+        let mut order: Vec<usize> = (0..nodes.len()).collect();
+        order.sort_by(|&a, &b| nodes[b].part.total_cmp(&nodes[a].part));
+        let focus_node = focus.and_then(|row| nodes.iter().position(|node| node.row == row));
+        let mut label_order = order.clone();
+        if let Some(at) = focus_node
+            && let Some(position) = label_order.iter().position(|&index| index == at)
+        {
+            label_order.remove(position);
+            label_order.insert(0, at);
+        }
+        let mut placed: Vec<Rect> = Vec::new();
+        if let Some(area) = avoid {
+            placed.push(Rect { x: area.x - 6.0, y: area.y - 6.0, w: area.w + 12.0, h: area.h + 12.0 });
+        }
+        if let Some(legend) = &legend {
+            placed.push(Rect {
+                x: legend.rect.x - 6.0,
+                y: legend.rect.y - 6.0,
+                w: legend.rect.w + 12.0,
+                h: legend.rect.h + 12.0,
+            });
+        }
+        let bounds = Rect::new(plot.x + 4.0, plot.y + 4.0, plot.w - 8.0, plot.h - 8.0);
+        let most = if map.w >= 460.0 { 5 } else { 4 };
+        let name_style = bold(11.5);
+        let mut labels: Vec<Label> = Vec::new();
+        for &at in label_order.iter().take(most) {
+            let node = &nodes[at];
+            let name = destination_name(&node.destination, self.language);
+            let share = self.units.share(node.part);
+            let share_w = self.canvas.text_width(&share, 11.5);
+            let max_width = (map.w * 0.46).clamp(120.0, 215.0);
+            let fixed = 6.0 + 16.0 + 5.0 + 4.0 + share_w + 7.0;
+            let elided = self.canvas.elide(name, name_style, (max_width - fixed).max(30.0));
+            let name_w = self.canvas.text_width(&elided, name_style);
+            let width = fixed + name_w;
+            let height = 22.0;
+            let r = node.radius;
+            let offsets = [
+                (r + 7.0, -height / 2.0),
+                (-r - 7.0 - width, -height / 2.0),
+                (-width / 2.0, -r - 7.0 - height),
+                (-width / 2.0, r + 7.0),
+                (r * 0.75 + 5.0, -r * 0.75 - 5.0 - height),
+                (r * 0.75 + 5.0, r * 0.75 + 5.0),
+                (-r * 0.75 - 5.0 - width, -r * 0.75 - 5.0 - height),
+                (-r * 0.75 - 5.0 - width, r * 0.75 + 5.0),
+                (r + 16.0, -height / 2.0),
+                (-r - 16.0 - width, -height / 2.0),
+                (r + 7.0, -height - 8.0),
+                (-r - 7.0 - width, height + 8.0),
+            ];
+            let mut chosen = None;
+            for (dx, dy) in offsets {
+                let rect = Rect::new(node.center.0 + dx, node.center.1 + dy, width, height);
+                if rect.x < bounds.x
+                    || rect.y < bounds.y
+                    || rect.right() > bounds.right()
+                    || rect.bottom() > bounds.bottom()
+                {
+                    continue;
+                }
+                if placed.iter().any(|other| overlaps(*other, rect, 4.0)) {
+                    continue;
+                }
+                if nodes.iter().any(|other| circle_hits_rect(other.center, other.radius + 2.0, rect)) {
+                    continue;
+                }
+                chosen = Some(rect);
+                break;
+            }
+            let Some(rect) = chosen else { continue };
+            placed.push(rect);
+            labels.push(Label { node: at, rect, name: elided, name_w, share });
+        }
+
+        self.canvas.mirror = false;
+        let land = theme.map_land;
+        let all: Vec<Vec<(f32, f32)>> = world
+            .shapes()
+            .iter()
+            .flat_map(|shape| shape.rings.iter())
+            .map(|ring| ring.iter().map(|&point| on_map(map, point)).collect())
+            .collect();
+        self.canvas.polygons(all, land, 1.0);
+
+        if !nodes.is_empty() {
+            let mut seen: Vec<Country> = Vec::new();
+            let mut tinted: Vec<Vec<(f32, f32)>> = Vec::new();
+            for node in &nodes {
+                if !seen.contains(&node.country) {
+                    seen.push(node.country);
+                    tinted.extend(outlines_of(map, node.country));
+                }
+            }
+            self.canvas.polygons(tinted, theme.accent, 0.30);
+        }
+        if let Some(at) = focus_node {
+            let node = &nodes[at];
+            let outline = outlines_of(map, node.country);
+            if !outline.is_empty() {
+                self.canvas.polygons(outline.clone(), theme.accent, 0.62);
+                for line in outline {
+                    let mut line = line;
+                    if let Some(&first) = line.first() {
+                        line.push(first);
+                    }
+                    self.canvas.polyline(&line, 0.9, theme.text);
+                }
+            }
+        }
+
+        // Big circles first, so smaller ones stay on top where they overlap.
+        for &at in &order {
+            let node = &nodes[at];
+            let focused = focus_node == Some(at);
+            let r = node.radius + if focused { 0.8 } else { 0.0 };
+            let center = node.center;
+            let outer = if focused {
+                r + 5.4
+            } else if node.active {
+                r + 2.8
+            } else {
+                r + 1.6
+            };
+            self.canvas.circle(center, outer, theme.surface);
+            self.canvas.circle(center, r, theme.accent);
+            if node.active {
+                ring(self.canvas, center, r + 2.0, 1.1, theme.accent);
+            }
+            if focused {
+                ring(self.canvas, center, r + 4.1, 1.15, theme.text);
+            }
+            let hit = (r + 6.0).max(12.0);
+            let hit = Rect::new(center.0 - hit, center.1 - hit, hit * 2.0, hit * 2.0);
+            let hit = if mirrored { self.canvas.flip(hit) } else { hit };
+            self.links.push((hit, Link::Destination(node.destination)));
+        }
+
+        // Labels sit on top of the map and its circles.
+        for label in &labels {
+            let node = &nodes[label.node];
+            let center = node.center;
+            let rect = label.rect;
+            let target = (center.0.clamp(rect.x, rect.right()), center.1.clamp(rect.y, rect.bottom()));
+            let (dx, dy) = (target.0 - center.0, target.1 - center.1);
+            let distance = dx.hypot(dy);
+            if distance > node.radius + 12.0 && distance > 0.0 {
+                let start = (
+                    center.0 + dx / distance * (node.radius + 7.0),
+                    center.1 + dy / distance * (node.radius + 7.0),
+                );
+                self.canvas.polyline(&[start, target], 1.0, theme.muted);
+            }
+            let border = Rect::new(rect.x - 1.0, rect.y - 1.0, rect.w + 2.0, rect.h + 2.0);
+            self.canvas.rounded_rect(border, 12.0, theme.grid, 1.0);
+            self.canvas.rounded_rect(rect, 11.0, theme.sheet, 1.0);
+            let flag = Rect::new(rect.x + 6.0, rect.y + (rect.h - 10.0) / 2.0, 16.0, 10.0);
+            self.canvas.image(flag, &node.country.flag());
+            let y = rect.y + rect.h / 2.0;
+            let x = rect.x + 6.0 + 16.0 + 5.0;
+            self.label(&label.name, (x, y), name_style, theme.text, Align::Left);
+            self.label(&label.share, (x + label.name_w + 4.0, y), 11.5, theme.muted, Align::Left);
+            let hit = if mirrored { self.canvas.flip(rect) } else { rect };
+            self.links.push((hit, Link::Destination(node.destination)));
+        }
+
+        if let Some(legend) = &legend {
+            let rect = legend.rect;
+            self.label(&legend.title, (rect.x, rect.y + 6.0), bold(11.5), theme.muted, Align::Left);
+            let max_r = bubble_radius(0.5);
+            let cx = rect.x + max_r;
+            for (index, (radius, label)) in legend.samples.iter().enumerate() {
+                let cy = rect.y + 16.0 + 8.0 + 12.0 + index as f32 * 24.0;
+                self.canvas.circle((cx, cy), *radius, theme.accent);
+                self.label(label, (rect.x + 2.0 * max_r + 8.0, cy), 12.0, theme.muted, Align::Left);
+            }
+        }
+        self.canvas.mirror = mirrored;
+        result
+    }
+
+    /// The line under the map, with the numbers of the focused destination.
+    pub(super) fn destination_strip(&mut self, rows: &[(Destination, Flow)], sum: u64, focus: Option<usize>) {
+        let Some((destination, flow)) = focus.and_then(|index| rows.get(index)) else { return };
+        let (theme, texts, units, area) = (self.theme, self.texts, self.units, self.layout.map_strip());
+        let y = area.y + area.h / 2.0;
+        let (shown, name): (Destination, &str) = if self.privacy {
+            (Destination::Unknown, texts.privacy_hidden)
+        } else {
+            (*destination, destination_name(destination, self.language))
+        };
+        let part = flow.total.sum() as f64 / sum.max(1) as f64;
+        let rate = |value: f64| if value >= 1.0 { units.rate(value) } else { "–".to_owned() };
+        let items = vec![
+            (texts.share, units.share(part), None),
+            (texts.download, rate(flow.rate.rx), Some(theme.download)),
+            (texts.upload, rate(flow.rate.tx), Some(theme.upload)),
+            (texts.session_total, units.bytes(flow.total.sum() as f64), None),
+        ];
+        let (gap, caption_style, value_style, name_style) = (18.0, 11.5, 12.5, bold(13.0));
+        let item_width = |item: &(&'static str, String, Option<Color>)| {
+            let dot = if item.2.is_some() { 12.0 } else { 0.0 };
+            dot + self.canvas.text_width(item.0, caption_style)
+                + 5.0
+                + self.canvas.text_width(&item.1, value_style)
+        };
+        let icon = 30.0;
+        let full_name = self.canvas.text_width(name, name_style);
+        let items_width = |items: &[(&'static str, String, Option<Color>)], name_w: f32| {
+            icon + name_w + items.iter().map(|item| item_width(item) + gap).sum::<f32>()
+        };
+        let mut shown_items = items;
+        if items_width(&shown_items, full_name) > area.w {
+            shown_items.retain(|item| item.2.is_none());
+        }
+        let fixed = icon + shown_items.iter().map(|item| item_width(item) + gap).sum::<f32>();
+        let name = self.canvas.elide(name, name_style, (area.w - fixed).max(40.0));
+        let name_w = self.canvas.text_width(&name, name_style);
+        let flag = Rect::new(area.x, y - 7.0, 22.0, 14.0);
+        match shown {
+            Destination::Country(country) => self.canvas.image(flag, &country.flag()),
+            Destination::LocalNetwork => self.no_flag(flag, true),
+            Destination::Unknown | Destination::Network(_) => self.no_flag(flag, false),
+        }
+        let mut x = area.x + icon;
+        self.label(&name, (x, y), name_style, theme.text, Align::Left);
+        x += name_w;
+        for (caption, value, dot) in &shown_items {
+            x += gap;
+            if let Some(color) = dot {
+                self.canvas.circle((x + 3.5, y), 3.5, *color);
+                x += 12.0;
+            }
+            self.label(caption, (x, y), caption_style, theme.muted, Align::Left);
+            x += self.canvas.text_width(caption, caption_style) + 5.0;
+            self.label(value, (x, y), value_style, theme.text, Align::Left);
+            x += self.canvas.text_width(value, value_style);
+        }
+    }
+}

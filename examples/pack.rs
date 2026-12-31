@@ -3,8 +3,13 @@
 //! Usage: cargo run --example pack -- networks EDITION SOURCE_DIR OUT
 //!        cargo run --example pack -- flags SOURCE_DIR OUT
 //!        cargo run --example pack -- countries SOURCE_DIR OUT
+//!        cargo run --example pack -- world SOURCE_DIR OUT
 
-use bytewatch::geo::{Country, FLAG_SIZE};
+#[allow(dead_code)]
+#[path = "../src/json.rs"]
+mod json;
+
+use bytewatch::geo::{BOTTOM_LATITUDE, Country, FLAG_SIZE, TOP_LATITUDE};
 use bytewatch::i18n::Language;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
@@ -20,6 +25,7 @@ fn main() -> Result<()> {
         ["networks", edition, source, out] => (networks(edition, Path::new(source))?, out),
         ["flags", source, out] => (flags(Path::new(source))?, out),
         ["countries", source, out] => (countries(Path::new(source))?, out),
+        ["world", source, out] => (world(Path::new(source))?, out),
         _ => return Err("see the top of examples/pack.rs".into()),
     };
     fs::write(out, &data)?;
@@ -340,4 +346,180 @@ fn nearest(colors: &[[u8; 4]], pixel: [u8; 4]) -> usize {
         color.iter().zip(pixel).map(|(a, b)| u32::from(a.abs_diff(b)).pow(2)).sum()
     };
     (0..colors.len()).min_by_key(|i| distance(&colors[*i])).unwrap_or(0)
+}
+
+/// One country or territory in Natural Earth data.
+struct Area {
+    code: Option<[u8; 2]>,
+    label: Option<(f64, f64)>,
+    /// Polygons, each with its rings of (longitude, latitude).
+    polygons: Vec<Vec<Vec<(f64, f64)>>>,
+    size: f64,
+}
+
+/// World map shapes and label points from Natural Earth. See
+/// `src/geo/world.rs` for the format.
+fn world(source: &Path) -> Result<Vec<u8>> {
+    let detailed = parse_countries(source, "countries110.geojson")?;
+    let labels_extra = parse_countries(source, "countries50.geojson")?;
+    // Places too small for the 110m map that are not in the 50m labels either.
+    const MANUAL: [(&str, f64, f64); 14] = [
+        ("BQ", -68.3, 12.2),
+        ("BV", 3.4, -54.4),
+        ("CC", 96.8, -12.1),
+        ("CX", 105.6, -10.5),
+        ("EU", 4.35, 50.85),
+        ("GF", -53.2, 3.9),
+        ("GI", -5.35, 36.14),
+        ("GP", -61.55, 16.25),
+        ("MQ", -61.0, 14.65),
+        ("RE", 55.5, -21.1),
+        ("SJ", 16.0, 78.0),
+        ("TK", -171.8, -9.2),
+        ("UM", 166.6, 19.3),
+        ("YT", 45.2, -12.8),
+    ];
+
+    let mut labels: BTreeMap<[u8; 2], (f64, f64)> = BTreeMap::new();
+    for area in &detailed {
+        if let (Some(code), Some(label)) = (area.code, area.label) {
+            labels.entry(code).or_insert(label);
+        }
+    }
+    let mut coarse_best: BTreeMap<[u8; 2], (f64, (f64, f64))> = BTreeMap::new();
+    for area in &labels_extra {
+        if let (Some(code), Some(label)) = (area.code, area.label) {
+            let entry = coarse_best.entry(code).or_insert((area.size, label));
+            if area.size > entry.0 {
+                *entry = (area.size, label);
+            }
+        }
+    }
+    for (code, (_, label)) in coarse_best {
+        labels.entry(code).or_insert(label);
+    }
+    for (code, lon, lat) in MANUAL {
+        let code: [u8; 2] = code.as_bytes().try_into()?;
+        labels.entry(code).or_insert((lon, lat));
+    }
+    let missing: Vec<&str> = Country::all()
+        .map(|country| country.code())
+        .filter(|code| *code != "AQ" && !labels.contains_key(code.as_bytes()))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!("no place on the map for {missing:?}").into());
+    }
+    // Everything south of the bottom edge (only Antarctica) is left out.
+    labels.retain(|_, (_, lat)| *lat >= f64::from(BOTTOM_LATITUDE));
+
+    let mut out = b"BWM1".to_vec();
+    let mut shapes = 0usize;
+    let mut points = 0usize;
+    let shape_count: Vec<_> = detailed
+        .iter()
+        .flat_map(|area| area.polygons.iter().map(move |polygon| (area.code, polygon)))
+        .collect();
+    out.extend_from_slice(&u16::try_from(shape_count.len())?.to_le_bytes());
+    for (code, polygon) in shape_count {
+        out.extend_from_slice(&code.unwrap_or([0, 0]));
+        out.extend_from_slice(&u16::try_from(polygon.len())?.to_le_bytes());
+        for ring in polygon {
+            out.extend_from_slice(&u16::try_from(ring.len())?.to_le_bytes());
+            for &(lon, lat) in ring {
+                let (x, y) = unit(lon, lat);
+                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&y.to_le_bytes());
+                points += 1;
+            }
+            shapes += 1;
+        }
+    }
+    out.extend_from_slice(&u16::try_from(labels.len())?.to_le_bytes());
+    for (code, (lon, lat)) in &labels {
+        let (x, y) = unit(*lon, *lat);
+        out.extend_from_slice(code);
+        out.extend_from_slice(&x.to_le_bytes());
+        out.extend_from_slice(&y.to_le_bytes());
+    }
+    println!("{shapes} rings, {points} points, {} labelled countries", labels.len());
+    Ok(out)
+}
+
+/// Parses one Natural Earth countries file into its areas.
+fn parse_countries(source: &Path, name: &str) -> Result<Vec<Area>> {
+    let text = fs::read_to_string(source.join(name))?;
+    let root = json::parse(&text).ok_or("the source is not JSON")?;
+    let features = root.get("features").ok_or("no features")?.list();
+    let mut areas = Vec::new();
+    for feature in features {
+        let Some(properties) = feature.get("properties") else { continue };
+        let admin = properties.get("ADMIN").and_then(json::Value::text).unwrap_or("");
+        if admin == "Antarctica" {
+            continue;
+        }
+        let code = ["ISO_A2_EH", "ISO_A2"]
+            .into_iter()
+            .filter_map(|key| properties.get(key)?.text())
+            .find_map(valid_code);
+        let number = |key: &str| properties.get(key).and_then(json::Value::number);
+        let label = number("LABEL_X").zip(number("LABEL_Y"));
+        let Some(geometry) = feature.get("geometry") else { continue };
+        let kind = geometry.get("type").and_then(json::Value::text).unwrap_or("");
+        let Some(coordinates) = geometry.get("coordinates") else { continue };
+        let polygons: Vec<Vec<json::Value>> = match kind {
+            "Polygon" => vec![coordinates.list().to_vec()],
+            "MultiPolygon" => coordinates.list().iter().map(|polygon| polygon.list().to_vec()).collect(),
+            _ => continue,
+        };
+        let mut parsed = Vec::new();
+        let mut size: f64 = 0.0;
+        for polygon in polygons {
+            let mut rings: Vec<Vec<(f64, f64)>> = Vec::new();
+            for ring in polygon {
+                let mut points: Vec<(f64, f64)> = Vec::new();
+                for point in ring.list() {
+                    let [lon, lat] = point.list() else { continue };
+                    let (Some(lon), Some(lat)) = (lon.number(), lat.number()) else { continue };
+                    let lat = lat.clamp(f64::from(BOTTOM_LATITUDE), f64::from(TOP_LATITUDE));
+                    let point = (lon.clamp(-180.0, 180.0), lat);
+                    if points.last() != Some(&point) {
+                        points.push(point);
+                    }
+                }
+                if points.len() > 1 && points.first() == points.last() {
+                    points.pop();
+                }
+                if points.len() >= 3 {
+                    rings.push(points);
+                }
+            }
+            if let Some(outer) = rings.first() {
+                let (mut min_lon, mut max_lon) = (f64::MAX, f64::MIN);
+                let (mut min_lat, mut max_lat) = (f64::MAX, f64::MIN);
+                for &(lon, lat) in outer {
+                    (min_lon, max_lon) = (min_lon.min(lon), max_lon.max(lon));
+                    (min_lat, max_lat) = (min_lat.min(lat), max_lat.max(lat));
+                }
+                size = size.max((max_lon - min_lon) * (max_lat - min_lat));
+                parsed.push(rings);
+            }
+        }
+        if !parsed.is_empty() {
+            areas.push(Area { code, label, polygons: parsed, size });
+        }
+    }
+    Ok(areas)
+}
+
+fn valid_code(text: &str) -> Option<[u8; 2]> {
+    let bytes: [u8; 2] = text.as_bytes().try_into().ok()?;
+    (bytes.iter().all(u8::is_ascii_uppercase) && Country::by_code(bytes).is_some()).then_some(bytes)
+}
+
+/// A place in the projection of `src/geo/world.rs`, from 0 to 65535.
+fn unit(lon: f64, lat: f64) -> (u16, u16) {
+    let x = ((lon + 180.0) / 360.0).clamp(0.0, 1.0);
+    let span = f64::from(TOP_LATITUDE - BOTTOM_LATITUDE);
+    let y = ((f64::from(TOP_LATITUDE) - lat) / span).clamp(0.0, 1.0);
+    ((x * 65535.0).round() as u16, (y * 65535.0).round() as u16)
 }
