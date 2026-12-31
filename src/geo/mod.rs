@@ -5,9 +5,11 @@
 
 mod flags;
 mod networks;
+mod world;
 
 pub use flags::{Country, FLAG_SIZE};
 pub use networks::edition;
+pub use world::{ASPECT as MAP_ASPECT, BOTTOM_LATITUDE, TOP_LATITUDE, World, world};
 
 use crate::i18n::Language;
 use std::net::IpAddr;
