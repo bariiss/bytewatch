@@ -22,6 +22,7 @@ pub const TEXTS: Texts = Texts {
     not_checked: "Henüz sorgulanmadı",
     ip_failed: "Adres alınamadı",
     ip_help: "İnternette nasıl göründüğünü öğrenmek için ipify.org’a HTTPS ile bağlanır. VPN veya proxy kullanıyorsan onun çıkış adresini görebilirsin. Sonuçlar kaydedilmez.",
+    ip_changed: "Genel IP adresi son başarılı kontrolden bu yana değişti.",
     units: Format { decimal: ',', per_second: "/sn", seconds: "sn", ..PLAIN },
     traffic: "Trafik",
     quality: "Kalite",

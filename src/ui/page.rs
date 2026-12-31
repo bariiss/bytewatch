@@ -368,6 +368,13 @@ impl Page {
     }
 
     #[cfg(test)]
+    pub fn shows_change(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|part| matches!(&part.shape, Shape::Help(text) if text == crate::i18n::ENGLISH.ip_changed))
+    }
+
+    #[cfg(test)]
     pub fn area_of(&self, action: Action) -> Option<Rect> {
         self.parts.iter().find(|part| part.action == Some(action)).map(|part| part.area)
     }
@@ -465,7 +472,9 @@ impl Builder<'_> {
             self.add(area, Shape::Primary(label.into()), Some(Action::CheckIp));
         }
         self.close_card();
-        for (protocol, state) in ["IPv4", "IPv6"].into_iter().zip(&app.ip) {
+        for ((protocol, state), previous) in
+            ["IPv4", "IPv6"].into_iter().zip(&app.ip).zip(app.previous_public)
+        {
             let title = match state {
                 IpCheck::Finished(_, at) => format!("{protocol}    ·    {}", super::timestamp(*at)),
                 _ => protocol.into(),
@@ -482,6 +491,9 @@ impl Builder<'_> {
                     self.row(texts.ip_failed, None, 0.);
                 }
                 IpCheck::Finished(Some(info), _) => {
+                    if previous.is_some_and(|address| address != info.public) {
+                        self.row(protocol, Some(texts.ip_changed), 0.);
+                    }
                     let x = self.left + PADDING;
                     let inner = self.width - 2. * PADDING;
                     let copy = self.canvas.text_width(texts.copy, 12.) + 28.;

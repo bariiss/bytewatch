@@ -500,6 +500,7 @@ texts! {
     not_checked,
     ip_failed,
     ip_help,
+    ip_changed,
     behavior,
     behavior_help,
     /// App, amount uploaded in a minute, and usual amount.

@@ -22,6 +22,7 @@ pub const TEXTS: Texts = Texts {
     not_checked: "Chưa kiểm tra",
     ip_failed: "Không lấy được địa chỉ",
     ip_help: "Kiểm tra địa chỉ mà ipify.org thấy qua HTTPS. Nếu dùng VPN hoặc proxy, bạn có thể thấy địa chỉ đầu ra của dịch vụ đó. Kết quả không được lưu.",
+    ip_changed: "IP công cộng đã thay đổi từ lần kiểm tra thành công trước.",
     units: Format { decimal: ',', ..PLAIN },
     traffic: "Lưu lượng",
     quality: "Chất lượng",

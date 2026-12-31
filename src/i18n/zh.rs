@@ -22,6 +22,7 @@ pub const TEXTS: Texts = Texts {
     not_checked: "尚未查询",
     ip_failed: "无法获取地址",
     ip_help: "通过 HTTPS 查询 ipify.org 看到的地址。如果使用 VPN 或代理，可能会显示其出口地址。查询结果不会保存。",
+    ip_changed: "公网 IP 自上次成功检查以来已更改。",
     units: PLAIN,
     traffic: "流量",
     quality: "质量",

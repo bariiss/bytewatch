@@ -22,6 +22,7 @@ pub const TEXTS: Texts = Texts {
     not_checked: "Not checked yet",
     ip_failed: "Address unavailable",
     ip_help: "Check what ipify.org sees over HTTPS. With a VPN or proxy, this may be its exit address. Results stay in this window.",
+    ip_changed: "Public IP changed since the last successful check.",
     units: PLAIN,
     traffic: "Traffic",
     quality: "Quality",

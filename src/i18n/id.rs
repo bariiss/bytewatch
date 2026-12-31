@@ -22,6 +22,7 @@ pub const TEXTS: Texts = Texts {
     not_checked: "Belum diperiksa",
     ip_failed: "Alamat tidak tersedia",
     ip_help: "Periksa alamat yang terlihat oleh ipify.org melalui HTTPS. Jika memakai VPN atau proksi, alamat keluarannya mungkin ditampilkan. Hasil tidak disimpan.",
+    ip_changed: "IP publik berubah sejak pemeriksaan terakhir yang berhasil.",
     units: Format { decimal: ',', milliseconds: "md", seconds: "dtk", ..PLAIN },
     traffic: "Lalu lintas",
     quality: "Kualitas",

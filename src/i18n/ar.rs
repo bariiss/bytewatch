@@ -22,6 +22,7 @@ pub const TEXTS: Texts = Texts {
     not_checked: "لم يُفحص بعد",
     ip_failed: "تعذر جلب العنوان",
     ip_help: "تحقق من العنوان الذي يراه ipify.org عبر HTTPS. قد يظهر عنوان الخروج عند استخدام VPN أو خادم وكيل. لا تُحفظ النتائج.",
+    ip_changed: "تغير عنوان IP العام منذ آخر فحص ناجح.",
     units: PLAIN,
     traffic: "الحركة",
     quality: "الجودة",

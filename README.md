@@ -182,7 +182,9 @@ the same connection. Country and network estimates use the built-in database.
 You can copy either address. A failed check can mean that this network lacks
 IPv6, the service is unreachable or `curl` is unavailable.
 
-Use **Refresh** after switching networks. Results and check times stay in
+Use **Refresh** after switching networks. Each address is compared with its
+last successful check in this window. A change appears beside that protocol.
+There are no background IP requests. Results and check times stay in
 memory for this window, including when you leave the page. They are
 never written to usage history. The network section lists the default
 interface, gateway, DNS servers and Wi-Fi signal when available.

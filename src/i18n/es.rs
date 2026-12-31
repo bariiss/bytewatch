@@ -22,6 +22,7 @@ pub const TEXTS: Texts = Texts {
     not_checked: "Sin consultar",
     ip_failed: "Dirección no disponible",
     ip_help: "Consulta por HTTPS la dirección que ve ipify.org. Si usas una VPN o un proxy, puede ser su dirección de salida. Los resultados no se guardan.",
+    ip_changed: "La IP pública cambió desde la última comprobación correcta.",
     units: Format { decimal: ',', ..PLAIN },
     traffic: "Tráfico",
     quality: "Calidad",

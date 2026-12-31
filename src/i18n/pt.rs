@@ -22,6 +22,7 @@ pub const TEXTS: Texts = Texts {
     not_checked: "Ainda não verificado",
     ip_failed: "Endereço indisponível",
     ip_help: "Consulta por HTTPS o endereço visto por ipify.org. Se você usa uma VPN ou um proxy, pode ser o endereço de saída. Os resultados não são salvos.",
+    ip_changed: "O IP público mudou desde a última verificação bem-sucedida.",
     units: Format { decimal: ',', ..PLAIN },
     traffic: "Tráfego",
     quality: "Qualidade",

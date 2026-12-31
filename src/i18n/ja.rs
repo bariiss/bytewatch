@@ -22,6 +22,7 @@ pub const TEXTS: Texts = Texts {
     not_checked: "未確認",
     ip_failed: "アドレスを取得できません",
     ip_help: "HTTPS で ipify.org から見えるアドレスを確認します。VPN やプロキシを使うと、その出口のアドレスが表示される場合があります。結果は保存されません。",
+    ip_changed: "前回の確認時から公開 IP が変わりました。",
     units: PLAIN,
     traffic: "通信量",
     quality: "品質",

@@ -22,6 +22,7 @@ pub const TEXTS: Texts = Texts {
     not_checked: "Pas encore vérifiée",
     ip_failed: "Adresse indisponible",
     ip_help: "La requête HTTPS affiche l’adresse vue par ipify.org. Avec un VPN ou un proxy, il peut s’agir de son adresse de sortie. Aucun résultat n’est enregistré.",
+    ip_changed: "L’IP publique a changé depuis la dernière vérification réussie.",
     units: Format {
         decimal: ',',
         bytes: ["o", "Ko", "Mo", "Go", "To", "Po"],

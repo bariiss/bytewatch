@@ -22,6 +22,7 @@ pub const TEXTS: Texts = Texts {
     not_checked: "Noch nicht geprüft",
     ip_failed: "Adresse nicht verfügbar",
     ip_help: "Die HTTPS-Abfrage zeigt die für ipify.org sichtbare Adresse. Bei VPN oder Proxy kann das die Ausgangsadresse sein. Ergebnisse werden nicht gespeichert.",
+    ip_changed: "Die öffentliche IP hat sich seit der letzten erfolgreichen Prüfung geändert.",
     units: Format { decimal: ',', bit_rates: ["Bit/s", "kbit/s", "Mbit/s", "Gbit/s", "Tbit/s"], ..PLAIN },
     traffic: "Verkehr",
     quality: "Qualität",

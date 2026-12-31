@@ -362,6 +362,7 @@ pub struct App {
     feed: Option<Feed>,
     // Session only. Reopening the page must not repeat external requests.
     ip: [IpCheck<IpInfo>; 2],
+    previous_public: [Option<IpAddr>; 2],
     network: IpCheck<Network>,
     diagnostics: IpCheck<Diagnostics>,
     page: Option<OpenPage>,
@@ -486,6 +487,7 @@ impl App {
             installed: None,
             feed: None,
             ip: [IpCheck::Idle, IpCheck::Idle],
+            previous_public: [None; 2],
             network: IpCheck::Idle,
             diagnostics: IpCheck::Idle,
             page: None,
@@ -1904,6 +1906,13 @@ impl App {
         self.apply_action(action)
     }
 
+    fn refresh_network(&mut self) {
+        if !self.is_remote() && !self.settings.privacy && !matches!(self.network, IpCheck::Waiting(_)) {
+            let read = self.host.network;
+            self.network = IpCheck::start(self.host.now, move || Some(read()));
+        }
+    }
+
     fn apply_action(&mut self, action: Action) -> Response {
         if let Action::Jump(y) = action {
             if let Some(open) = &mut self.page {
@@ -1968,6 +1977,7 @@ impl App {
             }
             Action::TestConnection => {
                 if !matches!(self.diagnostics, IpCheck::Waiting(_)) {
+                    self.refresh_network();
                     let test = self.host.test_connection;
                     self.diagnostics = IpCheck::start(self.host.now, move || Some(test()));
                 }
@@ -1978,7 +1988,14 @@ impl App {
                     && !self.ip.iter().any(|check| matches!(check, IpCheck::Waiting(_)))
                 {
                     open.scroll = 0.;
+                    self.refresh_network();
                     let lookup = self.host.public_ip;
+                    // Missing IPv6 or a transient lookup failure is not an address change.
+                    for (previous, result) in self.previous_public.iter_mut().zip(&self.ip) {
+                        if let IpCheck::Finished(Some(info), _) = result {
+                            *previous = Some(info.public);
+                        }
+                    }
                     self.ip = [Family::V4, Family::V6]
                         .map(|family| IpCheck::start(self.host.now, move || lookup(family)));
                 }
@@ -1987,12 +2004,8 @@ impl App {
             Action::CopyIp(ip) => return self.hand_over(ip.to_string(), Response::Copy),
             Action::History if self.host.remote.is_some() => return Response::Nothing,
             Action::Events | Action::History | Action::PublicIp => {
-                if action == Action::PublicIp
-                    && !settings.privacy
-                    && !matches!(self.network, IpCheck::Waiting(_))
-                {
-                    let read = self.host.network;
-                    self.network = IpCheck::start(self.host.now, move || Some(read()));
+                if action == Action::PublicIp {
+                    self.refresh_network();
                 }
                 let settings_scroll = self.page.as_ref().map(|open| open.scroll);
                 self.show_settings();
@@ -3420,6 +3433,26 @@ mod tests {
         assert_eq!(remote.act(Action::CheckIp), Response::Nothing);
         assert_eq!(remote.act(Action::TestConnection), Response::Nothing);
         assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn ip_refresh_compares_successful_checks_of_the_same_family() {
+        let mut app = app(&[]);
+        app.act(Action::PublicIp);
+        let public: IpAddr = [192, 0, 2, 1].into();
+        let info = IpInfo { public, local: [192, 168, 0, 1].into() };
+        let now = (app.host.now)();
+        app.ip[0] = IpCheck::Finished(Some(info), now);
+        app.act(Action::CheckIp);
+        assert_eq!(app.previous_public, [Some(public), None]);
+        app.ip = [IpCheck::Finished(None, now), IpCheck::Finished(None, now)];
+        app.act(Action::CheckIp);
+        assert_eq!(app.previous_public, [Some(public), None]);
+        app.ip[0] = IpCheck::Finished(Some(IpInfo { public: [192, 0, 2, 2].into(), ..info }), now);
+        app.render(560, 460, 1., true);
+        assert!(app.page().unwrap().shows_change());
+        app.settings.privacy = true;
+        assert!(!app.page().unwrap().shows_change());
     }
 
     #[test]
