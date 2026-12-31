@@ -12,7 +12,7 @@ use crate::collect;
 use crate::gfx::{DrawText, Image};
 use crate::i18n::{Texts, fill};
 use crate::platform::HIDDEN;
-use crate::ui::quick_panel::{Panel, StatusMenu};
+use crate::ui::quick_panel::{MENU_WIDTH, Panel};
 use crate::ui::{App, DEFAULT_SIZE, DOWNLOAD, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::mem::DropGuard;
@@ -724,8 +724,16 @@ extern "C" fn redraw_on_main(_: Id) {
         let image = ns_image(&speeds, speeds.width as f64 / f64::from(SCALE));
         // A template follows the color of the menu bar.
         send!(image, c"setTemplate:", 1 => i8; ());
-        send!(objects.status_button, c"setImage:", image => Id; ());
-        if STATUS_MENU_IS_OPEN.load(Ordering::Relaxed) {
+        let tracking = STATUS_MENU_IS_OPEN.load(Ordering::Relaxed);
+        let current = send!(objects.status_button, c"image"; Id);
+        // A newly visible quota badge also moves the anchor of the open menu.
+        if !tracking
+            || current.is_null()
+            || send!(current, c"size"; Point).x == send!(image, c"size"; Point).x
+        {
+            send!(objects.status_button, c"setImage:", image => Id; ());
+        }
+        if tracking {
             refresh_status_menu(objects);
         }
         objc_autoreleasePoolPop(pool);
@@ -893,7 +901,7 @@ struct Listed {
     panel_height: Option<usize>,
     heading: bool,
     limit: bool,
-    ip: bool,
+    copies: [Option<std::net::IpAddr>; 2],
 }
 
 static LISTED: Mutex<Option<Listed>> = Mutex::new(None);
@@ -909,8 +917,14 @@ extern "C" fn status_menu_closes(_: Id, _: Sel, _: Id) {
 extern "C" fn panel_ip(view: Id, selector: Sel, sender: Id) {
     // SAFETY: only the status menu items below send this action.
     let index = unsafe { send!(sender, c"tag"; isize) }.cast_unsigned();
+    let shown = LISTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(|listed| listed.copies.get(index).copied().flatten());
     let cached = app().as_ref().and_then(|app| app.panel_ip(index));
     if let Some((ip, _)) = cached
+        && Some(ip) == shown
         && copy_text(clipboard(), &ip.to_string())
     {
         return;
@@ -940,52 +954,33 @@ fn update_panel(item: Id, panel: &Panel) {
     }
 }
 
-fn status_menu_lines(view: Id, kept: &[String]) -> Option<(StatusMenu, Listed)> {
-    let dark = is_dark(view);
-    let menu = app().as_mut()?.status_menu(kept, dark);
-    let listed = Listed {
-        apps: menu.apps.iter().map(|(name, _)| name.clone()).collect(),
-        panel_height: menu.panel.as_ref().map(|panel| panel.image.height),
-        heading: menu.heading.is_some(),
-        limit: menu.limit.is_some(),
-        ip: menu.ip,
-    };
-    Some((menu, listed))
-}
-
-/// Keep the custom view and native action items in place during tracking.
+/// During tracking, change only the contents of existing rows. AppKit can
+/// call menuNeedsUpdate: repeatedly before a click has been delivered.
 fn refresh_status_menu(objects: &Objects) {
-    let kept = LISTED.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_default();
-    let Some((lines, listed)) = status_menu_lines(objects.view, &kept.apps) else { return };
-    let menu = objects.status_menu;
-    if listed.panel_height != kept.panel_height
-        || listed.heading != kept.heading
-        || listed.limit != kept.limit
-        || listed.ip != kept.ip
+    let Some(kept) = LISTED.lock().unwrap_or_else(PoisonError::into_inner).clone() else { return };
+    let dark = is_dark(objects.view);
+    let Some(lines) = app().as_mut().map(|a| a.status_menu(Some(&kept.apps), dark)) else { return };
+    if lines.panel.as_ref().map(|p| p.image.height) != kept.panel_height
+        || lines.heading.is_some() != kept.heading
+        || lines.limit.is_some() != kept.limit
+        || lines.apps.len() != kept.apps.len()
     {
-        return fill_status_menu(objects.view, null(), menu);
+        return; // Defer structural changes to the next opening.
     }
-    *LISTED.lock().unwrap_or_else(PoisonError::into_inner) = Some(listed);
-    // SAFETY: the shape check above matches the order in fill_status_menu.
-    // Each added app gets its own item before any title is updated.
+    // SAFETY: only fill_status_menu creates the rows, in this order. It
+    // never mutates the structure during tracking.
     unsafe {
-        let size = send!(menu, c"size"; Point);
-        send!(menu, c"setMinimumWidth:", size.x => f64; ());
-        let at = |index: isize| send!(menu, c"itemAtIndex:", index => isize; Id);
+        let at = |index: isize| send!(objects.status_menu, c"itemAtIndex:", index => isize; Id);
         let mut index = 0;
         if let Some(panel) = &lines.panel {
             update_panel(at(index), panel);
             index += 1;
         }
-        if let Some(heading) = lines.heading {
-            send!(at(index), c"setTitle:", string(heading) => Id; ());
-            index += 1;
-            for _ in kept.apps.len()..lines.apps.len() {
-                let action = sel_registerName(c"showFull:".as_ptr());
-                let item = send!(menu, c"insertItemWithTitle:action:keyEquivalent:atIndex:",
-                    string("") => Id, action => Sel, string("") => Id, index => isize; Id);
-                send!(item, c"setTarget:", objects.view => Id; ());
+        if let Some(heading) = &lines.heading {
+            if lines.apps.is_empty() {
+                send!(at(index), c"setTitle:", string(heading) => Id; ());
             }
+            index += 1;
             for (_, title) in &lines.apps {
                 send!(at(index), c"setTitle:", string(title) => Id; ());
                 index += 1;
@@ -998,15 +993,32 @@ fn refresh_status_menu(objects: &Objects) {
     }
 }
 
-/// Builds the menu of the menu bar item each time it opens.
+/// Take one snapshot per opening, including the empty state and IP shortcuts.
 extern "C" fn fill_status_menu(view: Id, _: Sel, menu: Id) {
-    let Some((lines, listed)) = status_menu_lines(view, &[]) else { return };
+    if STATUS_MENU_IS_OPEN.load(Ordering::Relaxed) {
+        return;
+    }
+    let dark = is_dark(view);
+    let Some((lines, copies)) = app().as_mut().map(|a| {
+        let lines = a.status_menu(None, dark);
+        let copies: [_; 2] = std::array::from_fn(|i| a.panel_ip(i));
+        (lines, copies)
+    }) else {
+        return;
+    };
+    let listed = Listed {
+        apps: lines.apps.iter().map(|(name, _)| name.clone()).collect(),
+        panel_height: lines.panel.as_ref().map(|p| p.image.height),
+        heading: lines.heading.is_some(),
+        limit: lines.limit.is_some(),
+        copies: copies.each_ref().map(|entry| entry.as_ref().map(|(address, _)| *address)),
+    };
     *LISTED.lock().unwrap_or_else(PoisonError::into_inner) = Some(listed);
     let texts = lines.texts;
     // SAFETY: `menu` is the live menu that is about to open.
     unsafe {
         send!(menu, c"removeAllItems"; ());
-        send!(menu, c"setMinimumWidth:", 0.0 => f64; ());
+        send!(menu, c"setMinimumWidth:", f64::from(MENU_WIDTH) => f64; ());
     }
     if let Some(panel) = &lines.panel {
         update_panel(add_item(menu, texts.quick_panel, None, ""), panel);
@@ -1015,7 +1027,7 @@ extern "C" fn fill_status_menu(view: Id, _: Sel, menu: Id) {
     let settings = Some(c"showSettings:");
     let mut items = Vec::new();
     if let Some(heading) = lines.heading {
-        add_item(menu, heading, None, "");
+        add_item(menu, &heading, None, "");
         items.extend(lines.apps.iter().map(|(_, title)| add_item(menu, title, open, "")));
         add_separator(menu);
     }
@@ -1030,8 +1042,7 @@ extern "C" fn fill_status_menu(view: Id, _: Sel, menu: Id) {
             unsafe { send!(item, c"setTag:", index => isize; ()) };
             items.push(item);
         };
-        for index in 0..2usize {
-            let cached = app().as_ref().and_then(|app| app.panel_ip(index));
+        for (index, cached) in copies.into_iter().enumerate() {
             if let Some((_, title)) = cached {
                 add_ip(&title, index.cast_signed());
             }

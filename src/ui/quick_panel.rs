@@ -10,46 +10,66 @@ pub(crate) struct Panel {
     pub label: String,
 }
 
+// Leave room for the native menu gutters and shortcut column. Even very
+// long program names must fit alongside both rates without moving the menu.
+pub(crate) const MENU_WIDTH: f32 = 336.;
+// AppKit reserves a shortcut column even for items with no shortcut.
+// Also allow for fallback fonts and the native menu's checkmark gutter.
+const TITLE_WIDTH: f32 = MENU_WIDTH - 112.;
+
 pub(crate) struct StatusMenu {
     pub texts: &'static Texts,
     pub panel: Option<Panel>,
-    pub heading: Option<&'static str>,
+    pub heading: Option<String>,
     pub apps: Vec<(String, String)>,
     pub limit: Option<String>,
     pub ip: bool,
 }
 
 impl App {
-    pub(crate) fn status_menu(&mut self, kept: &[String], dark: bool) -> StatusMenu {
+    /// None starts a new menu. Some(&[]) is an open menu that started idle.
+    pub(crate) fn status_menu(&mut self, kept: Option<&[String]>, dark: bool) -> StatusMenu {
         self.status_canvas.rtl = self.is_rtl();
         let texts = self.texts();
         let units = self.units();
         let mut apps = Vec::new();
         let heading = self.settings.panel_apps.then(|| {
-            // Rank once, including traffic from every launcher of the same app.
-            let rates = rows::program_rates(&self.live, |app| app.series.rate);
             let line = |name: &str, rate: Rate| {
-                let display = self.status_canvas.elide(name, 13., 132.);
-                let line = format!("{display}    ↓ {}    ↑ {}", units.rate(rate.rx), units.rate(rate.tx));
-                (name.to_owned(), line)
+                let speeds = format!("   ↓ {}   ↑ {}", units.rate(rate.rx), units.rate(rate.tx));
+                let available = TITLE_WIDTH - self.status_canvas.text_width(&speeds, 14.);
+                let clean =
+                    name.replace(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'), " ");
+                let display = self.status_canvas.elide(&clean, 14., available.clamp(40., 96.));
+                let title = self.status_canvas.elide(&(display + &speeds), 14., TITLE_WIDTH);
+                (name.to_owned(), title)
             };
-            apps.extend(rates.iter().take(5).map(|(rate, name, _)| line(name, *rate)));
-            // Never shrink the menu while a pointer is over its actions.
-            for name in kept {
-                if apps.len() < kept.len() && !apps.iter().any(|(other, _)| other == name) {
-                    apps.push(line(name, Rate::default()));
+            if let Some(names) = kept.filter(|names| !names.is_empty()) {
+                // Refresh in place. New arrivals wait until the next opening.
+                let mut totals = vec![Rate::default(); names.len()];
+                for (id, app) in &self.live.apps {
+                    if let Some(i) = names.iter().position(|n| n == &id.name) {
+                        totals[i] += app.series.rate;
+                    }
                 }
+                for (name, rate) in names.iter().zip(totals) {
+                    apps.push(line(name, rate));
+                }
+            } else {
+                let rates = rows::program_rates(&self.live, |app| app.series.rate);
+                // An idle opening has only one disabled label. It may show
+                // traffic later, but must not turn into a clickable item.
+                if rates.is_empty() || kept.is_some() {
+                    return rates.first().map_or_else(
+                        || self.status_canvas.elide(texts.nothing_uses_network, 14., TITLE_WIDTH),
+                        |(rate, name, _)| line(name, *rate).1,
+                    );
+                }
+                apps.extend(rates.iter().take(5).map(|(rate, name, _)| line(name, *rate)));
             }
-            if rates.is_empty() { texts.nothing_uses_network } else { texts.using_network_now }
+            texts.apps.to_owned()
         });
-        StatusMenu {
-            texts,
-            panel: self.quick_panel(dark),
-            heading,
-            apps,
-            limit: self.limit_summary(),
-            ip: self.panel_ip_allowed(),
-        }
+        let limit = self.limit_summary().map(|s| self.status_canvas.elide(&s, 14., TITLE_WIDTH));
+        StatusMenu { texts, panel: self.quick_panel(dark), heading, apps, limit, ip: self.panel_ip_allowed() }
     }
 
     fn panel_ip_allowed(&self) -> bool {
@@ -109,11 +129,11 @@ impl App {
                 rows.push((t.vpn.to_owned(), observed.to_owned()));
             }
         }
-        if self.settings.panel_today
-            && self.settings.history_days > 0
-            && let Some(total) = self.history.day_total((self.host.now)().date)
-        {
-            rows.push((t.panel_today.to_owned(), units.bytes(total.sum() as f64)));
+        if self.settings.panel_today && self.settings.history_days > 0 {
+            // Midnight and the first sample must not add or remove a row.
+            let total = self.history.day_total((self.host.now)().date);
+            let value = total.map_or_else(|| "—".to_owned(), |data| units.bytes(data.sum() as f64));
+            rows.push((t.panel_today.to_owned(), value));
         }
         let chart = self.settings.panel_traffic;
         if !chart && rows.is_empty() {
@@ -218,10 +238,10 @@ mod tests {
         );
         app.render(560, 460, 1., false);
         let frame = app.canvas.pixels.clone();
-        let menu = app.status_menu(&[], false);
+        let menu = app.status_menu(None, false);
         assert!(frame == app.canvas.pixels);
         let t = menu.texts;
-        assert_eq!(menu.heading, Some(t.using_network_now));
+        assert_eq!(menu.heading.as_deref(), Some(t.apps));
         assert_eq!(menu.apps[0].0, "busy");
         assert!(menu.apps[0].1.contains(&app.units().rate(1000.)));
         assert!(menu.apps[0].1.contains(&app.units().rate(50.)));
@@ -237,11 +257,56 @@ mod tests {
         assert_eq!(color(pixel(100)), theme::LIGHT.surface);
         app.live.apply(Reading::default(), 1.);
         let names = menu.apps.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
-        let idle = app.status_menu(&names, false);
-        assert_eq!(idle.heading, Some(t.nothing_uses_network));
+        let idle = app.status_menu(Some(&names), false);
+        assert_eq!(idle.heading.as_deref(), Some(t.apps));
         assert_eq!(idle.apps.len(), 2);
         assert!(idle.panel.expect("idle").label.contains(t.no_latency));
-        assert!(app.status_menu(&[], false).apps.is_empty());
+        assert!(app.status_menu(None, false).apps.is_empty());
+    }
+
+    #[test]
+    fn opening_order_survives_arrivals_reordering_and_idle_samples() {
+        let mut app = local();
+        let feed = |app: &mut App, data: &[(&str, u64)]| {
+            let apps = data
+                .iter()
+                .map(|&(name, rx)| Usage {
+                    owner: Owner::from(name).into(),
+                    traffic: Traffic { rx, tx: rx / 10 },
+                    remote: None,
+                    route: None,
+                    quality: Quality::default(),
+                })
+                .collect();
+            app.live.apply(Reading { complete: true, apps, ..Reading::default() }, 1.);
+        };
+        let names = |menu: &StatusMenu| menu.apps.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+        let empty = names(&app.status_menu(None, false));
+        assert!(empty.is_empty());
+        feed(&mut app, &[("Mail", 100), ("Safari", 500)]);
+        let waiting = app.status_menu(Some(&empty), false);
+        assert!(waiting.apps.is_empty());
+        assert!(waiting.heading.unwrap().contains("Safari"));
+        let opening = app.status_menu(None, false);
+        let pinned = names(&opening);
+        assert_eq!(pinned, ["Safari", "Mail"]);
+        let long = "長い名前\n🚀".repeat(50);
+        feed(&mut app, &[(&long, 5_000_000_000), ("Mail", 995_500_000), ("Photos", 4000)]);
+        let live = app.status_menu(Some(&pinned), true);
+        assert_eq!(names(&live), pinned);
+        assert_eq!(live.panel.unwrap().image.height, opening.panel.unwrap().image.height);
+        assert!(live.apps[0].1.contains(&app.units().rate(0.)));
+        assert!(live.apps[1].1.contains(&app.units().rate(995_500_000.)));
+        let next = app.status_menu(None, true);
+        assert_eq!(names(&next), [long, "Mail".into(), "Photos".into()]);
+        for (_, title) in &next.apps {
+            assert!(!title.contains('\n'));
+            assert!(app.status_canvas.text_width(title, 14.) <= TITLE_WIDTH);
+        }
+        feed(&mut app, &[]);
+        let idle = app.status_menu(Some(&pinned), false);
+        assert_eq!(names(&idle), pinned);
+        assert!(app.status_menu(None, false).apps.is_empty());
     }
 
     #[test]
@@ -254,12 +319,15 @@ mod tests {
         app.settings.history_days = 7;
         let now = (app.host.now)();
         app.history.set_days(7, now);
-        let off = app.status_menu(&[], false);
-        assert!(off.panel.is_none() && off.heading.is_none() && !off.ip);
+        let off = app.status_menu(None, false);
+        assert!(off.heading.is_none() && !off.ip);
+        let pending = off.panel.expect("reserve the daily row before the first sample");
+        assert!(pending.label.contains('—'));
         let reading = Reading { total: Traffic { rx: 432, tx: 10 }, ..Reading::default() };
         app.history.record(&reading, now);
         app.history.record(&reading, Moment { seconds: 3600, ..now });
         let card = app.quick_panel(true).expect("today");
+        assert_eq!(card.image.height, pending.image.height);
         assert!(card.label.contains(&app.units().bytes(884.)));
         app.settings.panel_today = false;
         assert!(app.quick_panel(true).is_none());
@@ -280,7 +348,7 @@ mod tests {
         assert!(app.panel_ip(1).is_none());
         app.settings.privacy = true;
         assert!(app.panel_ip(0).is_none());
-        let hidden = app.status_menu(&[], false);
+        let hidden = app.status_menu(None, false);
         assert!(!hidden.ip && !hidden.panel.expect("traffic").label.contains(hidden.texts.vpn));
         app.settings.privacy = false;
         app.host.now = || Moment { seconds: 300, ..Moment::default() };

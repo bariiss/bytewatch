@@ -73,6 +73,26 @@ struct State {
     announced: Option<Instant>,
 }
 
+impl State {
+    // D-Bus panels may dispatch an event from a previous layout. Number
+    // from the fixed actions at the bottom, and never reuse an ID for
+    // another command, even if the optional rows above them change.
+    fn menu_id(&self, index: usize) -> usize {
+        let kind = match self.look.menu[index] {
+            Line::Separator => 0,
+            Line::Text(_, None) => 1,
+            Line::Text(_, Some(choice)) => 2 + choice as usize,
+        };
+        (self.look.menu.len() - index) * 16 + kind
+    }
+
+    fn menu_line(&self, id: usize) -> Option<&Line> {
+        let index = self.look.menu.len().checked_sub(id / 16)?;
+        let line = self.look.menu.get(index)?;
+        (self.menu_id(index) == id).then_some(line)
+    }
+}
+
 pub struct Tray {
     writer: Arc<Mutex<Bus>>,
     state: Arc<Mutex<State>>,
@@ -305,7 +325,7 @@ fn answer(message: &Message, state: &mut State) -> (Reply, Vec<Choice>) {
             }
             let mut body = Body::default();
             body.array(8, |body| {
-                for id in 0..=state.look.menu.len() {
+                for id in std::iter::once(0).chain((0..state.look.menu.len()).map(|i| state.menu_id(i))) {
                     if let Some(properties) = line_properties(state, id)
                         && (wanted.is_empty() || wanted.contains(&id))
                     {
@@ -366,7 +386,7 @@ fn answer(message: &Message, state: &mut State) -> (Reply, Vec<Choice>) {
 }
 
 fn clicked(state: &State, id: Option<u32>, event: Option<&str>) -> Option<Choice> {
-    let line = state.look.menu.get((id? as usize).checked_sub(1)?)?;
+    let line = state.menu_line(id? as usize)?;
     match line {
         Line::Text(_, choice) if event == Some("clicked") => *choice,
         _ => None,
@@ -462,10 +482,10 @@ fn menu_properties(state: &State) -> Properties {
 
 /// Line 0 is the menu itself.
 fn line_properties(state: &State, id: usize) -> Option<Properties> {
-    let Some(index) = id.checked_sub(1) else {
+    if id == 0 {
         return Some(vec![("children-display", "s", Value::Text("submenu".to_owned()))]);
-    };
-    Some(match state.look.menu.get(index)? {
+    }
+    Some(match state.menu_line(id)? {
         Line::Separator => vec![("type", "s", Value::Text("separator".to_owned()))],
         Line::Text(text, choice) => vec![
             // A single underscore marks a letter for the keyboard.
@@ -484,7 +504,8 @@ fn layout(state: &State, parent: usize, with_children: bool) -> Option<Body> {
     dictionary(&mut body, line_properties(state, parent)?);
     let children = if parent == 0 && with_children { state.look.menu.len() } else { 0 };
     body.array(1, |body| {
-        for id in 1..=children {
+        for index in 0..children {
+            let id = state.menu_id(index);
             body.variant("(ia{sv}av)", |body| {
                 body.align(8);
                 body.signed(id as i32);
@@ -536,7 +557,7 @@ mod tests {
             children.array(8).unwrap();
             children.array(1).unwrap();
         }
-        assert_eq!(ids, [1, 2, 3]);
+        assert_eq!(ids, [0, 1, 2].map(|i| state.menu_id(i) as u32));
         assert!(values.is_empty());
         // There is no such line.
         let mut body = Body::default();
@@ -546,8 +567,22 @@ mod tests {
     }
 
     #[test]
+    fn stale_menu_clicks_cannot_turn_into_another_command() {
+        let mut state = state();
+        let quit = state.menu_id(2) as u32;
+        state.look.menu.insert(0, Line::Text("Browser".into(), Some(Choice::Open)));
+        let browser = state.menu_id(0) as u32;
+        assert_eq!(clicked(&state, Some(quit), Some("clicked")), Some(Choice::Quit));
+        state.look.menu[0] = Line::Text("Limit".into(), Some(Choice::Settings));
+        assert_eq!(clicked(&state, Some(browser), Some("clicked")), None);
+        state.look.menu.remove(0);
+        assert_eq!(clicked(&state, Some(browser), Some("clicked")), None);
+    }
+
+    #[test]
     fn only_clicks_on_a_choice_count() {
         let mut state = state();
+        let [label, divider, quit] = [0, 1, 2].map(|i| state.menu_id(i) as i32);
         let mut event = |id, name: &str| {
             let mut body = Body::default();
             body.signed(id);
@@ -556,15 +591,17 @@ mod tests {
             body.number(0);
             ask(&mut state, MENU_PATH, "Event", body).1
         };
-        assert_eq!(event(3, "clicked"), [Choice::Quit]);
-        for (id, name) in [(3, "hovered"), (1, "clicked"), (2, "clicked"), (0, "clicked"), (-1, "clicked")] {
+        assert_eq!(event(quit, "clicked"), [Choice::Quit]);
+        for (id, name) in
+            [(quit, "hovered"), (label, "clicked"), (divider, "clicked"), (0, "clicked"), (-1, "clicked")]
+        {
             assert!(event(id, name).is_empty());
         }
         let mut body = Body::default();
         body.array(8, |body| {
             for name in ["hovered", "clicked"] {
                 body.align(8);
-                body.signed(3);
+                body.signed(quit);
                 body.text(name);
                 body.variant("s", |body| body.text(""));
                 body.number(0);
@@ -585,7 +622,7 @@ mod tests {
     fn letters_for_the_keyboard_are_not_invented() {
         let mut state = state();
         let mut body = Body::default();
-        body.signed(1);
+        body.signed(state.menu_id(0) as i32);
         body.text("label");
         let (_, body) = ask(&mut state, MENU_PATH, "GetProperty", body).0.unwrap();
         let mut values = Values::of(&body);

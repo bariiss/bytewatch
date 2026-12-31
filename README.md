@@ -487,7 +487,8 @@ With privacy mode off, the commands menu also opens the
 and, on Linux, [container and Kubernetes traffic](docs/workloads.md).
 
 On macOS, open the menu bar icon for a one-minute traffic graph,
-connection quality and the busiest apps. Choose the sections to display
+connection quality and the busiest apps. While the menu is open, rates
+update in place. Reopen it to refresh the app ranking. Choose the sections to display
 in Settings. The IP shortcut copies only recent results. Opening the
 menu does not start an IP lookup. See [performance measurements](docs/performance.md).
 
