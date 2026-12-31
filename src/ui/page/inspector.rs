@@ -212,7 +212,7 @@ mod tests {
             ENGLISH.vpn,
             "2027-01-01 01:01:01",
         ] {
-            assert!(rows.iter().any(|s| s == field), "missing {field} in {rows:?}");
+            assert!(rows.iter().any(|s| s == field), "missing expected inspector field");
         }
         assert!(rows.iter().any(|s| s.contains("100 B/s") && s.contains("200 B")));
         assert!(rows.iter().any(|s| s.contains("21 B/s") && s.contains("42 B")));
@@ -249,7 +249,7 @@ mod tests {
         assert!(visible.contains(ENGLISH.privacy_hidden));
         for secret in ["8.8.8.8", "TCP", "AS15169", "Google", "United States", ENGLISH.vpn, "private.example"]
         {
-            assert!(!visible.contains(secret), "leaked {secret}");
+            assert!(!visible.contains(secret), "privacy mode exposed a connection detail");
         }
         assert!(app.items(&Target::Connection(remote)).is_empty());
     }
