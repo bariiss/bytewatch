@@ -1,15 +1,26 @@
 # Local usage history
 
-In the local window, open **Settings → History (days)** and choose **1**, **7**
-or **30**. History starts off. Choosing **Off** again clears the history in
-memory and deletes the saved history. Changing the retention period to a shorter
-one discards older measurements. Increasing it later cannot recover them.
+In the local window, open **Settings → Measurement → History (days)** and
+choose **1**, **7** or **30**. History starts off. Bytewatch asks for
+confirmation before removing records. **Off** clears all history in memory
+and on disk. Shortening retention discards older measurements. Increasing
+it later cannot recover them.
 
 Open **Settings → History** for interface totals, a daily breakdown and the
 busiest apps. The 24 cells beside each date run from midnight through 23:00
 in local time. Brighter cells indicate higher usage relative to the busiest
-hour on the page. Open History while viewing one app to narrow the report.
+hour on the page. Select a measured hour to see its interface total and the
+apps recorded in that hour. Choose **Upload** to sort by bytes sent.
+Choose **History** beside an app for its chart over the selected report
+period, or open History while viewing one app. A one-day chart shows hours,
+and longer charts show days, with the latest measurement period on the right.
 Names grouped into **Other apps** have no individual breakdown.
+
+Comparisons use combined download and upload bytes. Today includes only
+readings so far, and yesterday includes all its saved readings. Reports of
+at least seven days also compare the latest seven days with the preceding
+seven when retained. Each date needs at least one measurement. Missing hours
+can still affect the comparison. A zero baseline has no percentage change.
 
 When recording is enabled, the day selector on the report changes only
 the period shown. Change retention under **Settings → Measurement**.
@@ -25,6 +36,11 @@ local network transfers, so it can differ from usage counted against an
 internet plan.
 
 ## Terminal and exports
+
+**Copy CSV** and **Copy JSON** put the selected period on the system clipboard.
+An app report includes only that app's totals. Select **Show all apps** to
+export the full report, including apps beyond the current ranking page.
+Clipboard managers or device sync may retain a copy after you delete history.
 
 ~~~sh
 bytewatch history

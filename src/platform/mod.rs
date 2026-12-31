@@ -14,6 +14,7 @@ mod os;
 #[cfg(unix)]
 mod autostart;
 pub mod channel;
+mod connection;
 mod origin;
 pub mod terminal;
 mod update;
@@ -57,7 +58,10 @@ pub fn host() -> Host {
         file,
         newest: update::newest,
         public_ip: update::public_ip,
+        network: connection::snapshot,
+        test_connection: connection::test,
         update_command: update::command(),
+        install_update: update::installer(),
         remote: None,
     }
 }

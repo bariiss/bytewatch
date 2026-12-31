@@ -3,6 +3,7 @@
 //! Closing the window leaves the menu bar item running. One object, the content
 //! view, also acts as delegate of the application, the window and the menu.
 
+mod compact;
 mod notifications;
 mod text;
 
@@ -255,8 +256,8 @@ pub fn run(mut state: App, hidden: bool) -> Result<(), String> {
             return Err("could not create a window".into());
         }
         let view = send!(send!(view_class(), c"alloc"; Id), c"initWithFrame:", frame => RectF; Id);
-        // Mouse moved, entered and exited; while the app is active; follow the view's size.
-        const TRACKING: usize = 0x01 | 0x02 | 0x40 | 0x200;
+        // Also track the floating window while another app is active.
+        const TRACKING: usize = 0x01 | 0x02 | 0x80 | 0x200;
         let tracking = send!(class(c"NSTrackingArea"), c"alloc"; Id);
         let tracking = send!(tracking, c"initWithRect:options:owner:userInfo:",
             frame => RectF, TRACKING => usize, view => Id, null_mut() => Id; Id);
@@ -536,6 +537,7 @@ fn apply_settings() {
         .as_ref()
         .map(|app| (app.texts(), [false, true].map(|d| app.is_dark(d)), app.wants_notifications()));
     let Some((texts, dark, wants_notifications)) = state else { return };
+    let title = app().as_ref().filter(|app| app.is_remote()).map(App::title);
     if wants_notifications {
         notifications::ask();
     }
@@ -547,6 +549,9 @@ fn apply_settings() {
     // SAFETY: called on the main thread with live objects. A null appearance is
     // allowed and means the one of the system.
     unsafe {
+        if let Some(title) = title {
+            send!(objects.window, c"setTitle:", string(&title) => Id; ());
+        }
         send!(shared_application(), c"setMainMenu:", main_menu(texts) => Id; ());
         let appearance = if appearance.is_null() {
             appearance
@@ -563,8 +568,6 @@ fn apply_settings() {
 const FULL_STYLE: usize = 1 | 2 | 4 | 8 | 1 << 15;
 /// The same without a way to change the size.
 const SMALL_STYLE: usize = 1 | 2 | 1 << 15;
-/// Names under which AppKit remembers where the user put the windows.
-const SMALL_PLACE: &str = "Small";
 
 /// Each kind of full window has its own place, so they do not cover each other.
 fn full_place(is_remote: bool) -> &'static str {
@@ -582,8 +585,10 @@ fn change_window() {
     /// On every desktop, also next to a program in full screen.
     const EVERYWHERE: usize = 1 | 1 << 8;
     let Some(objects) = OBJECTS.get() else { return };
-    let state = app().as_ref().map(|app| (app.is_small(), app.small_size(), app.is_remote()));
-    let Some((small, size, is_remote)) = state else { return };
+    let state = app()
+        .as_ref()
+        .map(|app| (app.is_small(), app.small_size(), app.is_remote(), app.small_presentation().1));
+    let Some((small, size, is_remote, opacity)) = state else { return };
     if small == SMALL.load(Ordering::Relaxed) {
         return;
     }
@@ -595,13 +600,18 @@ fn change_window() {
             // The style cannot change now. `left_full_screen` continues.
             return send!(window, c"toggleFullScreen:", null_mut() => Id; ());
         }
+        compact::forget_hover();
         SMALL.store(small, Ordering::Relaxed);
+        send!(window, c"setAlphaValue:", if small { opacity } else { 1. } => f64; ());
         // From here on, changes must not be remembered as the old window's place.
         send!(window, c"setFrameAutosaveName:", string("") => Id; i8);
         let toolbar = if small { null_mut() } else { objects.toolbar };
         send!(window, c"setToolbar:", toolbar => Id; ());
-        let (style, place) =
-            if small { (SMALL_STYLE, SMALL_PLACE) } else { (FULL_STYLE, full_place(is_remote)) };
+        let (style, place) = if small {
+            (SMALL_STYLE, compact::place(is_remote))
+        } else {
+            (FULL_STYLE, full_place(is_remote))
+        };
         send!(window, c"setStyleMask:", style => usize; ());
         for button in 0..3 {
             let button = send!(window, c"standardWindowButton:", button => usize; Id);
@@ -613,23 +623,20 @@ fn change_window() {
         let point = |(x, y): (f32, f32)| Point { x: f64::from(x), y: f64::from(y) };
         let minimum = point(if small { size } else { MIN_SIZE });
         send!(window, c"setContentMinSize:", minimum => Point; ());
-        let known = send!(window, c"setFrameUsingName:", string(place) => Id; i8) != 0;
-        if small || !known {
-            send!(window, c"setContentSize:", point(if small { size } else { DEFAULT_SIZE }) => Point; ());
+        if small {
+            // At launch use AppKit's last display. When switching from the full
+            // window, use the display the user is working on.
+            let legacy = send!(window, c"isVisible"; i8) == 0
+                && send!(window, c"setFrameUsingName:", string(place) => Id; i8) != 0;
+            send!(window, c"setContentSize:", minimum => Point; ());
+            compact::restore(window, is_remote, legacy);
+        } else {
+            if send!(window, c"setFrameUsingName:", string(place) => Id; i8) == 0 {
+                send!(window, c"setContentSize:", point(DEFAULT_SIZE) => Point; ());
+                send!(window, c"center"; ());
+            }
+            send!(window, c"setFrameAutosaveName:", string(place) => Id; i8);
         }
-        if small && !known {
-            // Starts in the corner that is free most of the time.
-            const GAP: f64 = 16.0;
-            let screen = rect_of(send!(window, c"screen"; Id), c"visibleFrame");
-            let corner = Point {
-                x: screen.origin.x + screen.size.x - minimum.x - GAP,
-                y: screen.origin.y + screen.size.y - GAP,
-            };
-            send!(window, c"setFrameTopLeftPoint:", corner => Point; ());
-        } else if !known {
-            send!(window, c"center"; ());
-        }
-        send!(window, c"setFrameAutosaveName:", string(place) => Id; i8);
         send!(window, c"makeFirstResponder:", objects.view => Id; i8);
     }
 }
@@ -651,6 +658,8 @@ fn view_class() -> Id {
         add(c"acceptsFirstResponder", yes, c"c@:");
         add(c"acceptsFirstMouse:", yes, c"c@:@");
         add(c"applicationShouldHandleReopen:hasVisibleWindows:", reopen as *const c_void, c"c@:@c");
+        add(c"finishCompactMove:", compact::after_move as *const c_void, c"v@:@");
+        add(c"applicationDidChangeScreenParameters:", compact::displays_changed as *const c_void, c"v@:@");
         add(c"windowWillClose:", window_closes as *const c_void, c"v@:@");
         add(c"applicationWillTerminate:", terminates as *const c_void, c"v@:@");
         add(c"menuNeedsUpdate:", fill_status_menu as *const c_void, c"v@:@");
@@ -671,6 +680,7 @@ fn view_class() -> Id {
         add(c"mouseDown:", mouse_down as *const c_void, c"v@:@");
         add(c"mouseUp:", mouse_up as *const c_void, c"v@:@");
         add(c"rightMouseDown:", right_mouse_down as *const c_void, c"v@:@");
+        add(c"mouseEntered:", mouse_moved as *const c_void, c"v@:@");
         add(c"mouseMoved:", mouse_moved as *const c_void, c"v@:@");
         add(c"mouseDragged:", mouse_moved as *const c_void, c"v@:@");
         add(c"mouseExited:", mouse_exited as *const c_void, c"v@:@");
@@ -730,6 +740,12 @@ extern "C" fn open_window(_: Id, _: Sel, _: Id) {
 }
 
 extern "C" fn window_closes(_: Id, _: Sel, _: Id) {
+    if let Some(objects) = OBJECTS.get() {
+        compact::collapse(objects.window);
+    }
+    if let Some(app) = app().as_mut() {
+        app.stop_monitors();
+    }
     let stays = app().as_ref().is_some_and(App::keeps_running);
     // SAFETY: called on the main thread.
     unsafe {
@@ -825,11 +841,11 @@ fn clipboard() -> Id {
     unsafe { send!(class(c"NSPasteboard"), c"generalPasteboard"; Id) }
 }
 
-fn copy_text(pasteboard: Id, text: &str) {
+fn copy_text(pasteboard: Id, text: &str) -> bool {
     // SAFETY: called on the main thread; the pasteboard copies the text.
     unsafe {
         send!(pasteboard, c"clearContents"; isize);
-        send!(pasteboard, c"setString:forType:", string(text) => Id, string(PLAIN_TEXT) => Id; i8);
+        send!(pasteboard, c"setString:forType:", string(text) => Id, string(PLAIN_TEXT) => Id; i8) != 0
     }
 }
 
@@ -947,6 +963,11 @@ fn dispatch(view: Id, event: Event) {
         }
         Response::ResizeSmall => {
             let Some(objects) = OBJECTS.get() else { return };
+            if matches!(event, Event::Click(..)) {
+                // On the grip, keep the window still until the first real drag.
+                return redraw(view);
+            }
+            compact::forget_hover();
             let Some((width, height)) = app().as_ref().map(App::small_size) else { return };
             let window = objects.window;
             // SAFETY: main thread, live NSWindow. Its full-size content view
@@ -966,7 +987,10 @@ fn dispatch(view: Id, event: Event) {
         Response::Copy | Response::ShowInFolder => {
             let subject = app().as_ref().map_or_default(|app| app.subject().to_owned());
             if response == Response::Copy {
-                copy_text(clipboard(), &subject)
+                let success = copy_text(clipboard(), &subject);
+                if let Some(app) = app().as_mut() {
+                    app.copy_finished(success);
+                }
             } else {
                 show_in_folder(&subject)
             }
@@ -997,7 +1021,14 @@ fn move_window() {
         if send!(event, c"clickCount"; isize) == 2 && !SMALL.load(Ordering::Relaxed) {
             return double_click(objects.window);
         }
+        let small = SMALL.load(Ordering::Relaxed);
+        if small {
+            compact::collapse(objects.window);
+        }
         send!(objects.window, c"performWindowDragWithEvent:", event => Id; ());
+        if small {
+            compact::after_move(objects.view, null(), null_mut());
+        }
     }
 }
 
@@ -1034,10 +1065,18 @@ extern "C" fn mouse_down(view: Id, selector: Sel, event: Id) {
     }
     let (x, y) = position(view, event);
     dispatch(view, Event::Click(x, y));
+    let resizing = app().as_ref().is_some_and(App::resizing_small);
+    if !resizing && let Some(objects) = OBJECTS.get() {
+        compact::collapse(objects.window);
+    }
 }
 
 extern "C" fn mouse_up(view: Id, _: Sel, event: Id) {
+    let resizing = app().as_ref().is_some_and(App::resizing_small);
     dispatch(view, Event::Release(position(view, event).0));
+    if resizing && let Some(objects) = OBJECTS.get() {
+        compact::settle(objects.window);
+    }
 }
 
 extern "C" fn right_mouse_down(view: Id, _: Sel, event: Id) {
@@ -1046,11 +1085,20 @@ extern "C" fn right_mouse_down(view: Id, _: Sel, event: Id) {
 }
 
 extern "C" fn mouse_moved(view: Id, _: Sel, event: Id) {
+    let (_, y) = position(view, event);
+    if let Some(objects) = OBJECTS.get() {
+        compact::hover(objects.window, y);
+    }
+    // Expansion at the bottom edge can shift the view's top.
     let (x, y) = position(view, event);
     dispatch(view, Event::PointerMoved(x, y));
 }
 
 extern "C" fn mouse_exited(view: Id, _: Sel, _: Id) {
+    let resizing = app().as_ref().is_some_and(App::resizing_small);
+    if !resizing && let Some(objects) = OBJECTS.get() {
+        compact::collapse(objects.window);
+    }
     dispatch(view, Event::PointerLeft);
 }
 
@@ -1211,8 +1259,8 @@ mod tests {
         // SAFETY: a pasteboard of our own, so the one of the user stays as it is.
         let text = unsafe {
             let pasteboard = send!(class(c"NSPasteboard"), c"pasteboardWithUniqueName"; Id);
-            copy_text(pasteboard, "old");
-            copy_text(pasteboard, "/Applications/Müzik.app");
+            assert!(copy_text(pasteboard, "old"));
+            assert!(copy_text(pasteboard, "/Applications/Müzik.app"));
             let text = CStr::from_ptr(send!(text_in(pasteboard), c"UTF8String"; *const c_char));
             let text = text.display().to_string();
             send!(pasteboard, c"releaseGlobally"; ());

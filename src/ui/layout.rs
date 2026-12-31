@@ -32,6 +32,8 @@ pub struct Layout {
     tabs: [f32; 3],
     toolbar_y: f32,
     pub search: Rect,
+    /// The compact picker has a second toolbar row for its app search.
+    pub page_top: f32,
     /// Middle of the line with the two big numbers.
     pub rates_y: f32,
     /// Why the connection is slow. Empty when that is not shown.
@@ -91,6 +93,7 @@ impl Layout {
             tabs,
             toolbar_y,
             search,
+            page_top: TOOLBAR_Y + 26.,
             rates_y,
             finding,
             plot,
@@ -119,7 +122,7 @@ impl Layout {
 
     /// Everything below the toolbar, for the settings.
     pub fn page(&self) -> Rect {
-        let top = TOOLBAR_Y + 26.0;
+        let top = self.page_top;
         Rect::new(0.0, top, self.width, (self.footer.bottom() - top).max(0.0))
     }
 

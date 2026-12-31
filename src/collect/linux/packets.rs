@@ -55,6 +55,7 @@ struct State {
     /// Ports already looked up since the last sample, found or not.
     looked_up: HashSet<(Option<IpAddr>, Port)>,
     lookup_wanted: bool,
+    stopped: bool,
 }
 
 /// Which other ends the connections had on each side.
@@ -157,6 +158,14 @@ struct Processes {
 
 pub struct Capture(Arc<Shared>);
 
+// Desktop workload views can end or change grouping while the app stays open.
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.0.state().stopped = true;
+        self.0.wake_resolver.notify_all();
+    }
+}
+
 impl Capture {
     /// Only sockets matched on the container side of this host's bridges.
     pub(super) fn workload_peers(&self) -> HashMap<Remote, String> {
@@ -180,9 +189,10 @@ impl Capture {
         let ring = Ring::open()?;
         let shared = Arc::new(Shared { group, ..Shared::default() });
         let (counter, resolver) = (Arc::clone(&shared), Arc::clone(&shared));
+        let capture = Self(shared);
         thread::Builder::new().name("packets".into()).spawn(move || counter.count(ring))?;
         thread::Builder::new().name("resolver".into()).spawn(move || resolver.resolve_new_ports())?;
-        Ok(Self(shared))
+        Ok(capture)
     }
 
     /// `sockets` adds the quality of TCP connections, which packets do not tell.
@@ -223,6 +233,9 @@ impl Shared {
                 (watched, checked) = (proc::watched_interfaces(), Instant::now());
             }
             let mut state = self.state();
+            if state.stopped {
+                return;
+            }
             while let Some(packet) = ring.next() {
                 if let Some(side) = watched.get(&packet.interface) {
                     state.add(*side, &packet);
@@ -244,8 +257,11 @@ impl Shared {
         loop {
             let mut state = self
                 .wake_resolver
-                .wait_while(self.state(), |s| !s.lookup_wanted)
+                .wait_while(self.state(), |s| !s.lookup_wanted && !s.stopped)
                 .unwrap_or_else(PoisonError::into_inner);
+            if state.stopped {
+                return;
+            }
             state.lookup_wanted = false;
             drop(state);
             let started = Instant::now();
@@ -448,6 +464,16 @@ fn read_header(packet: &[u8]) -> Option<Header> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_a_capture_releases_even_an_idle_resolver() {
+        let shared = Arc::new(Shared::default());
+        let resolver = Arc::clone(&shared);
+        let thread = thread::spawn(move || resolver.resolve_new_ports());
+        drop(Capture(Arc::clone(&shared)));
+        thread.join().unwrap();
+        assert!(shared.state().stopped);
+    }
 
     #[test]
     fn reads_ports_from_ipv4_and_ipv6() {

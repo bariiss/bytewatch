@@ -16,10 +16,11 @@ const TEXT: f32 = 12.5;
 const LINE: f32 = 17.0;
 
 /// What an alert says, in the window and in a notification.
-pub fn alert_text(alert: &Alert, language: Language, units: &Format) -> String {
+pub fn alert_text(alert: &Alert, language: Language, units: &Format, privacy: bool) -> String {
     let texts = language.texts();
     let amount = |bytes: u64| units.bytes(bytes as f64);
     let app = alert.app.as_str();
+    let detail = |text: &str| if privacy { texts.privacy_hidden.to_owned() } else { text.to_owned() };
     match &alert.kind {
         Kind::NewApp => fill(texts.new_app, &[app]),
         Kind::UnusualUpload { sent, usual } => {
@@ -27,16 +28,16 @@ pub fn alert_text(alert: &Alert, language: Language, units: &Format) -> String {
         }
         Kind::UnusualHour(hour) => fill(texts.unusual_hour, &[app, &format!("{hour:02}:00")]),
         Kind::NewNetwork(network) => {
-            fill(texts.new_network, &[app, &format!("{} (AS{})", network.name, network.number)])
+            fill(texts.new_network, &[app, &detail(&format!("{} (AS{})", network.name, network.number))])
         }
-        Kind::WiderPort(port) => fill(texts.wider_port, &[app, &port.to_string()]),
+        Kind::WiderPort(port) => fill(texts.wider_port, &[app, &detail(&port.to_string())]),
         Kind::LongUpload(bytes) => fill(texts.long_upload, &[app, &amount(*bytes)]),
         Kind::HeavyUse(bytes) => fill(texts.heavy_use, &[app, &amount(*bytes)]),
         Kind::AppLimit(bytes) => fill(texts.app_limit_reached, &[app, &units.round_bytes(*bytes as f64)]),
-        Kind::NewPort(port) => fill(texts.new_port, &[app, &port.to_string()]),
-        Kind::OutsideVpn(route) => fill(texts.outside_vpn, &[app, route_name(*route, texts)]),
+        Kind::NewPort(port) => fill(texts.new_port, &[app, &detail(&port.to_string())]),
+        Kind::OutsideVpn(route) => fill(texts.outside_vpn, &[app, &detail(route_name(*route, texts))]),
         Kind::Call(finding) => fill(texts.call_suffers, &[app, &finding_text(finding, texts, units)]),
-        Kind::NewCountry(country) => fill(texts.new_country, &[app, country.name(language)]),
+        Kind::NewCountry(country) => fill(texts.new_country, &[app, &detail(country.name(language))]),
     }
 }
 
@@ -155,7 +156,7 @@ impl Frame<'_> {
         const ICON: f32 = 26.0;
         const CLOSE: f32 = 26.0;
         let (t, footer) = (self.theme, self.layout.footer);
-        let mut text = alert_text(alert, self.language, &self.units);
+        let mut text = alert_text(alert, self.language, &self.units, self.privacy);
         if let Some(origin) = origin {
             text.push_str(" · ");
             text.push_str(&origin_text(origin, self.texts));
@@ -196,10 +197,21 @@ mod tests {
     use crate::units::PLAIN;
 
     #[test]
+    fn privacy_hides_network_details_in_notifications() {
+        let country = Country::by_code(*b"TR").unwrap();
+        for kind in [Kind::NewCountry(country), Kind::OutsideVpn(Route::WiFi), Kind::NewPort(3000)] {
+            let alert = Alert { app: "Sync".into(), path: String::new(), kind };
+            let text = alert_text(&alert, Language::English, &PLAIN, true);
+            assert!(text.contains("Sync") && text.contains(ENGLISH.privacy_hidden));
+            assert!(!text.contains("Türkiye") && !text.contains("Wi-Fi") && !text.contains("3000"));
+        }
+    }
+
+    #[test]
     fn sentences_name_the_app_and_the_numbers() {
         let alert = |kind| {
             let alert = Alert { app: "Sync".into(), path: String::new(), kind };
-            alert_text(&alert, Language::English, &PLAIN)
+            alert_text(&alert, Language::English, &PLAIN, false)
         };
         assert_eq!(alert(Kind::NewApp), "Sync uses the internet for the first time");
         assert_eq!(alert(Kind::AppLimit(5_000_000_000)), "Sync reached its daily limit of 5 GB");

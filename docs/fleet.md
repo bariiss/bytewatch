@@ -44,3 +44,16 @@ disappear. After 30 seconds without a sample, or when the stream ends, the row
 switches to **Retrying**. Delays start at two seconds and double up to 30 seconds.
 Receiving a sample resets the delay. Other rows keep updating independently.
 Fleet keeps no history of these readings.
+
+## Desktop
+
+In a local window with privacy mode off, press Ctrl+K (Command+K on macOS)
+and choose **SSH fleet**. Type one SSH alias, hostname or `user@host`, then
+click **Connect**. Repeat for up to 12 hosts. Use 1–40 ASCII letters, digits,
+dots, hyphens, underscores or @, with no leading hyphen. For custom ports
+or IPv6 addresses, use an SSH configuration alias.
+
+Each row shows current rates and internet TCP latency. The same batch-mode
+SSH and automatic retries apply. Close a row to disconnect it. Leaving the
+report or closing the window stops the remaining sessions and forgets the
+list. For a full remote window, use `bytewatch --host` or the terminal dashboard.

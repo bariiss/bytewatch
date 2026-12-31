@@ -282,8 +282,17 @@ pub enum Reach {
 pub struct OpenPort {
     pub app: AppId,
     pub path: String,
+    /// Distinct listening processes, excluding parents and unknown IDs.
+    pub pids: Vec<u32>,
     pub port: u16,
     pub reach: Reach,
+}
+
+impl OpenPort {
+    pub fn process_label(&self) -> Option<String> {
+        let ids = self.pids.iter().map(u32::to_string).collect::<Vec<_>>();
+        (!ids.is_empty()).then(|| format!("PID {}", ids.join(", ")))
+    }
 }
 
 /// One row per app and port. Most programs listen twice, for IPv4 and for IPv6.
@@ -294,10 +303,18 @@ fn open_ports(listeners: Vec<Listener>) -> Vec<OpenPort> {
         let open = found.entry((owner.app.clone(), port)).or_insert_with(|| OpenPort {
             app: owner.app.clone(),
             path: owner.path.clone(),
+            pids: Vec::new(),
             port,
             reach,
         });
+        if let Some(&pid) = owner.processes.first().filter(|&&pid| pid != 0) {
+            open.pids.push(pid);
+        }
         open.reach = open.reach.max(reach);
+    }
+    for port in found.values_mut() {
+        port.pids.sort_unstable();
+        port.pids.dedup();
     }
     found.into_values().collect()
 }
@@ -1130,6 +1147,18 @@ mod tests {
         model.apply(Reading { apps, complete: true, ..Reading::default() }, 1.0);
         assert_eq!(model.apps[&AppId::from("browser")].routes(), [Route::Vpn, Route::WiFi]);
         assert!(model.uses_vpn());
+    }
+
+    #[test]
+    fn ports_keep_distinct_listening_pids_without_parents() {
+        let listeners = [4, 0, 7, 4].map(|pid| Listener {
+            owner: Arc::new(Owner { processes: vec![pid, 9], ..Owner::from("app") }),
+            address: [0; 4].into(),
+            port: 8080,
+        });
+        let rows = open_ports(listeners.into());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].process_label().as_deref(), Some("PID 4, 7"));
     }
 
     #[test]

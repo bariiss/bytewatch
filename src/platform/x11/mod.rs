@@ -174,10 +174,13 @@ struct Window {
     dark: bool,
     /// What other programs get from us when they paste.
     copied: String,
+    /// Sequence of the latest outstanding GetSelectionOwner request.
+    checking_copy: Option<u16>,
 }
 
 /// Names that window managers understand.
 struct Atoms {
+    net_name: u32,
     state: u32,
     above: u32,
     sticky: u32,
@@ -200,6 +203,13 @@ enum Next {
     Quit,
 }
 
+fn set_title(x: &mut Connection, window: u32, name: u32, utf8: u32, title: &str) -> io::Result<()> {
+    // The old property does not know all letters.
+    let ascii = title.replace(|c: char| !c.is_ascii(), "-");
+    x.set_text(window, protocol::WM_NAME, protocol::STRING, &ascii)?;
+    x.set_text(window, name, utf8, title)
+}
+
 impl Window {
     fn open(mut app: App, tray: Option<Tray>, hidden: bool) -> io::Result<Self> {
         let mut x = Connection::open()?;
@@ -212,15 +222,7 @@ impl Window {
         let (utf8, net_name) = (x.atom("UTF8_STRING")?, x.atom("_NET_WM_NAME")?);
         let keys = x.key_symbols()?;
         let (window, gc) = x.create_window(size.0, size.1)?;
-        // The old property does not know all letters.
-        let title = app.title();
-        x.set_text(
-            window,
-            protocol::WM_NAME,
-            protocol::STRING,
-            &title.replace(|c: char| !c.is_ascii(), "-"),
-        )?;
-        x.set_text(window, net_name, utf8, &title)?;
+        set_title(&mut x, window, net_name, utf8, &app.title())?;
         x.set_text(window, protocol::WM_CLASS, protocol::STRING, "bytewatch\0bytewatch\0")?;
         x.set_values(window, protocols, protocol::ATOM, &[delete_window])?;
         const ICON: usize = 64;
@@ -229,6 +231,7 @@ impl Window {
         let net_icon = x.atom("_NET_WM_ICON")?;
         x.set_values(window, net_icon, protocol::CARDINAL, &icon)?;
         let atoms = Atoms {
+            net_name,
             state: x.atom("_NET_WM_STATE")?,
             above: x.atom("_NET_WM_STATE_ABOVE")?,
             sticky: x.atom("_NET_WM_STATE_STICKY")?,
@@ -259,6 +262,7 @@ impl Window {
             scale,
             dark: prefers_dark(),
             copied: String::new(),
+            checking_copy: None,
         };
         this.set_size_limits()?;
         if this.app.is_small() {
@@ -472,10 +476,16 @@ impl Window {
             (4, 5) => Event::Scroll(56.0),
             (6, _) => Event::PointerMoved(point().0, point().1),
             (8, _) => Event::PointerLeft,
-            // The only replies are those to `take_property`.
-            (1, _) => {
+            (0 | 1, _) if self.checking_copy == Some(u16_at(&head, 2)) => {
+                self.checking_copy = None;
+                self.app.copy_finished(head[0] == 1 && u32_at(&head, 8) == self.window);
+                return Ok(Next::Redraw);
+            }
+            // A GetProperty reply containing text has format 8.
+            (1, 8) => {
                 let text = message.text();
-                let typed = text.trim().chars().filter(|c| !c.is_control()).take(200);
+                // Let each field handle separators, just like a paste on macOS or Windows.
+                let typed = text.trim().chars().take(200);
                 for c in typed {
                     self.app.handle(Event::Text(c));
                 }
@@ -511,6 +521,7 @@ impl Window {
                 return Ok(if changed { Next::Redraw } else { Next::Wait });
             }
             (33, _) if u32_at(&head, 12) == self.delete_window => {
+                self.app.stop_monitors();
                 if !self.app.keeps_running() {
                     return Ok(Next::Quit);
                 }
@@ -532,6 +543,10 @@ impl Window {
                 Next::Wait
             }
             Response::SettingsChanged => {
+                if self.app.is_remote() {
+                    let (name, utf8) = (self.atoms.net_name, self.atoms.text);
+                    set_title(&mut self.x, self.window, name, utf8, &self.app.title())?;
+                }
                 self.change_window()?;
                 Next::Redraw
             }
@@ -545,8 +560,8 @@ impl Window {
                 Next::Wait
             }
             Response::Copy => {
+                self.checking_copy = Some(self.x.own_selection(self.window, self.atoms.clipboard)?);
                 self.app.subject().clone_into(&mut self.copied);
-                self.x.own_selection(self.window, self.atoms.clipboard)?;
                 Next::Redraw
             }
             Response::ShowInFolder => {

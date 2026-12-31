@@ -3,6 +3,10 @@
 //! `Page::new` places every control once. Drawing and clicking both use the
 //! result, so what is seen is what can be clicked.
 
+pub(super) mod history;
+
+pub(super) mod monitors;
+
 use super::layout::Layout;
 use super::view::{Frame, bold};
 use crate::geo::Country;
@@ -15,6 +19,7 @@ use crate::units::Format;
 /// What a click on a control does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
+    Jump(f32),
     ListLanguages,
     Language(Option<Language>),
     Appearance(Appearance),
@@ -23,21 +28,42 @@ pub enum Action {
     NewVersions(bool),
     KeepRunning(bool),
     MenuBarSpeeds(bool),
+    MenuBarChart(bool),
+    SmallSnap(bool),
+    SmallHover(bool),
+    SmallOpacity(u32),
     Interval(u32),
     Span(u32),
     HistoryDays(u8),
     ReportDays(u8),
+    HistoryHour(Date, u32),
+    HistoryBack,
+    HistoryAll,
+    HistoryApp(usize),
+    HistoryUploads(bool),
+    HistoryPage(usize),
+    HistoryCsv,
+    HistoryJson,
     ActiveOnly(bool),
     Behavior(bool),
     Events,
     History,
     SmallOptions,
     SmallCustom(bool),
+    SmallSplitRates,
     SmallApp(usize),
     PublicIp,
     CheckIp,
+    TestConnection,
     CopyIp(std::net::IpAddr),
+    Fleet,
+    FleetConnect,
+    FleetDisconnect(usize),
+    Workloads,
+    WorkloadsStart(crate::workloads::Group),
     ClearEvents,
+    Privacy(bool),
+    KeepEvents(bool),
     Bits(bool),
     SiteNames(bool),
     UseLimit(bool),
@@ -92,7 +118,9 @@ pub struct State<'a> {
 }
 
 enum Shape {
-    Heat([Option<f32>; 24]),
+    Shortcut(String),
+    HistoryCell(Option<f32>),
+    HistoryChart(Vec<Option<u64>>),
     Card,
     Line,
     Title(String),
@@ -103,7 +131,7 @@ enum Shape {
     Segment(String, bool),
     Toggle(bool),
     Button(String),
-    SmallApp(String, String, Option<usize>),
+    SmallApp(String, String, Option<usize>, Option<(usize, usize)>),
     Primary(String),
     Address(String, f32),
     Provider(Option<Country>, String),
@@ -132,8 +160,8 @@ const SMALL: f32 = 11.5;
 const FLAG: (f32, f32) = (22.0, 14.0);
 
 impl Page {
-    pub fn report(app: &super::App, report: Action, selected: Option<u8>) -> Self {
-        let (canvas, layout, texts, units) = (&app.canvas, app.layout(), app.texts(), app.units());
+    pub fn report(app: &super::App, report: Action) -> Self {
+        let (canvas, layout, texts) = (&app.canvas, app.layout(), app.texts());
         let width =
             if report == Action::SmallOptions { layout.width - 16. } else { (layout.width - 40.).min(640.) };
         let left = (layout.width - width) / 2.;
@@ -143,77 +171,27 @@ impl Page {
             return Self { height: page.y + 2. - layout.page().y, parts: page.parts };
         } else if report == Action::PublicIp {
             page.ip_report(app);
+        } else if report == Action::Fleet {
+            page.fleet_report(app);
+        } else if report == Action::Workloads {
+            page.workloads_report(app);
         } else if report == Action::History {
-            let retention = app.settings.history_days;
-            let days = selected.unwrap_or(retention).min(retention);
-            let now = (app.host.now)();
-            let name = app.selected.as_ref().map(super::Choice::name);
-            let summary = match name {
-                Some(name) => app.history.for_app(name, days, now),
-                None => app.history.summary(days, now),
-            };
-            let usage = |total: crate::model::Traffic| {
-                format!("↓ {}    ↑ {}", units.bytes(total.rx as f64), units.bytes(total.tx as f64))
-            };
-            let title = canvas.elide(name.unwrap_or(texts.measurement), TEXT, width - 2. * PADDING);
-            page.open_card(&title);
-            if let Some(error) = app.history.error() {
-                page.row(texts.history, Some(error), 0.);
-            }
-            // Selecting a shorter report must never delete older data.
-            let label = |n: u8| n.to_string();
-            match retention {
-                30 => page.choice(texts.history_days, None, [1, 7, 30], days, Action::ReportDays, label),
-                7 => page.choice(texts.history_days, None, [1, 7], days, Action::ReportDays, label),
-                1 => {
-                    page.row(texts.history_days, Some("1"), 0.);
-                }
-                _ => page.choice(
-                    texts.history_days,
-                    Some(texts.history_help),
-                    [0, 1, 7, 30],
-                    days,
-                    Action::HistoryDays,
-                    |n| if n == 0 { texts.off.into() } else { label(n) },
-                ),
-            }
-            if days > 0 {
-                page.row(&usage(summary.total), Some(texts.coverage_help), 0.);
-            }
-            page.close_card();
-            if days > 0 {
-                let peak = summary.by_date.values().flatten().flatten().copied().max().unwrap_or(0).max(1);
-                page.open_card(&format!("{}    00 – 23", texts.daily));
-                if summary.daily.is_empty() {
-                    page.row(texts.no_traffic_yet, None, 0.);
-                }
-                for (date, total) in summary.daily.iter().rev() {
-                    let area = page.row(&date.to_string(), Some(&usage(*total)), (width - 170.).min(360.));
-                    let hours = summary.by_date[date]
-                        .map(|amount| amount.map(|bytes| (bytes as f32 / peak as f32).sqrt()));
-                    page.add(area, Shape::Heat(hours), None);
-                }
-                page.close_card();
-                if !summary.apps.is_empty() {
-                    page.open_card(texts.apps);
-                    for (app, total) in summary.apps {
-                        let name = canvas.elide(&app, TEXT, width - 2. * PADDING);
-                        page.row(&name, Some(&usage(total)), 0.);
-                    }
-                    page.close_card();
-                }
-            }
+            page.history_report(app);
         } else {
-            page.open_card(texts.alerts);
-            if app.events.is_empty() {
+            page.open_card(texts.events);
+            if let Some(error) = &app.events.error {
+                page.row(texts.events_error, Some(error), 0.);
+            }
+            if app.events.rows.is_empty() {
                 page.row(texts.no_events, None, 0.);
             } else {
-                for (at, text) in &app.events {
+                for (at, text) in &app.events.rows {
+                    let text = if app.settings.privacy { texts.privacy_hidden } else { text };
                     page.row(&super::timestamp(*at), Some(text), 0.);
                 }
             }
             page.close_card();
-            if !app.events.is_empty() {
+            if !app.events.rows.is_empty() || app.events.error.is_some() {
                 page.buttons(&[(texts.clear_events, Action::ClearEvents)]);
             }
         }
@@ -222,8 +200,11 @@ impl Page {
 
     pub fn new(canvas: &Canvas, layout: &Layout, state: &State<'_>) -> Self {
         let (settings, texts) = (state.settings, state.texts);
-        let width = (layout.width - 40.0).min(640.0);
-        let left = (layout.width - width) / 2.0;
+        let sidebar = (layout.width * 0.224).clamp(136., 184.);
+        let gap = 16.;
+        let width = (layout.width - sidebar - gap - 40.).min(640.);
+        let nav_x = (layout.width - width - gap - sidebar) / 2.;
+        let left = nav_x + sidebar + gap;
         let mut page = Builder { canvas, left, width, y: layout.page().y, card: 0, parts: Vec::new() };
 
         let mut reports = vec![(texts.events, Action::Events)];
@@ -231,10 +212,15 @@ impl Page {
             reports.push((texts.history, Action::History));
             reports.push((texts.my_ip, Action::PublicIp));
         }
-        reports.push((texts.small_window, Action::SmallOptions));
-        page.buttons(&reports);
+        reports.push((texts.pick_apps, Action::SmallOptions));
         page.open_card(texts.general);
         page.languages(state);
+        page.toggle(
+            texts.privacy,
+            Some(texts.privacy_help),
+            settings.privacy,
+            Action::Privacy(!settings.privacy),
+        );
         page.choice(
             texts.appearance,
             None,
@@ -280,6 +266,26 @@ impl Page {
         if state.has_status_item && state.status_item_has_text {
             let on = settings.menu_bar_speeds;
             page.toggle(texts.menu_bar_speeds, None, on, Action::MenuBarSpeeds(!on));
+            if cfg!(target_os = "macos") {
+                let on = settings.menu_bar_chart;
+                page.toggle(texts.menu_bar_chart, None, on, Action::MenuBarChart(!on));
+            }
+        }
+        if cfg!(target_os = "macos") {
+            page.close_card();
+            page.open_card(texts.small_window);
+            let on = settings.small_snap;
+            page.toggle(texts.small_snap, None, on, Action::SmallSnap(!on));
+            let on = settings.small_hover;
+            page.toggle(texts.small_hover, None, on, Action::SmallHover(!on));
+            page.choice(
+                texts.small_opacity,
+                None,
+                crate::settings::SMALL_OPACITIES,
+                settings.small_opacity,
+                Action::SmallOpacity,
+                |opacity| format!("{}%", state.units.number(&opacity.to_string())),
+            );
         }
         page.close_card();
 
@@ -324,13 +330,40 @@ impl Page {
             (texts.reset_totals, Action::ResetTotals),
             (texts.restore_defaults, Action::RestoreDefaults),
         ]);
+        // Anchor the fixed sidebar to the rendered section titles. Expanding
+        // the language picker or data limit moves the targets automatically.
+        let top = layout.page().y;
+        let sections: Vec<_> = page
+            .parts
+            .iter()
+            .filter_map(|part| {
+                if let Shape::Title(title) = &part.shape {
+                    Some((title.clone(), Action::Jump(part.area.y - 8. - top)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut y = top + 4.;
+        for (label, action) in
+            sections.into_iter().chain(reports.into_iter().map(|(name, action)| (name.to_owned(), action)))
+        {
+            if action == Action::Events {
+                y += 18.;
+            }
+            let area = Rect::new(nav_x, y, sidebar, 34.);
+            page.add(area, Shape::Shortcut(label), Some(action));
+            y += 36.;
+        }
         Self { height: page.y + 16.0 - layout.page().y, parts: page.parts }
     }
 
     /// What is at a point, which must be inside the visible part of the page.
     pub fn action_at(&self, (x, y): (f32, f32), scroll: f32) -> Option<Action> {
-        let hit =
-            self.parts.iter().rev().find(|part| part.action.is_some() && part.area.contains((x, y + scroll)));
+        let hit = self.parts.iter().rev().find(|part| {
+            let y = if matches!(part.shape, Shape::Shortcut(_)) { y } else { y + scroll };
+            part.action.is_some() && part.area.contains((x, y))
+        });
         hit?.action
     }
 
@@ -364,19 +397,41 @@ impl Builder<'_> {
         // window. Leave space for rounded bottom corners.
         let space = (app.layout().page().h - 2.).max(30.);
         let row_height = (space / (space / 30.).floor()).floor().min(38.);
-        if open.small_choices.is_empty() {
-            let text = self.canvas.elide(app.texts().no_traffic_yet, TEXT, self.width - 12.);
-            self.add(Rect::new(self.left + 6., self.y, self.width - 12., 36.), Shape::Help(text), None);
-            self.y += 36.;
-        }
+        let query = super::search::fold(&open.picker.query);
+        let mut choices = Vec::new();
         for (index, name) in open.small_choices.iter().enumerate() {
-            let order = selected.iter().position(|app| app == name);
+            if !query.is_empty() {
+                let label = if name == crate::model::UNATTRIBUTED { app.texts().unattributed } else { name };
+                let label = super::search::fold(label);
+                if !query.split_whitespace().all(|word| label.contains(word)) {
+                    continue;
+                }
+            }
+            choices.push((index, name, selected.iter().position(|app| app == name)));
+        }
+        if choices.is_empty() {
+            let message = if open.small_choices.is_empty() {
+                app.texts().no_traffic_yet.to_owned()
+            } else {
+                fill(app.texts().nothing_matches, &[open.picker.query.trim()])
+            };
+            let text = self.canvas.elide(&message, TEXT, self.width - 12.);
+            self.add(
+                Rect::new(self.left + 6., self.y, self.width - 12., row_height),
+                Shape::Help(text),
+                None,
+            );
+            self.y += row_height;
+        }
+        // Keep selected rows together in display order and retain stable action indices.
+        choices.sort_by_key(|(_, _, order)| order.unwrap_or(usize::MAX));
+        for (index, name, order) in choices {
             let path = app.live.apps.get(&name.as_str().into()).map_or("", |app| app.path());
             let area = Rect::new(self.left, self.y, self.width, row_height);
             let enabled = order.is_some() || selected.len() < usize::from(crate::settings::MAX_SMALL_ROWS);
             self.add(
                 area,
-                Shape::SmallApp(name.clone(), path.to_owned(), order),
+                Shape::SmallApp(name.clone(), path.to_owned(), order, open.picker.drag),
                 enabled.then_some(Action::SmallApp(index)),
             );
             self.y += area.h;
@@ -386,10 +441,15 @@ impl Builder<'_> {
     fn ip_report(&mut self, app: &super::App) {
         use super::IpCheck;
 
-        let Some(open) = &app.page else { return };
         let texts = app.texts();
-        let busy = open.ip.iter().any(|state| matches!(state, IpCheck::Waiting(_)));
-        let idle = matches!(open.ip[0], IpCheck::Idle);
+        if app.settings.privacy || app.is_remote() {
+            self.open_card(texts.my_ip);
+            self.row(texts.privacy_hidden, None, 0.);
+            self.close_card();
+            return;
+        }
+        let busy = app.ip.iter().any(|state| matches!(state, IpCheck::Waiting(_)));
+        let idle = matches!(app.ip[0], IpCheck::Idle);
         self.open_card(texts.public_ip);
         let label = if busy {
             texts.checking
@@ -405,7 +465,7 @@ impl Builder<'_> {
             self.add(area, Shape::Primary(label.into()), Some(Action::CheckIp));
         }
         self.close_card();
-        for (protocol, state) in ["IPv4", "IPv6"].into_iter().zip(&open.ip) {
+        for (protocol, state) in ["IPv4", "IPv6"].into_iter().zip(&app.ip) {
             let title = match state {
                 IpCheck::Finished(_, at) => format!("{protocol}    ·    {}", super::timestamp(*at)),
                 _ => protocol.into(),
@@ -456,6 +516,65 @@ impl Builder<'_> {
             }
             self.close_card();
         }
+        self.network_report(app);
+    }
+
+    fn network_report(&mut self, app: &super::App) {
+        use super::IpCheck;
+        use crate::model::Route;
+
+        let t = app.texts();
+        self.open_card(t.test_connection);
+        let title = match &app.diagnostics {
+            IpCheck::Finished(_, at) => super::timestamp(*at),
+            IpCheck::Waiting(_) => t.checking.to_owned(),
+            IpCheck::Idle => t.not_checked.to_owned(),
+        };
+        if matches!(app.diagnostics, IpCheck::Waiting(_)) {
+            self.row(&title, Some(t.test_connection_help), 0.);
+        } else {
+            self.button(&title, Some(t.test_connection_help), t.test_connection, Action::TestConnection);
+        }
+        if let IpCheck::Finished(result, _) = &app.diagnostics {
+            let time = |seconds: Option<f64>| seconds.map(|s| app.units().time(s));
+            let data = result.as_ref();
+            let gateway = data.and_then(|d| d.gateway).map(|ip| ip.to_string());
+            let latency = time(data.and_then(|d| d.latency));
+            let loss = data.and_then(|d| d.loss).map(|v| format!("{v:.0}%"));
+            let dns = time(data.and_then(|d| d.dns));
+            self.row(t.gateway, Some(gateway.as_deref().unwrap_or(t.no_latency)), 0.);
+            self.row(t.latency, Some(latency.as_deref().unwrap_or(t.no_latency)), 0.);
+            self.row(t.packet_loss, Some(loss.as_deref().unwrap_or(t.no_latency)), 0.);
+            self.row("DNS", Some(dns.as_deref().unwrap_or(t.no_latency)), 0.);
+        }
+        self.close_card();
+
+        self.open_card(t.local_network);
+        if let IpCheck::Finished(Some(network), at) = &app.network {
+            let gateway = network.gateway.map(|ip| ip.to_string());
+            let servers = network.dns.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+            self.row(&super::timestamp(*at), Some(t.network_help), 0.);
+            self.row(t.net_interface, Some(network.interface.as_deref().unwrap_or(t.no_latency)), 0.);
+            self.row(t.gateway, Some(gateway.as_deref().unwrap_or(t.no_latency)), 0.);
+            self.row("DNS", Some(if servers.is_empty() { t.no_latency } else { &servers }), 0.);
+            let observed = |route| {
+                if app.live.apps.values().any(|a| a.routes().contains(&route)) {
+                    t.traffic
+                } else {
+                    t.no_latency
+                }
+            };
+            self.row(t.vpn, Some(observed(Route::Vpn)), 0.);
+            let signal = network.wifi_dbm.map(|dbm| format!("{dbm} dBm"));
+            self.row(t.wifi, Some(signal.as_deref().unwrap_or_else(|| observed(Route::WiFi))), 0.);
+        } else {
+            self.row(
+                if matches!(app.network, IpCheck::Waiting(_)) { t.checking } else { t.no_latency },
+                None,
+                0.,
+            );
+        }
+        self.close_card();
     }
 
     fn add(&mut self, area: Rect, shape: Shape, action: Option<Action>) {
@@ -484,7 +603,8 @@ impl Builder<'_> {
             self.add(Rect::new(x, self.y, inner, 1.0), Shape::Line, None);
         }
         let below = self.canvas.text_width(label, TEXT) + 16.0 + control > inner;
-        self.add(Rect::new(x, self.y, inner, 44.0), Shape::Label(label.to_owned()), None);
+        let label = self.canvas.elide(label, TEXT, inner);
+        self.add(Rect::new(x, self.y, inner, 44.0), Shape::Label(label), None);
         let area = if below {
             self.y += 36.0;
             Rect::new(x, self.y, control.min(inner), CONTROL)
@@ -524,10 +644,13 @@ impl Builder<'_> {
     ) {
         let names = choices.map(name);
         let widths = names.each_ref().map(|name| (self.canvas.text_width(name, 12.0) + 24.0).max(44.0));
-        let area = self.row(label, help, widths.iter().sum());
+        let total = widths.iter().sum::<f32>();
+        let area = self.row(label, help, total);
         self.add(area, Shape::Track, None);
         let mut x = area.x;
         for ((choice, name), width) in choices.into_iter().zip(names).zip(widths) {
+            let width = width * area.w / total;
+            let name = self.canvas.elide(&name, 12., width - 6.);
             let segment = Rect::new(x, area.y, width, area.h);
             self.add(segment, Shape::Segment(name, choice == chosen), Some(action(choice)));
             x += width;
@@ -626,6 +749,8 @@ impl Builder<'_> {
 
     fn alerts(&mut self, state: &State<'_>) {
         let (texts, alerts) = (state.texts, &state.settings.alerts);
+        let on = state.settings.keep_events;
+        self.toggle(texts.keep_events, Some(texts.keep_events_help), on, Action::KeepEvents(!on));
         let (on, help) = (alerts.calls, Some(texts.alert_calls_help));
         self.toggle(texts.alert_calls, help, on, Action::AlertCalls(!on));
         let on = alerts.new_apps;
@@ -717,8 +842,18 @@ impl Frame<'_> {
 
     pub fn page(&mut self, page: &Page, scroll: f32) {
         let area = self.layout.page();
+        let max = (page.height - area.h).max(0.0);
+        let active = page.parts.iter().rev().find_map(|part| match part.action {
+            Some(Action::Jump(y)) if y.min(max) <= scroll + 0.5 => Some(y),
+            _ => None,
+        });
         self.canvas.clip(area);
         for part in &page.parts {
+            if let Shape::Shortcut(label) = &part.shape {
+                let chosen = matches!(part.action, Some(Action::Jump(y)) if Some(y) == active);
+                self.shortcut(part.area, label, part.action, chosen);
+                continue;
+            }
             let shown = Rect { y: part.area.y - scroll, ..part.area };
             if shown.bottom() >= area.y && shown.y <= area.bottom() {
                 let hovered = part.action.is_some() && self.hovers(shown) && self.hovers(area);
@@ -726,26 +861,53 @@ impl Frame<'_> {
             }
         }
         self.canvas.clip_none();
-        let max = (page.height - area.h).max(0.0);
         self.scrollbar(Rect::new(area.x, area.y, area.w - 9.0, area.h), max, scroll);
+    }
+
+    fn shortcut(&mut self, area: Rect, label: &str, action: Option<Action>, chosen: bool) {
+        let t = self.theme;
+        let report = !matches!(action, Some(Action::Jump(_)));
+        let y = area.y + area.h / 2.;
+        if action == Some(Action::Events) {
+            self.canvas.rect(Rect::new(area.x + 10., area.y - 10., area.w - 20., 1.), t.grid, 0.8);
+        }
+        if chosen || self.hovers(area) {
+            self.canvas.rounded_rect(area, 9., if chosen { t.tint } else { t.raised }, 1.);
+        }
+        let color = if chosen { t.on_tint } else { t.text };
+        let size = if chosen { bold(TEXT) } else { TEXT.into() };
+        let room = area.w - if report { 36. } else { 22. };
+        let label = if label == self.texts.assistants && self.canvas.text_width(label, size) > room {
+            "MCP"
+        } else {
+            label
+        };
+        let text = self.canvas.elide(label, size, room);
+        self.label(&text, (area.x + 11., y), size, color, Align::Left);
+        if report {
+            let x = area.right() - 16.;
+            self.canvas.polyline(&[(x, y - 3.5), (x + 3.5, y), (x, y + 3.5)], 1.5, t.muted);
+        }
     }
 
     fn part(&mut self, area: Rect, shape: &Shape, hovered: bool) {
         let t = self.theme;
         let (middle, y) = (area.x + area.w / 2.0, area.y + area.h / 2.0);
         match shape {
-            Shape::Heat(hours) => {
-                self.left_to_right(area, |frame, area| {
-                    let step = area.w / 24.;
-                    for (i, strength) in hours.iter().enumerate() {
-                        let cell = Rect::new(area.x + i as f32 * step, y - 6., step - 2., 12.);
-                        frame.canvas.rounded_rect(cell, 2., t.grid, 0.6);
-                        if let Some(strength) = strength {
-                            frame.canvas.rounded_rect(cell, 2., t.accent, 0.18 + strength * 0.82);
-                        }
-                    }
-                });
+            Shape::Shortcut(_) => unreachable!("fixed navigation is drawn separately"),
+            Shape::HistoryCell(strength) => {
+                let cell = Rect::new(area.x + 1., y - 7., area.w - 2., 14.);
+                self.canvas.rounded_rect(cell, 2., t.grid, 0.6);
+                if let Some(value) = strength {
+                    self.canvas.rounded_rect(
+                        cell,
+                        2.,
+                        t.accent,
+                        if hovered { 1. } else { 0.18 + value * 0.82 },
+                    );
+                }
             }
+            Shape::HistoryChart(values) => self.history_chart(area, values),
             Shape::Card => self.canvas.rounded_rect(area, 14.0, t.sheet, 1.0),
             Shape::Line => self.canvas.rect(area, t.grid, 0.6),
             Shape::Title(text) => self.label(text, (area.x, y), bold(TEXT), t.text, Align::Left),
@@ -770,16 +932,30 @@ impl Frame<'_> {
                 self.canvas.circle((knob, y), area.h / 2.0 - 3.0, 0xffffff);
             }
             Shape::Button(text) => self.button(area, text),
-            Shape::SmallApp(name, path, order) => {
-                let x = area.x + 8.;
-                if hovered {
+            Shape::SmallApp(name, path, order, drag) => {
+                let x = area.x + super::small::HANDLE;
+                if drag.is_some_and(|(from, _)| Some(from) == *order) {
+                    self.canvas.rounded_rect(area, 9., t.tint, 1.);
+                } else if hovered {
                     self.canvas.rounded_rect(area, 9., t.raised, 0.85);
                 }
+                if let Some((from, to)) = drag
+                    && from != to
+                    && Some(*to) == *order
+                {
+                    let line = if to < from { area.y } else { area.bottom() - 2. };
+                    self.canvas.rect(Rect::new(area.x, line, area.w, 2.), t.accent, 1.);
+                }
                 self.app_icon(Rect::new(x, y - 10., 20., 20.), name, path);
-                let text = self.canvas.elide(self.app_name(name), TEXT, area.w - 80.);
+                let text = self.canvas.elide(self.app_name(name), TEXT, area.w - 102.);
                 self.label(&text, (x + 28., y), TEXT, t.text, Align::Left);
                 let cx = area.right() - 22.;
                 if let Some(index) = order {
+                    for dx in [12., 17.] {
+                        for dy in [-5., 0., 5.] {
+                            self.canvas.circle((area.x + dx, y + dy), 1.4, t.muted);
+                        }
+                    }
                     self.canvas.circle((cx, y), 10., t.accent);
                     self.label(&(index + 1).to_string(), (cx, y), bold(11.), t.on_accent, Align::Center);
                 } else {

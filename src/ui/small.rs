@@ -1,7 +1,8 @@
 //! The small window, which stays on top of all others.
 
-use super::rows::speeds;
-use super::view::{Frame, bold};
+use super::rows::program_rates;
+use super::view::{Field, Frame, bold};
+use super::{Action, App, Event, Key, OpenPage, Response};
 use crate::gfx::{Align, Rect};
 use crate::model::{Model, Rate};
 use crate::settings::{MAX_SMALL_ROWS, Settings};
@@ -23,11 +24,11 @@ pub fn grip(height: f32) -> Rect {
     Rect::new(0., height - 10., WIDTH, 10.)
 }
 
-pub fn max_scroll(settings: &Settings) -> f32 {
+pub fn max_scroll(settings: &Settings, height: f32) -> f32 {
     if !settings.small_custom {
         return 0.;
     }
-    settings.small_apps.len().saturating_sub(usize::from(settings.small_rows)) as f32 * ROW
+    settings.small_apps.len().saturating_sub(usize::from(rows(height))) as f32 * ROW
 }
 
 pub fn settings_button() -> Rect {
@@ -35,11 +36,125 @@ pub fn settings_button() -> Rect {
 }
 
 pub fn mode(custom: bool) -> Rect {
-    Rect::new(if custom { 123. } else { 10. }, 10., 113., 32.)
+    Rect::new(if custom { 123. } else { 10. }, 4., 113., 30.)
 }
 
 pub fn confirm() -> Rect {
-    Rect::new(WIDTH - 42., 10., 32., 32.)
+    Rect::new(WIDTH - 42., 4., 30., 30.)
+}
+
+pub fn search() -> Rect {
+    Rect::new(10., 39., 174., 24.)
+}
+
+pub fn split_rates() -> Rect {
+    Rect::new(242., 39., 38., 24.)
+}
+
+pub const HANDLE: f32 = 30.;
+
+#[derive(Debug, Default)]
+pub(super) struct Picker {
+    pub query: String,
+    active: bool,
+    /// Positions in the saved list, independent of filtering and live arrivals.
+    pub drag: Option<(usize, usize)>,
+}
+
+impl App {
+    pub(super) fn picker_input(&mut self, event: Event) -> Option<Response> {
+        let open = self.page.as_mut()?;
+        let picker = &mut open.picker;
+        if picker.drag.is_some() {
+            match event {
+                Event::Key(Key::Escape) => picker.drag = None,
+                Event::PointerLeft => {
+                    picker.drag = None;
+                    self.pointer = None;
+                }
+                Event::Scroll(_) | Event::PointerMoved(..) => return None,
+                _ => return Some(Response::Nothing),
+            }
+            return Some(Response::Redraw);
+        }
+        match event {
+            Event::Key(Key::Find) => picker.active = true,
+            Event::Key(Key::Escape) if picker.active || !picker.query.is_empty() => {
+                picker.query.clear();
+                picker.active = false;
+                open.scroll = 0.;
+            }
+            Event::Key(Key::Backspace) => {
+                picker.query.pop();
+                picker.active = true;
+                open.scroll = 0.;
+            }
+            Event::Text(_) | Event::Key(Key::Space) => {
+                let c = if let Event::Text(c) = event { c } else { ' ' };
+                if !c.is_control() && picker.query.chars().count() < super::LONGEST_QUERY {
+                    picker.query.push(c);
+                    picker.active = true;
+                    open.scroll = 0.;
+                }
+            }
+            Event::Click(x, y) if search().contains((x, y)) => {
+                picker.active = true;
+                if !picker.query.is_empty() && x >= search().right() - search().h {
+                    picker.query.clear();
+                    open.scroll = 0.;
+                }
+            }
+            Event::Click(x, y) => {
+                picker.active = false;
+                if split_rates().contains((x, y)) {
+                    return Some(self.act(Action::SmallSplitRates));
+                }
+                return None;
+            }
+            _ => return None,
+        }
+        Some(Response::Redraw)
+    }
+
+    pub(super) fn start_reorder(&mut self, index: usize) -> Option<Response> {
+        let open = self.page.as_mut()?;
+        let name = open.small_choices.get(index)?;
+        let from = self.settings.small_apps.iter().position(|app| app == name)?;
+        open.picker.drag = Some((from, from));
+        Some(Response::Redraw)
+    }
+
+    pub(super) fn preview_reorder(&mut self, y: f32) {
+        let list = self.layout().page();
+        // Moving near an edge also brings off-screen destinations into reach.
+        if y < list.y + 6. {
+            self.scroll_page(-ROW);
+        } else if y > list.bottom() - 6. {
+            self.scroll_page(ROW);
+        }
+        let Some(page) = self.page() else { return };
+        let Some(open) = &mut self.page else { return };
+        let y = y.clamp(list.y, (list.bottom() - 1.).max(list.y));
+        if let Some(Action::SmallApp(index)) = page.action_at((WIDTH / 2., y), open.scroll)
+            && let Some((_, to)) = &mut open.picker.drag
+            && let Some(order) =
+                self.settings.small_apps.iter().position(|name| name == &open.small_choices[index])
+        {
+            *to = order;
+        }
+    }
+
+    pub(super) fn finish_reorder(&mut self) -> Option<Response> {
+        let (from, to) = self.page.as_mut()?.picker.drag.take()?;
+        let apps = &mut self.settings.small_apps;
+        if from == to || from >= apps.len() || to >= apps.len() {
+            return Some(Response::Redraw);
+        }
+        let app = apps.remove(from);
+        apps.insert(to, app);
+        self.small_scroll = 0.;
+        Some(self.change_settings())
+    }
 }
 
 const PADDING: f32 = 14.0;
@@ -52,8 +167,9 @@ pub fn expand_button() -> Rect {
 }
 
 impl Frame<'_> {
-    pub fn small_options_bar(&mut self, selected: bool, needs_app: bool) {
+    pub(super) fn small_options_bar(&mut self, settings: &Settings, open: &OpenPage) {
         let t = self.theme;
+        let (selected, needs_app) = (settings.small_custom, open.needs_app);
         let track = Rect { w: 2. * mode(false).w, ..mode(false) };
         self.canvas.rounded_rect(track, 16., t.raised, 1.);
         let selected_label = if needs_app { self.texts.pick_apps } else { self.texts.small_selected };
@@ -62,7 +178,7 @@ impl Frame<'_> {
             let active = custom == (selected || needs_app);
             if active {
                 self.canvas.rounded_rect(
-                    Rect::new(area.x + 2., area.y + 2., area.w - 4., 28.),
+                    Rect::new(area.x + 2., area.y + 2., area.w - 4., area.h - 4.),
                     14.,
                     t.accent,
                     1.,
@@ -77,7 +193,7 @@ impl Frame<'_> {
             };
             let size = if self.canvas.text_width(label, 12.) > area.w - 12. { 10. } else { 12. };
             let text = self.canvas.elide(label, size, area.w - 10.);
-            self.label(&text, (area.x + area.w / 2., 26.), size, color, Align::Center);
+            self.label(&text, (area.x + area.w / 2., area.y + area.h / 2.), size, color, Align::Center);
         }
         let button = confirm();
         let fill = if needs_app {
@@ -90,9 +206,28 @@ impl Frame<'_> {
         let ink = if needs_app { t.neutral } else { t.on_tint };
         self.canvas.rounded_rect(button, 16., fill, 1.);
         self.left_to_right(button, |frame, area| {
-            let (x, y) = (area.x + 16., area.y + 16.);
+            let (x, y) = (area.x + 15., area.y + 15.);
             frame.canvas.polyline(&[(x - 6., y), (x - 2., y + 4.), (x + 6., y - 5.)], 2., ink);
         });
+        self.search(&Field {
+            text: &open.picker.query,
+            hint: self.texts.small_search,
+            active: open.picker.active,
+        });
+        let count = settings.small_apps.len();
+        let color = if count == usize::from(MAX_SMALL_ROWS) { t.accent } else { t.muted };
+        self.label(&format!("{count}/{MAX_SMALL_ROWS}"), (213., 51.), bold(12.), color, Align::Center);
+        let area = split_rates();
+        let fill = if settings.small_split_rates {
+            t.accent
+        } else if self.hovers(area) {
+            t.grid
+        } else {
+            t.raised
+        };
+        let ink = if settings.small_split_rates { t.on_accent } else { t.muted };
+        self.canvas.rounded_rect(area, 12., fill, 1.);
+        self.label("↓↑", (area.x + area.w / 2., 51.), bold(14.), ink, Align::Center);
     }
 
     pub fn small(&mut self, model: &Model, settings: &Settings, height: f32, scroll: f32) {
@@ -144,7 +279,7 @@ impl Frame<'_> {
         let chart = Rect::new(PADDING, 36.0, WIDTH - 2.0 * PADDING, 40.0);
         self.left_to_right(chart, |frame, area| frame.small_chart(area, &model.overall));
 
-        let mut apps = speeds(model, |app| {
+        let mut apps = program_rates(model, |app| {
             let (moved, _) = app.series.moved(CALM);
             Rate { rx: per_second(moved.rx), tx: per_second(moved.tx) }
         });
@@ -152,7 +287,13 @@ impl Frame<'_> {
             apps = settings
                 .small_apps
                 .iter()
-                .map(|name| apps.iter().find(|(_, app, _)| *app == name).copied().unwrap_or((0., name, "")))
+                .map(|name| {
+                    apps.iter().find(|(_, app, _)| *app == name).copied().unwrap_or((
+                        Rate::default(),
+                        name,
+                        "",
+                    ))
+                })
                 .collect();
         }
         if apps.is_empty() {
@@ -166,15 +307,28 @@ impl Frame<'_> {
         for (index, (speed, name, path)) in apps.into_iter().enumerate().skip(first).take(count) {
             let y = 91.0 + index as f32 * ROW - scroll;
             self.app_icon(Rect::new(PADDING, y - 8.0, 16.0, 16.0), name, path);
-            let speed = units.rate(speed);
             let end = WIDTH - PADDING;
-            self.label(&speed, (end, y), 12.0, t.muted, Align::Right);
-            let room = chart.w - 24.0 - self.canvas.text_width(&speed, 12.0) - 10.0;
+            let width = if settings.small_split_rates {
+                let down = format!("↓ {}", units.rate(speed.rx));
+                let up = format!("↑ {}", units.rate(speed.tx));
+                let width =
+                    |size| self.canvas.text_width(&down, size) + self.canvas.text_width(&up, size) + 8.;
+                let size = [12., 11., 10.].into_iter().find(|&size| width(size) <= 176.).unwrap_or(9.);
+                let both = width(size);
+                self.label(&down, (end - both, y), size, t.download, Align::Left);
+                self.label(&up, (end, y), size, t.upload, Align::Right);
+                both
+            } else {
+                let speed = units.rate(speed.rx + speed.tx);
+                self.label(&speed, (end, y), 12.0, t.muted, Align::Right);
+                self.canvas.text_width(&speed, 12.0)
+            };
+            let room = chart.w - 24.0 - width - 10.0;
             let name = self.canvas.elide(self.app_name(name), 12.5, room);
             self.label(&name, (PADDING + 24.0, y), 12.5, t.text, Align::Left);
         }
         self.canvas.clip_none();
-        self.scrollbar(Rect { w: WIDTH - 9., ..list }, max_scroll(settings), scroll);
+        self.scrollbar(Rect { w: WIDTH - 9., ..list }, max_scroll(settings, height), scroll);
     }
 
     pub fn small_grip(&mut self, height: f32, resizing: bool) {

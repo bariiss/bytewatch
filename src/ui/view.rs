@@ -57,6 +57,7 @@ pub struct Frame<'a> {
     /// Seconds that the charts cover.
     pub span: f64,
     pub offset: Option<f64>,
+    pub privacy: bool,
     pub pinned: &'a std::collections::BTreeSet<String>,
     pub last_sample: Option<crate::quota::Moment>,
     /// Where the big numbers end. What follows them has to fit into the rest.
@@ -69,6 +70,14 @@ pub struct Frame<'a> {
     pub newer: Option<Version>,
 }
 
+#[derive(Clone, Copy)]
+pub enum Install {
+    Ready,
+    Running,
+    Complete,
+    Failed,
+}
+
 /// What the "about" card says about new versions.
 #[derive(Clone, Copy)]
 pub struct News {
@@ -76,7 +85,8 @@ pub struct News {
     pub state: Option<State>,
     /// What to type for the newest version, if that is possible.
     pub command: &'static str,
-    pub copied: bool,
+    pub copied: Option<bool>,
+    pub install: Option<Install>,
 }
 
 impl News {
@@ -210,7 +220,7 @@ impl Frame<'_> {
         self.figure(next, &count(Reach::ThisComputer), self.texts.open_to_computer);
     }
 
-    /// Current speeds, with the session totals below them.
+    /// Current speeds and session totals, or averages and totals for the selection.
     pub fn rates(&mut self, series: &Series) {
         let t = self.theme;
         let y = self.layout.rates_y;
@@ -350,10 +360,10 @@ impl Frame<'_> {
     }
 
     /// Name of the app whose connections are shown, and the way back.
-    pub fn app_title(&mut self, id: &AppId, path: &str) {
+    pub fn app_title(&mut self, id: &AppId, path: &str, back: &str) {
         const ICON: f32 = 24.0;
-        let button = self.layout.back_button(self.button_width(self.texts.back_to_apps));
-        self.button(button, self.texts.back_to_apps);
+        let button = self.layout.back_button(self.button_width(back));
+        self.button(button, back);
         let (y, right) = (button.y + button.h / 2.0, button.x - 12.0);
         let separate_row = self.layout.finding.h > 0.;
         let left = if separate_row { MARGIN } else { self.figures_end + 16. };
@@ -446,6 +456,10 @@ impl Frame<'_> {
         let letter = name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?').to_uppercase().to_string();
         let center = (area.x + area.w / 2.0, area.y + area.h / 2.0);
         self.label(&letter, center, bold(area.h * 0.5), self.theme.muted, Align::Center);
+    }
+
+    pub fn mask_query<'a>(&self, text: &'a str) -> &'a str {
+        if self.privacy && !text.is_empty() { self.texts.privacy_hidden } else { text }
     }
 
     pub fn search(&mut self, field: &Field<'_>) {
@@ -585,13 +599,22 @@ impl Frame<'_> {
         self.label(&start, (MARGIN, axis_y), 11.0, t.muted, Align::Left);
         self.label(&half, (middle, axis_y), 11.0, t.muted, Align::Center);
         self.label(&end, (plot.right() - MARGIN, axis_y), 11.0, t.muted, Align::Right);
-        if paused {
-            let text = if self.offset.is_some() { texts.selected_range } else { texts.paused };
+        if self.offset.is_some() {
+            // The entire chart remains a click target, including this button.
+            self.button(self.return_button(), texts.return_to_live);
+        } else if paused {
+            let text = texts.paused;
             let width = self.button_width(text) + 12.0;
             let area = Rect::new(middle - width / 2.0, plot.y + 10.0, width, 28.0);
             self.canvas.rounded_rect(area, 14.0, t.raised, 1.0);
             self.label(text, (middle, area.y + 14.0), 12.0, t.text, Align::Center);
         }
+    }
+
+    fn return_button(&self) -> Rect {
+        let plot = self.layout.plot;
+        let width = self.button_width(self.texts.return_to_live);
+        Rect::new(plot.x + (plot.w - width) / 2., plot.y + 10., width, 28.)
     }
 
     /// Latency over time. Moments without TCP traffic leave a gap.
@@ -660,6 +683,9 @@ impl Frame<'_> {
     fn tooltip(&mut self, series: &Series, model: Option<&crate::model::Model>) {
         let (t, texts, units, plot) = (self.theme, self.texts, self.units, self.layout.plot);
         let Some((px, _)) = self.pointer.filter(|p| plot.contains(*p)) else { return };
+        if self.offset.is_some() && self.hovers(self.return_button()) {
+            return;
+        }
         let wanted = f64::from((plot.right() - px) / plot.w) * self.span;
         let history = series.recent(self.span, POINTS);
         if history.iter().any(|(age, s)| s.gap && *age <= wanted && wanted < age + s.seconds) {
@@ -816,7 +842,7 @@ impl Frame<'_> {
                 }
             }
             let x = row.x + 41.0;
-            let routes = if uses_vpn { app.routes() } else { Vec::new() };
+            let routes = if uses_vpn && !self.privacy { app.routes() } else { Vec::new() };
             let labels =
                 routes.iter().map(|route| self.canvas.text_width(route_name(*route, texts), 10.5) + 19.0);
             let labels = labels.sum::<f32>();
@@ -920,7 +946,12 @@ impl Frame<'_> {
             let row = layout.row(index, ROW, scroll);
             let y = row.y + row.h / 2.0;
             self.highlight(row, index, true);
-            let name = destination_name(destination, self.language);
+            let destination = if self.privacy { &Destination::Unknown } else { destination };
+            let name = if self.privacy {
+                texts.privacy_hidden
+            } else {
+                destination_name(destination, self.language)
+            };
             let flag = Rect::new(row.x + 9.0, y - 7.0, 22.0, 14.0);
             match destination {
                 Destination::Country(country) => self.canvas.image(flag, &country.flag()),
@@ -974,11 +1005,14 @@ impl Frame<'_> {
             let name = self.canvas.elide(self.app_name(&open.app.name), 13.0, room);
             self.label(&name, (x, y), 13.0, t.text, Align::Left);
             let used = self.canvas.text_width(&name, 13.0) + 8.0;
-            if let Some(starters) = open.app.starters().filter(|_| room - used > 40.0) {
-                let detail = self.canvas.elide(&fill(texts.via, &[&starters]), 12.0, room - used);
+            if room - used > 40.0 {
+                let via = open.app.starters().map(|starters| fill(texts.via, &[&starters]));
+                let parts = [open.process_label(), via].into_iter().flatten().collect::<Vec<_>>();
+                let detail = self.canvas.elide(&parts.join(" · "), 12.0, room - used);
                 self.label(&detail, (x + used, y), 12.0, t.muted, Align::Left);
             }
-            self.label(&open.port.to_string(), (ends[0], y), 13.0, t.text, Align::Right);
+            let port = if self.privacy { "•••".into() } else { open.port.to_string() };
+            self.label(&port, (ends[0], y), 13.0, t.text, Align::Right);
             let (reach, color) = match open.reach {
                 Reach::Network => (texts.your_network, t.text),
                 Reach::ThisComputer => (texts.this_computer, t.muted),
@@ -1061,7 +1095,8 @@ impl Frame<'_> {
         for (index, (remote, connection)) in visible(rows, CONNECTION_ROW, scroll, layout.rows) {
             let row = layout.row(index, CONNECTION_ROW, scroll);
             self.highlight(row, index, false);
-            let Description { title, detail, country } = self.describe(*remote, connection);
+            let remote = remote.filter(|_| !self.privacy);
+            let Description { title, detail, country } = self.describe(remote, connection);
             let flag = Rect::new(row.x + 10.0, row.y + row.h / 2.0 - 7.0, 22.0, 14.0);
             match country {
                 Some(country) => self.canvas.image(flag, &country.flag()),
@@ -1128,6 +1163,9 @@ impl Frame<'_> {
     fn describe(&self, remote: Option<Remote>, connection: &Connection) -> Description {
         let site = connection.site.as_deref();
         let named = |title: &str| Description { title: title.into(), detail: String::new(), country: None };
+        if self.privacy {
+            return named(self.texts.privacy_hidden);
+        }
         let Some(remote) = remote else { return named(self.texts.unknown_address) };
         if geo::is_local(remote.address) {
             let local = self.texts.local_network;
@@ -1291,9 +1329,27 @@ impl Frame<'_> {
         self.canvas.rounded_rect(Rect::new(x - 0.6, y - 0.6, 5.0, 3.6), 0.8, t.text, 1.0);
     }
 
-    /// Says what the round button under the pointer does.
-    fn button_names(&mut self) {
+    /// Describe only the topmost icon under the pointer.
+    pub fn button_names(&mut self, has_search: bool, open: &std::collections::BTreeSet<String>) {
+        let Some(pointer) = self.pointer else { return };
         let layout = self.layout;
+        if has_search && layout.search_clear().contains(pointer) {
+            self.button_tip(layout.search_clear(), self.texts.clear_search_hint);
+            return;
+        }
+        if let Some((button, link)) = self.links.iter().rev().find(|(area, _)| area.contains(pointer)) {
+            let name = match link {
+                Link::CloseAlert => self.texts.close,
+                Link::Ways(app) if open.contains(app) => self.texts.collapse_app,
+                Link::Ways(_) => self.texts.expand_app,
+                _ => return,
+            };
+            self.button_tip(*button, name);
+            return;
+        }
+        if !layout.footer.contains(pointer) {
+            return;
+        }
         let about = match self.newer {
             Some(version) => fill(self.texts.version_available, &[&version.to_string()]),
             None => fill(self.texts.about, &[TITLE]),
@@ -1303,12 +1359,19 @@ impl Frame<'_> {
             (layout.settings_button(), self.texts.settings),
             (layout.about_button(), about.as_str()),
         ];
-        let Some((button, name)) = names.into_iter().find(|(area, _)| self.hovers(*area)) else { return };
-        let width = self.canvas.text_width(name, 12.0) + 22.0;
-        let x = (button.x + (button.w - width) / 2.0).min(layout.width - 12.0 - width);
-        let card = Rect::new(x, button.y - 33.0, width, 26.0);
+        if let Some((button, name)) = names.into_iter().find(|(area, _)| self.hovers(*area)) {
+            self.button_tip(button, name);
+        }
+    }
+
+    fn button_tip(&mut self, button: Rect, name: &str) {
+        let name = self.canvas.elide(name, 12., self.layout.width - 46.);
+        let width = self.canvas.text_width(&name, 12.0) + 22.0;
+        let x = (button.x + (button.w - width) / 2.0).clamp(12., (self.layout.width - 12. - width).max(12.));
+        let y = if button.y < 40. { button.bottom() + 7. } else { button.y - 33. };
+        let card = Rect::new(x, y, width, 26.0);
         self.card(card, 8.0);
-        self.label(name, (x + width / 2.0, card.y + 13.0), 12.0, self.theme.text, Align::Center);
+        self.label(&name, (x + width / 2.0, card.y + 13.0), 12.0, self.theme.text, Align::Center);
     }
 
     /// `offer` is the label of a button that opens the settings.
@@ -1325,7 +1388,6 @@ impl Frame<'_> {
             self.canvas.circle(dot, 5.5, t.surface);
             self.canvas.circle(dot, 4.0, t.accent);
         }
-        self.button_names();
 
         let y = footer.y + footer.h / 2.0 + 0.5;
         let end = self.layout.footer_end();
@@ -1398,6 +1460,11 @@ impl Frame<'_> {
             frame.button(area, label);
             frame.links.push((area, link));
         };
+        let copy_label = match news.copied {
+            Some(true) => texts.copied,
+            Some(false) => texts.copy_error,
+            None => texts.copy_command,
+        };
         let text = match news.state {
             None => return button(self, y + 2.0, texts.check_new_versions, Link::CheckVersions),
             Some(State::Available(version)) => {
@@ -1406,10 +1473,23 @@ impl Frame<'_> {
                 if news.command.is_empty() {
                     return button(self, y + 27.0, texts.open_download, Link::OpenDownload);
                 }
+                if let Some(install) = news.install {
+                    let (line, action) = match install {
+                        Install::Ready => (news.command, Some((texts.upgrade_now, Link::InstallUpdate))),
+                        Install::Failed => (texts.upgrade_failed, Some((copy_label, Link::CopyCommand))),
+                        Install::Running => ("Homebrew…", None),
+                        Install::Complete => (texts.upgrade_done, None),
+                    };
+                    let line = self.canvas.elide(line, 12., room);
+                    self.label(&line, (center, y + 34.), 12., t.muted, Align::Center);
+                    if let Some((label, link)) = action {
+                        button(self, y + 48., label, link);
+                    }
+                    return;
+                }
                 let command = self.canvas.elide(news.command, 11.5, room);
                 self.label(&command, (center, y + 33.0), 11.5, t.muted, Align::Center);
-                let label = if news.copied { texts.copied } else { texts.copy_command };
-                return button(self, y + 48.0, label, Link::CopyCommand);
+                return button(self, y + 48.0, copy_label, Link::CopyCommand);
             }
             Some(State::Checking) => texts.checking,
             Some(State::Current) => texts.newest_version,

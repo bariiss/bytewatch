@@ -5,7 +5,7 @@ use crate::newest::Version;
 use crate::origin::Source;
 use crate::quota::Moment;
 use crate::settings::Folder;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
@@ -18,6 +18,24 @@ pub enum Family {
 pub struct IpInfo {
     pub public: IpAddr,
     pub local: IpAddr,
+}
+
+/// A local snapshot. No network requests or SSID collection.
+#[derive(Debug, Default)]
+pub struct Network {
+    pub interface: Option<String>,
+    pub gateway: Option<Ipv4Addr>,
+    pub dns: Vec<IpAddr>,
+    pub wifi_dbm: Option<i16>,
+}
+
+/// Results in seconds and percent. Missing measurements are never treated as zero.
+#[derive(Debug, Default)]
+pub struct Diagnostics {
+    pub gateway: Option<Ipv4Addr>,
+    pub latency: Option<f64>,
+    pub loss: Option<f64>,
+    pub dns: Option<f64>,
 }
 
 /// The default does nothing and remembers nothing, for tests and pictures.
@@ -57,8 +75,12 @@ pub struct Host {
     pub newest: fn() -> Option<Version>,
     /// Only called on a worker after an explicit request in a local window.
     pub public_ip: fn(Family) -> Option<IpInfo>,
+    pub network: fn() -> Network,
+    pub test_connection: fn() -> Diagnostics,
     /// What to type for the newest version. Empty when it has to be downloaded.
     pub update_command: &'static str,
+    /// Optional fixed Homebrew installer. Only invoked on explicit request.
+    pub install_update: Option<fn(Version) -> bool>,
     /// The other computer, if the window shows one.
     pub remote: Option<String>,
 }
@@ -73,6 +95,8 @@ impl Host {
             origins: nothing.origins,
             program: nothing.program,
             public_ip: nothing.public_ip,
+            network: nothing.network,
+            test_connection: nothing.test_connection,
             open_at_login: nothing.open_at_login,
             has_status_item: false,
             status_item_has_text: false,
@@ -104,7 +128,10 @@ impl Default for Host {
             file: |_| None,
             newest: || None,
             public_ip: |_| None,
+            network: Network::default,
+            test_connection: Diagnostics::default,
             update_command: "",
+            install_update: None,
             remote: None,
         }
     }

@@ -57,7 +57,9 @@
 Bytewatch only counts bytes. It does not read, store or send what your apps
 transfer. Countries and networks come from a database inside the app.
 [Site name lookups](#site-names) and GitHub checks for [new versions](#new-versions)
-start off. [My IP](#my-ip) contacts ipify.org only when you request a check. A window about
+start off. [My IP](#my-ip) contacts ipify.org only when you request a check.
+Its separate connection test resolves example.com and pings the local IPv4 gateway.
+A window about
 [another computer](#another-computer) uses the SSH connection that you ask for. An
 [AI assistant](#ai-assistants) that you connect yourself sends what it reads to the
 company behind it.
@@ -121,7 +123,7 @@ cargo install --git https://github.com/bariiss/bytewatch
 | Cmd+K (Ctrl+K) | Open the commands menu. Use arrows and Enter to choose a view, show events or toggle active apps |
 | `Space` | Pause the display (measuring continues) |
 | Click the gear, or `Cmd+,` (`Ctrl+,`) | Open the [settings](#settings) |
-| Click the small window, or `Cmd+T` (`Ctrl+T`) | Switch to the [small window](#small-window) and back |
+| Click the small window button, or `Cmd+T` (`Ctrl+T`) | Switch to the [small window](#small-window) and back |
 | Click **i** | Show the version and a link to this page |
 
 Closing the window keeps the speed in the menu bar, the notification area or the
@@ -140,8 +142,9 @@ ranks programs by combined download and upload speed over the point shown.
 Samples may be averaged to fit the chart. Drag in either direction to
 freeze that interval. Speeds become interval averages, and the totals
 column shows bytes in the selection. Partial samples are proportional.
-Background measurement continues. Opening an app or switching views
-returns to the live session, because connection totals cover the session.
+Background measurement continues. Open an app to see live connections and
+session totals. Back or Esc restores the selected interval and your place
+in the list. Choose **Return to live** to end the selection.
 
 Point at the large speeds to compare the interface totals with the usage
 attributed to apps. The card also shows unattributed bytes when available.
@@ -153,12 +156,17 @@ to the speeds, with upload above download.
 
 Open **Settings → Events** for the latest 200 alerts and changes in
 measurement status in this window, including dismissed notifications.
-This log stays in memory. Clear it to dismiss pending alerts as well.
+The log stays in memory by default. Under **Alerts** you can save up to
+200 new local events between sessions. These messages may include app names.
+Clearing the log also dismisses pending alerts. Turning off event storage
+clears the log after confirmation.
 
 Under **Settings → History**, choose 1, 7 or 30 days to start keeping
 usage summaries locally. The report shows hourly activity for each day
 and totals per app. From an app's detail view, use Cmd+K or Ctrl+K and
-choose History for that program. See [storage and export](docs/history.md).
+choose History for that program. Select an hour to see its apps, sort by
+upload or copy CSV and JSON to the clipboard. Comparisons appear when
+there is enough recorded history. See [storage and export](docs/history.md).
 
 ### My IP
 
@@ -174,8 +182,15 @@ the same connection. Country and network estimates use the built-in database.
 You can copy either address. A failed check can mean that this network lacks
 IPv6, the service is unreachable or `curl` is unavailable.
 
-Use **Refresh** after switching networks. Closing this page discards the
-results. They are never written to usage history.
+Use **Refresh** after switching networks. Results and check times stay in
+memory for this window, including when you leave the page. They are
+never written to usage history. The network section lists the default
+interface, gateway, DNS servers and Wi-Fi signal when available.
+
+**Test connection** looks up example.com through the system resolver and
+sends three pings to the default IPv4 gateway. A cached DNS result can be
+fast. The latency and loss readings describe the path to the gateway only.
+A gateway may ignore pings even while internet access works.
 
 ### In the terminal
 
@@ -253,7 +268,13 @@ The small window stays on top and starts with the three busiest apps. Drag the
 bottom edge to show 1–20 rows while keeping the width fixed. Drag anywhere
 else on the body to move the window.
 
-Click the gear in the small window or go to **Settings → Small window**.
+Click the gear in the small window or go to **Settings → Choose apps**.
+Type to search, drag the handles to reorder your selection, and use ↓↑
+to show downloads and uploads separately. The counter shows how many of
+the 20 slots are in use.
+
+<img src="docs/choose-apps.png" alt="The compact app picker with five ordered apps, search and separate speed controls" width="290">
+
 Scroll the compact list and click apps to keep them in the order you select
 them, even while idle. Switch back to **Busiest** without losing your selection.
 In **Selected**, choose at least one app to enable the checkmark and Enter.
@@ -263,6 +284,10 @@ exceeds the available rows, scroll or use ↑ and ↓ to see the rest.
 From the traffic display, the expand button, `Enter` or `Cmd+T` (`Ctrl+T`)
 lead back to the full window.
 Bytewatch remembers the height and selection.
+
+On macOS, **Settings → Small window** offers opacity, edge snapping and
+temporary expansion on hover. The window remembers its position by display.
+Menu bar speeds and the chart can be switched on and off independently.
 
 ### Search
 
@@ -341,6 +366,9 @@ VPN programs whose network adapter does not say what it is.
 
 ### Open ports
 
+Where the operating system supplies a process ID, you can see it beside
+the app and search for it in the Ports view.
+
 ![The Ports view: each program with its port and who can reach it (sample data)](docs/ports.png)
 
 A program that waits for connections keeps a port open. **Your network** means that it
@@ -414,6 +442,15 @@ and daily usage for apps with a limit stay in a local file while alerts need the
 
 ### Settings
 
+Use the sidebar to jump to a section. Report shortcuts stay visible while
+you scroll. Shortening or disabling history asks for confirmation before
+discarding records. If a setting cannot be saved, retry from the warning.
+
+Privacy mode hides addresses and network details on screen and in new
+notifications. It leaves measurement and previously saved data intact.
+With privacy mode off, the commands menu also opens [SSH hosts](docs/fleet.md)
+and, on Linux, [container and Kubernetes traffic](docs/workloads.md).
+
 ![The settings, with the list of languages open (sample data)](docs/settings.png)
 
 - **Language**: English, Chinese, Hindi, Spanish, Arabic, French, Bengali,
@@ -437,8 +474,11 @@ Settings, the use of the data limit and what the alerts remember are text files 
 
 Turn on **Tell me about new versions** in the settings, or click **Check for new versions**
 behind the **i**. Bytewatch then asks GitHub once a day which version is the newest. A dot on
-the **i** means that there is one, and a click shows how to get it: the command for Homebrew
-or Cargo, or the download page. Bytewatch never installs anything by itself.
+the **i** means that there is one. Standard Homebrew installations offer
+**Update with Homebrew**. This starts `brew update`, then upgrades the
+Bytewatch formula in the background. Restart Bytewatch after it succeeds.
+Other installations offer a command to copy or a download link.
+Bytewatch never starts an installation without your click.
 
 GitHub sees your address, as with every website, but no name or number that belongs to you.
 While this is off, Bytewatch never contacts GitHub.

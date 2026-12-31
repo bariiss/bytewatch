@@ -69,3 +69,16 @@ shared ports, overlapping addresses, containers without recognizable
 cgroups, rootless networking, offloaded traffic and some CNI datapaths
 can hide or confuse attribution. An empty interval means no traffic could
 be attributed. It does not establish that the node was idle.
+
+## Linux desktop
+
+With privacy mode off, press Ctrl+K in the local window and choose
+**Workloads**. Select **Container**, **Pod** or **Namespace** to start
+a separate capture using the existing collector permissions. No password
+prompt or setup step runs in this view. Changing groups starts a fresh
+measurement. Leaving the report or closing the window stops the capture.
+
+The report shows received and sent bytes for the busiest 20 groups in
+the latest interval (about one second). Both ends of a local transfer
+may appear. Use the terminal command for peer details, maps or a complete
+list. Remote windows only receive the ordinary app stream.

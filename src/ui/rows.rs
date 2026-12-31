@@ -179,16 +179,20 @@ pub fn programs(rows: &[Row<'_>]) -> usize {
 
 /// Programs with their speed, the busiest first, and where the icon is.
 pub fn speeds(model: &Model, rate: impl Fn(&AppTraffic) -> Rate) -> Vec<(f64, &str, &str)> {
-    let mut speeds: HashMap<&str, (f64, &str)> = HashMap::new();
+    program_rates(model, rate).into_iter().map(|(rate, name, path)| (rate.rx + rate.tx, name, path)).collect()
+}
+
+/// Preserve both directions when an app runs under several launchers.
+pub fn program_rates(model: &Model, rate: impl Fn(&AppTraffic) -> Rate) -> Vec<(Rate, &str, &str)> {
+    let mut speeds: HashMap<&str, (Rate, &str)> = HashMap::new();
     for (id, app) in &model.apps {
-        let Rate { rx, tx } = rate(app);
         let (speed, path) = speeds.entry(&id.name).or_default();
-        *speed += rx + tx;
+        *speed += rate(app);
         // The same icon each time, whatever comes first.
         *path = (*path).max(app.path());
     }
     let mut speeds: Vec<_> = speeds.into_iter().map(|(name, (speed, path))| (speed, name, path)).collect();
-    speeds.retain(|(speed, ..)| *speed >= 1.0);
-    speeds.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    speeds.retain(|(speed, ..)| speed.rx + speed.tx >= 1.0);
+    speeds.sort_by(|a, b| (b.0.rx + b.0.tx).total_cmp(&(a.0.rx + a.0.tx)).then_with(|| a.1.cmp(b.1)));
     speeds
 }

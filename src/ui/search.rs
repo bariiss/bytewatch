@@ -57,7 +57,8 @@ impl Search {
             Reach::ThisComputer => texts.this_computer,
             Reach::Network => texts.your_network,
         };
-        let text = fold(&format!("{} {} {reach}", open.app, open.port));
+        let processes = open.process_label().unwrap_or_default();
+        let text = fold(&format!("{} {} {reach} {processes}", open.app, open.port));
         self.words.iter().all(|word| contains(&text, word))
     }
 
@@ -132,7 +133,7 @@ fn contains(text: &str, word: &str) -> bool {
 }
 
 /// Lower case without accents: "Türkiye" and "turkiye" are the same.
-fn fold(text: &str) -> String {
+pub(super) fn fold(text: &str) -> String {
     text.chars()
         .flat_map(char::to_lowercase)
         .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
@@ -209,9 +210,15 @@ mod tests {
 
     #[test]
     fn finds_ports() {
-        let open =
-            OpenPort { app: "postgres".into(), path: String::new(), port: 5432, reach: Reach::Network };
+        let open = OpenPort {
+            app: "postgres".into(),
+            path: String::new(),
+            pids: vec![420],
+            port: 5432,
+            reach: Reach::Network,
+        };
         let finds = |query| Search::new(query, Language::English).port(&open);
+        assert!(finds("postgres PID 420"));
         assert!(finds("") && finds("5432") && finds("Postgres 54") && finds("your network"));
         assert!(!finds("computer") && !finds("80"));
     }

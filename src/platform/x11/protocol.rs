@@ -43,6 +43,8 @@ pub struct Connection {
     writer: Writer,
     setup: Setup,
     next_id: u32,
+    /// X11 numbers requests from 1 and returns the low 16 bits with a reply.
+    sequence: u16,
 }
 
 /// Another program that wants to read what we copied.
@@ -87,7 +89,7 @@ impl Connection {
         if !matches!(setup.depth, 24 | 32) {
             return Err(other("the display must use 24-bit color"));
         }
-        Ok(Self { reader: Some(reader), writer, setup, next_id: setup.id_base })
+        Ok(Self { reader: Some(reader), writer, setup, next_id: setup.id_base, sequence: 0 })
     }
 
     pub fn take_reader(&mut self) -> Option<Reader> {
@@ -104,6 +106,7 @@ impl Connection {
     }
 
     fn send(&mut self, request: Request) -> io::Result<()> {
+        self.sequence = self.sequence.wrapping_add(1);
         self.writer.write_all(&request.finish())
     }
 
@@ -212,8 +215,27 @@ impl Connection {
     }
 
     pub fn set_text(&mut self, window: u32, property: u32, kind: u32, text: &str) -> io::Result<()> {
-        let request = Request::new(18, 0).u32(window).u32(property).u32(kind);
-        self.send(request.bytes(&[8, 0, 0, 0]).u32(text.len() as u32).bytes(text.as_bytes()))
+        const HEADER: usize = 24;
+        const REPLACE: u8 = 0;
+        const APPEND: u8 = 2;
+        let limit = self.setup.max_request.saturating_sub(HEADER);
+        if limit == 0 {
+            return Err(other("the X server request limit is too small for text"));
+        }
+        // The property holds bytes, so a UTF-8 character may span two requests.
+        // Even empty text must replace the previous value.
+        let mut remaining = text.as_bytes();
+        let mut mode = REPLACE;
+        loop {
+            let (part, rest) = remaining.split_at(remaining.len().min(limit));
+            let request = Request::new(18, mode).u32(window).u32(property).u32(kind);
+            self.send(request.bytes(&[8, 0, 0, 0]).u32(part.len() as u32).bytes(part))?;
+            if rest.is_empty() {
+                return Ok(());
+            }
+            remaining = rest;
+            mode = APPEND;
+        }
     }
 
     pub fn set_values(&mut self, window: u32, property: u32, kind: u32, values: &[u32]) -> io::Result<()> {
@@ -222,10 +244,12 @@ impl Connection {
         self.send(values.iter().fold(request, |r, v| r.u32(*v)))
     }
 
-    /// Tells everybody that we have what was copied last.
-    pub fn own_selection(&mut self, window: u32, selection: u32) -> io::Result<()> {
+    /// Ask for ownership, then verify it. Returns the sequence of GetSelectionOwner.
+    pub fn own_selection(&mut self, window: u32, selection: u32) -> io::Result<u16> {
         self.send(Request::new(22, 0).u32(window).u32(selection).u32(0))?;
-        self.writer.flush()
+        self.send(Request::new(23, 0).u32(selection))?;
+        self.writer.flush()?;
+        Ok(self.sequence)
     }
 
     /// Gives another program what it wants. `content` is `None` when we do not have it.
@@ -470,6 +494,59 @@ mod tests {
         let bytes = Request::new(16, 0).u16(5).u16(0).bytes(b"HELLO").finish();
         assert_eq!(bytes.len(), 16);
         assert_eq!(u16_at(&bytes, 2), 4);
+    }
+
+    #[test]
+    fn selection_text_fits_each_request_and_is_complete_before_notify() {
+        use std::sync::mpsc;
+        struct Wire(mpsc::Sender<Vec<u8>>);
+        impl Write for Wire {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.send(bytes.to_vec()).unwrap();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (sender, wire) = mpsc::channel();
+        let mut x = Connection {
+            reader: None,
+            writer: Box::new(Wire(sender)),
+            setup: parse_setup(&[0; 72]).unwrap(),
+            next_id: 0,
+            sequence: u16::MAX,
+        };
+        assert_eq!(x.own_selection(10, 11).unwrap(), 1);
+        assert_eq!(wire.try_recv().unwrap()[0], 22);
+        assert_eq!(wire.try_recv().unwrap()[0], 23);
+        let request = SelectionRequest([1, 2, 3, 4, 5]);
+        for limit in [32, usize::from(u16::MAX) * 4] {
+            x.setup.max_request = limit;
+            let capacity = limit - 24;
+            for text in [
+                String::new(),
+                "a".repeat(capacity - 1),
+                "a".repeat(capacity),
+                "a".repeat(capacity - 1) + "ü",
+                "a".repeat(2 * capacity + 3),
+            ] {
+                x.answer(&request, Some(Content::Text(&text))).unwrap();
+                let mut received = Vec::new();
+                for i in 0..text.len().div_ceil(capacity).max(1) {
+                    let bytes = wire.try_recv().unwrap();
+                    assert_eq!(&bytes[..2], &[18, if i == 0 { 0 } else { 2 }]);
+                    assert!(bytes.len() <= limit);
+                    assert_eq!(usize::from(u16_at(&bytes, 2)) * 4, bytes.len());
+                    let length = u32_at(&bytes, 20) as usize;
+                    received.extend_from_slice(&bytes[24..24 + length]);
+                }
+                assert!(received == text.as_bytes());
+                let notify = wire.try_recv().unwrap();
+                assert_eq!((notify[0], notify[12]), (25, 31));
+                assert!(wire.try_recv().is_err());
+            }
+        }
     }
 
     #[test]

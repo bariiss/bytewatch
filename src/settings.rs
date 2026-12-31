@@ -6,6 +6,7 @@
 use crate::alerts::Rules;
 use crate::i18n::Language;
 use crate::quota::{Limit, Renewal};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -46,8 +47,12 @@ pub struct Settings {
     pub text_size: u32,
     /// Whether measuring continues after the window was closed.
     pub keep_running: bool,
-    /// Whether the menu bar of macOS shows the speeds or only the logo.
+    /// With both off the menu bar shows the logo.
     pub menu_bar_speeds: bool,
+    pub menu_bar_chart: bool,
+    pub small_snap: bool,
+    pub small_hover: bool,
+    pub small_opacity: u32,
     /// One of `INTERVALS`.
     pub interval: u32,
     /// One of `SPANS`.
@@ -59,6 +64,10 @@ pub struct Settings {
     pub bits: bool,
     /// Whether to ask the DNS server for the names of addresses.
     pub site_names: bool,
+    /// Mask network details in the window and notifications.
+    pub privacy: bool,
+    /// Remember the newest local events across restarts.
+    pub keep_events: bool,
     pub limit: Option<Limit>,
     pub alerts: Rules,
     /// Whether the window is the small one that stays on top.
@@ -66,6 +75,7 @@ pub struct Settings {
     pub small_rows: u8,
     /// Keep the selection when switching back to the busiest apps.
     pub small_custom: bool,
+    pub small_split_rates: bool,
     pub small_apps: Vec<String>,
     /// Whether AI assistants of this user may ask the app.
     pub assistants: bool,
@@ -74,6 +84,7 @@ pub struct Settings {
 }
 
 pub const TEXT_SIZES: [u32; 3] = [100, 115, 130];
+pub const SMALL_OPACITIES: [u32; 3] = [70, 85, 100];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -83,6 +94,10 @@ impl Default for Settings {
             text_size: 100,
             keep_running: true,
             menu_bar_speeds: true,
+            menu_bar_chart: true,
+            small_snap: false,
+            small_hover: false,
+            small_opacity: 100,
             interval: 1000,
             span: 2,
             history_days: 0,
@@ -90,11 +105,14 @@ impl Default for Settings {
             pinned: Default::default(),
             bits: false,
             site_names: false,
+            privacy: false,
+            keep_events: false,
             limit: None,
             alerts: Rules::default(),
             small_window: false,
             small_rows: 3,
             small_custom: false,
+            small_split_rates: false,
             small_apps: Vec::new(),
             assistants: false,
             new_versions: false,
@@ -109,6 +127,7 @@ impl Settings {
             value.parse().ok().filter(|value| choices.contains(value)).unwrap_or(before)
         };
         let mut limit = Limit { bytes: 0, renewal: Renewal::Monthly(1), metered_only: false };
+        let mut menu_chart = None;
         for (name, value) in pairs(text) {
             match name {
                 "language" => this.language = Language::by_code(value),
@@ -119,6 +138,10 @@ impl Settings {
                 "text_size" => this.text_size = one_of(&TEXT_SIZES, value, this.text_size),
                 "keep_running" => this.keep_running = value != "no",
                 "menu_bar_speeds" => this.menu_bar_speeds = value != "no",
+                "menu_bar_chart" => menu_chart = Some(value == "yes"),
+                "small_snap" => this.small_snap = value == "yes",
+                "small_hover" => this.small_hover = value == "yes",
+                "small_opacity" => this.small_opacity = one_of(&SMALL_OPACITIES, value, this.small_opacity),
                 "interval_ms" => this.interval = one_of(&INTERVALS, value, this.interval),
                 "chart_minutes" => this.span = one_of(&SPANS, value, this.span),
                 "history_days" => {
@@ -130,6 +153,8 @@ impl Settings {
                 }
                 "alert_behavior" => this.alerts.behavior = value == "yes",
                 "bits_per_second" => this.bits = value == "yes",
+                "privacy" => this.privacy = value == "yes",
+                "keep_events" => this.keep_events = value == "yes",
                 "look_up_site_names" => this.site_names = value == "yes",
                 "limit_bytes" => limit.bytes = value.parse().unwrap_or(0),
                 "limit_renews" => limit.renewal = Renewal::read(value).unwrap_or(limit.renewal),
@@ -158,6 +183,7 @@ impl Settings {
                     }
                 }
                 "small_custom" => this.small_custom = value == "yes",
+                "small_split_rates" => this.small_split_rates = value == "yes",
                 "small_app"
                     if !value.is_empty()
                         && this.small_apps.len() < usize::from(MAX_SMALL_ROWS)
@@ -172,6 +198,8 @@ impl Settings {
         }
         this.limit = (limit.bytes > 0).then_some(limit);
         this.small_custom &= !this.small_apps.is_empty();
+        // Before 0.12, switching off speeds also hid the chart.
+        this.menu_bar_chart = menu_chart.unwrap_or(this.menu_bar_speeds);
         this
     }
 
@@ -188,12 +216,18 @@ impl Settings {
         add("text_size", &self.text_size.to_string());
         add("keep_running", yes(self.keep_running));
         add("menu_bar_speeds", yes(self.menu_bar_speeds));
+        add("menu_bar_chart", yes(self.menu_bar_chart));
+        add("small_snap", yes(self.small_snap));
+        add("small_hover", yes(self.small_hover));
+        add("small_opacity", &self.small_opacity.to_string());
         add("interval_ms", &self.interval.to_string());
         add("chart_minutes", &self.span.to_string());
         add("history_days", &self.history_days.to_string());
         add("active_only", yes(self.active_only));
         add("alert_behavior", yes(self.alerts.behavior));
         add("bits_per_second", yes(self.bits));
+        add("privacy", yes(self.privacy));
+        add("keep_events", yes(self.keep_events));
         add("look_up_site_names", yes(self.site_names));
         if let Some(limit) = self.limit {
             add("limit_bytes", &limit.bytes.to_string());
@@ -221,6 +255,7 @@ impl Settings {
         add("small_window", yes(self.small_window));
         add("small_rows", &self.small_rows.to_string());
         add("small_custom", yes(self.small_custom));
+        add("small_split_rates", yes(self.small_split_rates));
         for app in &self.small_apps {
             add("small_app", &one_line(app));
         }
@@ -274,6 +309,29 @@ impl Folder {
     }
 }
 
+/// Like Folder::save, with an exclusive temporary file so an existing link or
+/// another writer cannot cause us to overwrite an unrelated file.
+pub(crate) fn replace_private(dir: &Path, name: &str, new: &str, text: &str) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        builder.mode(0o700);
+        options.mode(0o600);
+    }
+    builder.recursive(true).create(dir)?;
+    let temporary = dir.join(new);
+    let mut file = options.create_new(true).write(true).open(&temporary)?;
+    let written = file.write_all(text.as_bytes());
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&temporary, dir.join(name)));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
 /// Which apps someone uses is nobody else's business.
 fn create(folder: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
@@ -288,6 +346,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_window_defaults_and_legacy_logo() {
+        let settings = Settings::read("menu_bar_speeds = no\nsmall_opacity = 0\n");
+        assert!(!settings.menu_bar_speeds && !settings.menu_bar_chart);
+        assert!(!settings.small_snap && !settings.small_hover);
+        assert_eq!(settings.small_opacity, 100);
+        assert!(Settings::read("menu_bar_chart = yes\nmenu_bar_speeds = no\n").menu_bar_chart);
+    }
+
+    #[test]
     fn settings_survive_a_restart() {
         let settings = Settings {
             language: Some(Language::Urdu),
@@ -295,6 +362,10 @@ mod tests {
             text_size: 115,
             keep_running: false,
             menu_bar_speeds: false,
+            menu_bar_chart: true,
+            small_snap: true,
+            small_hover: true,
+            small_opacity: 85,
             interval: 5000,
             span: 10,
             history_days: 7,
@@ -302,6 +373,8 @@ mod tests {
             pinned: ["Some = App".into()].into(),
             bits: true,
             site_names: true,
+            privacy: true,
+            keep_events: true,
             limit: Some(Limit { bytes: 5_000_000_000, renewal: Renewal::Monthly(31), metered_only: true }),
             alerts: Rules {
                 new_apps: true,
@@ -317,6 +390,7 @@ mod tests {
             small_window: true,
             small_rows: 7,
             small_custom: true,
+            small_split_rates: true,
             small_apps: vec!["Some = App".into(), "Mail".into()],
             assistants: true,
             new_versions: true,

@@ -476,14 +476,13 @@ pub fn run(mut state: App, hidden: bool) -> Result<(), String> {
     const ARROW: usize = 32512;
     const DEFAULT_POSITION: i32 = i32::MIN;
 
-    // A window about another computer has its name in the title, so it finds none and is
-    // not found.
+    // Remote titles can be identical in privacy mode. Only the local window is unique.
     let (class_name, title) = (wide(CLASS_NAME), wide(&state.title()));
     // SAFETY: both strings are NUL-terminated. The running copy may be hidden, so
     // it is allowed to come to the front.
     unsafe {
         let running = FindWindowW(class_name.as_ptr(), title.as_ptr());
-        if !running.is_null() && PostMessageW(running, WM_OPEN, 0, 0) != 0 {
+        if !state.is_remote() && !running.is_null() && PostMessageW(running, WM_OPEN, 0, 0) != 0 {
             SetForegroundWindow(running);
             return Ok(());
         }
@@ -824,26 +823,32 @@ pub fn with_drive_letter(path: &str) -> Option<String> {
 /// Format of the clipboard for UTF-16 that ends with a zero.
 const UNICODE_TEXT: u32 = 13;
 
-fn copy_to_clipboard(window: Handle, text: &str) {
+fn copy_to_clipboard(window: Handle, text: &str) -> bool {
     const MOVABLE: u32 = 2;
     let text = wide(text);
     // SAFETY: the memory is as large as the text. It belongs to the system once the
     // clipboard has taken it, and is released otherwise.
     unsafe {
-        if OpenClipboard(window) == 0 {
-            return;
-        }
-        EmptyClipboard();
         let memory = GlobalAlloc(MOVABLE, size_of_val(text.as_slice()));
-        let data = if memory.is_null() { null_mut() } else { GlobalLock(memory) };
-        if !data.is_null() {
-            data.copy_from_nonoverlapping(text.as_ptr(), text.len());
-            GlobalUnlock(memory);
+        if memory.is_null() {
+            return false;
         }
-        if !memory.is_null() && (data.is_null() || SetClipboardData(UNICODE_TEXT, memory).is_null()) {
+        let data = GlobalLock(memory);
+        if data.is_null() {
+            GlobalFree(memory);
+            return false;
+        }
+        data.copy_from_nonoverlapping(text.as_ptr(), text.len());
+        GlobalUnlock(memory);
+        if OpenClipboard(window) == 0 {
+            GlobalFree(memory);
+            return false;
+        }
+        let accepted = EmptyClipboard() != 0 && !SetClipboardData(UNICODE_TEXT, memory).is_null();
+        if !accepted {
             GlobalFree(memory);
         }
-        CloseClipboard();
+        CloseClipboard() != 0 && accepted
     }
 }
 
@@ -1259,7 +1264,10 @@ fn dispatch(window: Handle, event: Event) {
         Response::Copy | Response::ShowInFolder => {
             let subject = app().as_ref().map_or_default(|app| app.subject().to_owned());
             if response == Response::Copy {
-                copy_to_clipboard(window, &subject);
+                let success = copy_to_clipboard(window, &subject);
+                if let Some(app) = app().as_mut() {
+                    app.copy_finished(success);
+                }
             } else {
                 show_in_folder(window, &subject);
             }
@@ -1273,6 +1281,11 @@ fn dispatch(window: Handle, event: Event) {
             redraw(window);
         }
         Response::SettingsChanged => {
+            let title = app().as_ref().filter(|app| app.is_remote()).map(App::title);
+            if let Some(title) = title {
+                // SAFETY: the window is live and the NUL-terminated title lives through the call.
+                unsafe { SetWindowTextW(window, wide(&title).as_ptr()) };
+            }
             apply_title_bar_theme(window);
             update_notification_icon(window);
             change_window(window);
@@ -1331,6 +1344,9 @@ unsafe extern "system" fn window_procedure(
         },
         WM_OPEN => show_window(window),
         WM_CLOSE if HAS_ICON.load(Ordering::Relaxed) && app().as_ref().is_some_and(App::keeps_running) => {
+            if let Some(app) = app().as_mut() {
+                app.stop_monitors();
+            }
             // SAFETY: `window` is valid; it only disappears from the screen.
             unsafe { ShowWindow(window, HIDE) };
         }
@@ -1477,9 +1493,30 @@ mod tests {
         if std::env::var_os("CI").is_none() {
             return; // Nobody wants to lose what they copied.
         }
-        copy_to_clipboard(null_mut(), "old");
-        copy_to_clipboard(null_mut(), r"C:\Program Files\Müzik");
-        assert_eq!(clipboard_text(null_mut()), r"C:\Program Files\Müzik");
+        // SAFETY: the built-in STATIC class needs no registration. A hidden window
+        // gives EmptyClipboard a real owner, as required by SetClipboardData.
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            )
+        };
+        assert!(!window.is_null());
+        assert!(copy_to_clipboard(window, "old"));
+        assert!(copy_to_clipboard(window, r"C:\Program Files\Müzik"));
+        assert_eq!(clipboard_text(window), r"C:\Program Files\Müzik");
+        // SAFETY: the window was created by this test on this thread.
+        unsafe { DestroyWindow(window) };
     }
 
     #[test]

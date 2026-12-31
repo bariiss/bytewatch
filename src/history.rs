@@ -254,6 +254,40 @@ impl History {
         self.summarize(Some(name), days, now)
     }
 
+    /// A measured local hour, including the app breakdown saved for that hour.
+    pub(crate) fn hour(&self, date: Date, hour: u32, days: u8, now: Moment) -> Option<Summary> {
+        if !in_range(date, days.min(self.days), now) {
+            return None;
+        }
+        let bucket = self.hours.get(&(date, hour))?;
+        let mut apps: Vec<_> = bucket.apps.iter().map(|(name, bytes)| (name.clone(), *bytes)).collect();
+        apps.sort_by_key(|(_, bytes)| Reverse(bytes.sum()));
+        Some(Summary { total: bucket.total, apps, ..Summary::default() })
+    }
+
+    /// Adjacent calendar periods ending today. A missing day is not zero usage.
+    pub(crate) fn compare(&self, app: Option<&str>, days: u8, now: Moment) -> Option<[Traffic; 2]> {
+        let span = days.checked_mul(2)?;
+        if days == 0 || span > self.days {
+            return None;
+        }
+        let mut periods = [Traffic::default(); 2];
+        let mut dates = 0;
+        let mut last = None;
+        for (&(date, _), bucket) in self.hours.iter().rev() {
+            if !in_range(date, span, now) {
+                continue;
+            }
+            if last != Some(date) {
+                dates += 1;
+                last = Some(date);
+            }
+            let older = usize::from(!in_range(date, days, now));
+            add(&mut periods[older], bucket.amount(app));
+        }
+        (dates == span).then_some(periods)
+    }
+
     fn summarize(&self, app: Option<&str>, days: u8, now: Moment) -> Summary {
         let mut summary = Summary::default();
         let mut apps = BTreeMap::new();
@@ -359,27 +393,8 @@ fn read(dir: &Path) -> io::Result<(Series, Series)> {
     decode(&text).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid history"))
 }
 
-/// Like Folder::save, with an exclusive temporary file so an existing link or
-/// another writer cannot cause us to overwrite an unrelated file.
 fn replace(dir: &Path, text: &str) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    let mut options = fs::OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        builder.mode(0o700);
-        options.mode(0o600);
-    }
-    builder.recursive(true).create(dir)?;
-    let temporary = dir.join(NEW);
-    let mut file = options.create_new(true).write(true).open(&temporary)?;
-    let written = file.write_all(text.as_bytes());
-    drop(file);
-    let result = written.and_then(|()| fs::rename(&temporary, dir.join(FILE)));
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
-    }
-    result
+    crate::settings::replace_private(dir, FILE, NEW, text)
 }
 
 const USAGE: &str = "Usage: bytewatch history [1|7|30] [--csv|--json]";
@@ -470,7 +485,7 @@ impl Summary {
         out
     }
 
-    fn csv(&self) -> String {
+    pub(crate) fn csv(&self) -> String {
         let mut out = String::from("scope,label,download_bytes,upload_bytes\r\n");
         let mut row = |scope: &str, label: &str, Traffic { rx, tx }: Traffic| {
             // Quoting alone does not stop a spreadsheet evaluating a formula.
@@ -491,7 +506,7 @@ impl Summary {
         out
     }
 
-    fn json(&self, days: u8) -> String {
+    pub(crate) fn json(&self, days: u8) -> String {
         // Keep byte counts as integers, including those above 2^53.
         let counts = |Traffic { rx, tx }: Traffic| format!(r#""download_bytes":{rx},"upload_bytes":{tx}"#);
         let rows = |items: Vec<String>| items.join(",");
@@ -582,6 +597,29 @@ mod tests {
             assert_eq!(label(invalid), OTHER);
         }
         assert_eq!(label("Kayıt defteri"), "Kayıt defteri");
+    }
+
+    #[test]
+    fn history_comparisons_require_adjacent_recorded_days() {
+        let now = at("2028-03-01", 90);
+        let yesterday = at("2028-02-29", 90);
+        let mut history = History::load(&Folder::default(), 30, now);
+        for day in 17..=29 {
+            history.record(&sample(), at(&format!("2028-02-{day}"), 90));
+        }
+        assert_eq!(history.compare(None, 1, now), None);
+        assert_eq!(history.compare(None, 7, now), None);
+        history.record(&sample(), now);
+        history.record(&sample(), now);
+        let hour = history.hour(yesterday.date, 1, 7, now).unwrap();
+        assert_eq!(hour.total, sample().total);
+        assert_eq!(hour.apps[0].0, "Browser");
+        assert!(history.hour(yesterday.date, 1, 1, now).is_none());
+        assert!(history.hour(now.date, 0, 7, now).is_none());
+        assert_eq!(history.compare(None, 1, now).unwrap().map(Traffic::sum), [50, 25]);
+        assert_eq!(history.compare(Some("Browser"), 7, now).unwrap().map(Traffic::sum), [8 * 24, 7 * 24]);
+        history.set_days(7, now);
+        assert_eq!(history.compare(None, 7, now), None);
     }
 
     #[test]

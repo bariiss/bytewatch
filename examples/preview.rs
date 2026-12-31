@@ -4,7 +4,7 @@
 //!
 //! VIEW is one of: apps app quality app-quality search about settings languages limit
 //! alerts alert slow small ports vpn vpn-app countries networks call ways menu version remote
-//! zoom history events commands ip ip-start ip-button small-options small-selected small-empty idle
+//! zoom history events commands fleet ip ip-start ip-button small-options small-selected small-empty idle
 
 use bytewatch::collect::{Notice, Update};
 use bytewatch::gfx::{Font, png};
@@ -67,6 +67,14 @@ fn main() {
         open_at_login: |_| Some(true),
         has_status_item: true,
         newest: || None,
+        network: || bytewatch::ui::Network {
+            interface: Some("en0".into()),
+            gateway: Some([192, 168, 1, 1].into()),
+            dns: vec![[1, 1, 1, 1].into(), [8, 8, 8, 8].into()],
+            wifi_dbm: Some(-55),
+        },
+        test_connection: Default::default,
+        install_update: Some(|_| false),
         public_ip: |family| {
             let (public, local) = match family {
                 Family::V4 => ("1.1.1.1", "192.168.1.42"),
@@ -223,13 +231,15 @@ fn main() {
         app.render(width, height, 1.0, dark);
     }
     if view == "limit" || view == "alerts" {
-        let distance = if view == "limit" { 700.0 } else { 1e9 };
-        app.handle(Event::Scroll(distance));
+        let section = if view == "limit" { 2 } else { 3 } + usize::from(cfg!(target_os = "macos"));
+        let x = (width as f32 / 2. - 420.).max(20.) + 50.;
+        let x = if app.is_rtl() { width as f32 - x } else { x };
+        app.handle(Event::Click(x, 73. + section as f32 * 36.));
     }
     if view == "languages" {
         let from_edge = width as f32 / 2.0 - 320.0_f32.min(width as f32 / 2.0 - 20.0) + 60.0;
         let x = if app.is_rtl() { from_edge } else { width as f32 - from_edge };
-        app.handle(Event::Click(x, 146.0));
+        app.handle(Event::Click(x, 110.0));
     }
     if !page && !view.starts_with("small") {
         app.handle(Event::PointerMoved(width as f32 * 0.62, 180.0));
@@ -247,14 +257,15 @@ fn main() {
         app.handle(Event::Click(width as f32 * 0.46, 166.));
         app.handle(Event::Release(width as f32 * 0.81));
     }
-    if matches!(view.as_str(), "history" | "events" | "commands" | "ip" | "ip-start") {
+    if matches!(view.as_str(), "history" | "events" | "commands" | "fleet" | "ip" | "ip-start") {
         app.render(width, height, 1., dark);
         app.handle(Event::Key(Key::Commands));
         if view != "commands" {
             let steps = match view.as_str() {
                 "events" => 4,
-                "history" => 5,
-                _ => 6,
+                "fleet" => 5,
+                "history" => 6 + usize::from(cfg!(target_os = "linux")),
+                _ => 7 + usize::from(cfg!(target_os = "linux")),
             };
             for _ in 0..steps {
                 app.handle(Event::Key(Key::Down));

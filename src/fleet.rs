@@ -230,6 +230,34 @@ impl<'a> Host<'a> {
     }
 }
 
+/// Only the latest, non-stale interval crosses into the desktop UI.
+#[derive(Debug)]
+pub(crate) enum ReadingState {
+    Waiting,
+    Retrying,
+    Live { rate: Rate, latency: Option<f64>, limited: bool },
+}
+
+pub(crate) fn monitor(name: &str, stop: Receiver<()>, publish: impl Fn(ReadingState)) {
+    let mut host = Host::new(name, Instant::now());
+    loop {
+        let now = Instant::now();
+        host.refresh(now, platform::remote_shell);
+        publish(match host.live(now) {
+            Some(sample) => ReadingState::Live {
+                rate: sample.rate,
+                latency: sample.latency,
+                limited: sample.notice.is_some() || !sample.complete,
+            },
+            None if host.stream.is_none() => ReadingState::Retrying,
+            None => ReadingState::Waiting,
+        });
+        if stop.recv_timeout(Duration::from_millis(200)) != Err(RecvTimeoutError::Timeout) {
+            break;
+        }
+    }
+}
+
 fn dashboard(names: &[&str]) -> io::Result<()> {
     let terminal = Terminal::open()?;
     let (input, waiting) = mpsc::sync_channel(1);
