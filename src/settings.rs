@@ -3,6 +3,8 @@
 //! Both files are plain text with one `name = value` per line. Unknown names and
 //! bad values are skipped, so files of older and newer versions work too.
 
+mod panel;
+pub use panel::{PanelOrder, Section};
 mod profiles;
 pub use profiles::{Profile, Profiles};
 
@@ -56,6 +58,10 @@ pub struct Settings {
     /// The expanded menu has independent controls from the status bar.
     pub panel_traffic: bool,
     pub panel_quality: bool,
+    pub panel_order: PanelOrder,
+    pub panel_vpn: bool,
+    pub panel_limit: bool,
+    pub panel_reveal_ip: bool,
     pub panel_today: bool,
     pub panel_apps: bool,
     pub panel_ip: bool,
@@ -78,6 +84,8 @@ pub struct Settings {
     pub check_ip_on_change: bool,
     /// Remember the newest local events across restarts.
     pub keep_events: bool,
+    /// Active local checks for the timeline, independent of event retention.
+    pub monitor_outages: bool,
     pub limit: Option<Limit>,
     pub alerts: Rules,
     /// Whether the window is the small one that stays on top.
@@ -109,6 +117,10 @@ impl Default for Settings {
             menu_bar_chart: true,
             panel_traffic: true,
             panel_quality: true,
+            panel_order: PanelOrder::default(),
+            panel_vpn: true,
+            panel_limit: true,
+            panel_reveal_ip: false,
             panel_today: true,
             panel_apps: true,
             panel_ip: true,
@@ -125,6 +137,7 @@ impl Default for Settings {
             privacy: false,
             check_ip_on_change: false,
             keep_events: false,
+            monitor_outages: false,
             limit: None,
             alerts: Rules::default(),
             small_window: false,
@@ -148,6 +161,7 @@ impl Settings {
         };
         let mut limit = Limit { bytes: 0, renewal: Renewal::Monthly(1), metered_only: false };
         let mut menu_chart = None;
+        let mut panel_vpn = None;
         for (name, value) in pairs(text) {
             match name {
                 "language" => this.language = Language::by_code(value),
@@ -161,6 +175,10 @@ impl Settings {
                 "menu_bar_chart" => menu_chart = Some(value == "yes"),
                 "panel_traffic" => this.panel_traffic = value != "no",
                 "panel_quality" => this.panel_quality = value != "no",
+                "panel_order" => this.panel_order = PanelOrder::read(value),
+                "panel_vpn" => panel_vpn = Some(value != "no"),
+                "panel_limit" => this.panel_limit = value != "no",
+                "panel_reveal_ip" => this.panel_reveal_ip = value == "yes",
                 "panel_today" => this.panel_today = value != "no",
                 "panel_apps" => this.panel_apps = value != "no",
                 "panel_ip" => this.panel_ip = value != "no",
@@ -181,6 +199,7 @@ impl Settings {
                 "privacy" => this.privacy = value == "yes",
                 "check_ip_on_change" => this.check_ip_on_change = value == "yes",
                 "keep_events" => this.keep_events = value == "yes",
+                "monitor_outages" => this.monitor_outages = value == "yes",
                 "look_up_site_names" => this.site_names = value == "yes",
                 "limit_bytes" => limit.bytes = value.parse().unwrap_or(0),
                 "limit_renews" => limit.renewal = Renewal::read(value).unwrap_or(limit.renewal),
@@ -220,6 +239,7 @@ impl Settings {
                 "small_custom" => this.small_custom = value == "yes",
                 "small_split_rates" => this.small_split_rates = value == "yes",
                 "small_app" => add_app(&mut this.small_apps, value),
+                "auto_profile" => this.profiles.automatic = value == "yes",
                 "small_profile" | "profile_window" | "profile_app" => this.profiles.read(name, value),
                 "fleet_favorite" if this.can_save_alias(value) => this.fleet_favorites.push(value.to_owned()),
                 "answer_assistants" => this.assistants = value == "yes",
@@ -227,6 +247,8 @@ impl Settings {
                 _ => {}
             }
         }
+        // Older settings used a single switch for quality and VPN.
+        this.panel_vpn = panel_vpn.unwrap_or(this.panel_quality);
         this.limit = (limit.bytes > 0).then_some(limit);
         this.small_custom &= !this.small_apps.is_empty();
         this.profiles.finish();
@@ -251,6 +273,10 @@ impl Settings {
         add("menu_bar_chart", yes(self.menu_bar_chart));
         add("panel_traffic", yes(self.panel_traffic));
         add("panel_quality", yes(self.panel_quality));
+        add("panel_order", &self.panel_order.write());
+        add("panel_vpn", yes(self.panel_vpn));
+        add("panel_limit", yes(self.panel_limit));
+        add("panel_reveal_ip", yes(self.panel_reveal_ip));
         add("panel_today", yes(self.panel_today));
         add("panel_apps", yes(self.panel_apps));
         add("panel_ip", yes(self.panel_ip));
@@ -266,6 +292,7 @@ impl Settings {
         add("privacy", yes(self.privacy));
         add("check_ip_on_change", yes(self.check_ip_on_change));
         add("keep_events", yes(self.keep_events));
+        add("monitor_outages", yes(self.monitor_outages));
         add("look_up_site_names", yes(self.site_names));
         if let Some(limit) = self.limit {
             add("limit_bytes", &limit.bytes.to_string());
@@ -426,6 +453,10 @@ mod tests {
             menu_bar_chart: true,
             panel_traffic: false,
             panel_quality: false,
+            panel_order: PanelOrder::read("vpn,apps"),
+            panel_vpn: false,
+            panel_limit: false,
+            panel_reveal_ip: true,
             panel_today: false,
             panel_apps: false,
             panel_ip: false,
@@ -442,6 +473,7 @@ mod tests {
             privacy: true,
             check_ip_on_change: true,
             keep_events: true,
+            monitor_outages: true,
             limit: Some(Limit { bytes: 5_000_000_000, renewal: Renewal::Monthly(31), metered_only: true }),
             alerts: Rules {
                 muted: [("Some = App".to_owned(), 3600), ("Meet".to_owned(), i64::MAX)].into(),

@@ -2,12 +2,24 @@
 //! already available in this process, even when the window has been closed.
 use super::{Action, App, IpCheck, Texts, Theme, fill, rows, view::bold};
 use crate::gfx::{Align, Canvas, Image, Rect};
-use crate::model::{Rate, Rating, Sample};
+use crate::model::{Rate, Rating, Sample, UNATTRIBUTED};
+use crate::settings::Section;
+use Section::{Apps, Ip, Limit, Quality as NetworkQuality, Today, Traffic as Graph, Vpn};
 use std::net::IpAddr;
 
 pub(crate) struct Panel {
     pub image: Image,
     pub label: String,
+    pub chart_top: Option<f32>,
+}
+
+/// Adjacent painted sections share a card. Native actions can go anywhere
+/// between them without moving a control inside a painted image.
+pub(crate) enum Block {
+    Card(Panel),
+    Applications,
+    Quota(String),
+    Address,
 }
 
 // Leave room for the native menu gutters and shortcut column. Even very
@@ -23,16 +35,21 @@ const TITLE_WIDTH: f32 = MENU_WIDTH - 112.;
 
 pub(crate) struct StatusMenu {
     pub texts: &'static Texts,
-    pub panel: Option<Panel>,
+    pub blocks: Vec<Block>,
+    pub order: Vec<Section>,
     pub heading: Option<String>,
     pub apps: Vec<(String, String)>,
-    pub limit: Option<String>,
-    pub ip: bool,
+    pub copies: [Option<(IpAddr, String)>; 2],
 }
 
 impl App {
     /// None starts a new menu. Some(&[]) is an open menu that started idle.
-    pub(crate) fn status_menu(&mut self, kept: Option<&[String]>, dark: bool) -> StatusMenu {
+    pub(crate) fn status_menu(
+        &mut self,
+        kept: Option<&[String]>,
+        dark: bool,
+        hover: Option<f32>,
+    ) -> StatusMenu {
         self.status_canvas.rtl = self.is_rtl();
         let texts = self.texts();
         let units = self.units();
@@ -41,8 +58,9 @@ impl App {
             let line = |name: &str, rate: Rate| {
                 let speeds = format!("   ↓ {}   ↑ {}", units.rate(rate.rx), units.rate(rate.tx));
                 let available = TITLE_WIDTH - self.status_canvas.text_width(&speeds, 14.);
-                let clean =
-                    name.replace(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'), " ");
+                let display_name = if name == UNATTRIBUTED { texts.unattributed } else { name };
+                let clean = display_name
+                    .replace(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'), " ");
                 let display = self.status_canvas.elide(&clean, 14., available.clamp(40., 96.));
                 let title = self.status_canvas.elide(&(display + &speeds), 14., TITLE_WIDTH);
                 (name.to_owned(), title)
@@ -73,7 +91,43 @@ impl App {
             texts.apps.to_owned()
         });
         let limit = self.limit_summary().map(|s| self.status_canvas.elide(&s, 14., TITLE_WIDTH));
-        StatusMenu { texts, panel: self.quick_panel(dark), heading, apps, limit, ip: self.panel_ip_allowed() }
+        let s = &self.settings;
+        let order: Vec<_> = s
+            .panel_order
+            .sections()
+            .iter()
+            .copied()
+            .filter(|section| match section {
+                Graph => s.panel_traffic,
+                NetworkQuality => s.panel_quality,
+                Vpn => s.panel_vpn && !s.privacy,
+                Today => s.panel_today && s.history_days > 0,
+                Apps => heading.is_some(),
+                Limit => s.panel_limit && limit.is_some(),
+                Ip => self.panel_ip_allowed(),
+            })
+            .collect();
+        let mut blocks = Vec::new();
+        let mut remaining = order.as_slice();
+        while let Some((&section, rest)) = remaining.split_first() {
+            let is_card = |part: &Section| !matches!(part, Apps | Limit | Ip);
+            if is_card(&section) {
+                let count = remaining.iter().take_while(|part| is_card(part)).count();
+                let (parts, tail) = remaining.split_at(count);
+                blocks.push(Block::Card(self.quick_panel(parts, dark, hover)));
+                remaining = tail;
+            } else {
+                match section {
+                    Apps => blocks.push(Block::Applications),
+                    Limit => blocks.push(Block::Quota(limit.clone().expect("visible limit"))),
+                    Ip => blocks.push(Block::Address),
+                    _ => unreachable!(),
+                }
+                remaining = rest;
+            }
+        }
+        let copies = std::array::from_fn(|index| self.panel_ip(index));
+        StatusMenu { texts, blocks, order, heading, apps, copies }
     }
 
     fn panel_ip_allowed(&self) -> bool {
@@ -93,7 +147,10 @@ impl App {
         let family = if info.public.is_ipv4() { "IPv4" } else { "IPv6" };
         let time = format!("{:02}:{:02}", at.seconds / 3600, at.seconds / 60 % 60);
         let t = self.texts();
-        Some((info.public, format!("{} · {} ({family}, {time})", t.copy, t.public_ip)))
+        let value =
+            if self.settings.panel_reveal_ip { info.public.to_string() } else { "••••".to_owned() };
+        let title = format!("{} · {family} ({time}) · {value}", t.copy);
+        Some((info.public, self.status_canvas.elide(&title, 14., TITLE_WIDTH)))
     }
 
     pub(crate) fn show_panel_ip(&mut self) {
@@ -111,7 +168,23 @@ impl App {
         self.pointer = None;
     }
 
-    fn quick_panel(&mut self, dark: bool) -> Option<Panel> {
+    /// The menu groups all launchers with the same name. Look up that
+    /// exact group in the live model, never by current rank or elided title.
+    pub(crate) fn show_panel_app(&mut self, name: &str) {
+        self.finish_typed_limit();
+        self.show_panel_details();
+        self.leave_range();
+        self.frozen = None;
+        self.select(None);
+        self.show(super::View::Traffic);
+        self.app_query.clear();
+        self.links.clear();
+        if self.live.apps.keys().any(|id| id.name == name) {
+            self.select(Some(super::Choice::Program(name.to_owned())));
+        }
+    }
+
+    fn quick_panel(&mut self, sections: &[Section], dark: bool, hover: Option<f32>) -> Panel {
         let (t, units, mut theme) = (self.texts(), self.units(), self.theme(dark));
         // The menu has a neutral material. Reserve color for the two series.
         let dark = self.is_dark(dark);
@@ -119,54 +192,90 @@ impl App {
         theme.grid = if dark { 0x383838 } else { 0xdcdcdc };
         theme.neutral = if dark { 0x999999 } else { 0x888888 };
         theme.muted = if dark { 0xababab } else { 0x606060 };
-        let mut rows = Vec::new();
         let series = &self.live.overall;
-        if self.settings.panel_quality {
-            let measured = series.recent(0., 1).first().and_then(|(_, s)| s.latency);
-            let rating = match series.quality.rating() {
-                Some(Rating::Good) => t.good,
-                Some(Rating::Fair) => t.fair,
-                Some(Rating::Poor) => t.poor,
-                None => "",
-            };
-            let quality = measured.map_or_else(
-                || t.no_latency.to_owned(),
-                |latency| format!("{rating} · {}", units.time(latency)),
-            );
-            rows.push((format!("TCP · {}", t.quality), quality));
-            if !self.settings.privacy {
-                let observed = if self.live.uses_vpn() { t.traffic } else { t.no_latency };
-                rows.push((t.vpn.to_owned(), observed.to_owned()));
-            }
-        }
-        if self.settings.panel_today && self.settings.history_days > 0 {
-            // Midnight and the first sample must not add or remove a row.
-            let total = self.history.day_total((self.host.now)().date);
-            let value = total.map_or_else(|| "—".to_owned(), |data| units.bytes(data.sum() as f64));
-            rows.push((t.panel_today.to_owned(), value));
-        }
-        let chart = self.settings.panel_traffic;
-        if !chart && rows.is_empty() {
-            return None;
-        }
-        let samples = if chart { series.minute_bars(120) } else { Vec::new() };
-        let span = fill(t.last_minutes, &[&units.number("1")]);
+        let mut rows = Vec::new();
         let mut labels = Vec::new();
-        if chart {
-            labels.push(self.status_text());
-            labels.push(span.clone());
-        }
-        labels.extend(rows.iter().map(|(name, value)| format!("{name}: {value}")));
-        let height = 24 + 22 * rows.len() + if chart { 120 } else { 0 };
+        let mut height = 24;
+        let mut chart_top = None;
+        let mut samples = Vec::new();
+        let mut caption = fill(t.last_minutes, &[&units.number("1")]);
+        let mut marker = None;
+        let mut rate = series.rate;
         let rtl = self.is_rtl();
-        let rate = series.rate;
+        for section in sections {
+            let (name, value) = match section {
+                Graph => {
+                    let offset = (height - 24) as f32;
+                    chart_top = Some(offset + 60.);
+                    height += 120;
+                    samples = series.minute_bars(120);
+                    let x = hover.map(|x| if rtl { MENU_WIDTH - x } else { x });
+                    if let Some((x, age, sample)) = sample_at(&samples, x) {
+                        marker = Some(x);
+                        rate = sample.rate;
+                        let now = self.last_sample.map_or_else(|| (self.host.now)(), |(time, _)| time);
+                        let at = (now.seconds + 86_400 - age.round() as u32) % 86_400;
+                        let time = format!("{:02}:{:02}:{:02}", at / 3600, at / 60 % 60, at % 60);
+                        let speeds =
+                            rows::speeds(&self.live, |app| app.series.rate_during(age, sample.seconds));
+                        let top = speeds.iter().find(|(_, name, _)| *name != UNATTRIBUTED);
+                        caption = match top {
+                            Some((_, name, _)) => {
+                                let name = name.replace(
+                                    |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+                                    " ",
+                                );
+                                format!("{time} · {} · {name}", t.panel_top)
+                            }
+                            None => format!("{time} · —"),
+                        };
+                    }
+                    labels.push(format!(
+                        "{}: {}\n{}: {}",
+                        t.download,
+                        units.rate(rate.rx),
+                        t.upload,
+                        units.rate(rate.tx)
+                    ));
+                    labels.push(caption.clone());
+                    continue;
+                }
+                NetworkQuality => {
+                    let measured = series.recent(0., 1).first().and_then(|(_, s)| s.latency);
+                    let rating = match series.quality.rating() {
+                        Some(Rating::Good) => t.good,
+                        Some(Rating::Fair) => t.fair,
+                        Some(Rating::Poor) => t.poor,
+                        None => "",
+                    };
+                    let quality = measured.map_or_else(
+                        || t.no_latency.to_owned(),
+                        |latency| format!("{rating} · {}", units.time(latency)),
+                    );
+                    (format!("TCP · {}", t.quality), quality)
+                }
+                Vpn => {
+                    let observed = if self.live.uses_vpn() { t.traffic } else { t.no_latency };
+                    (t.vpn.to_owned(), observed.to_owned())
+                }
+                Today => {
+                    let total = self.history.day_total((self.host.now)().date);
+                    let value = total.map_or_else(|| "—".to_owned(), |data| units.bytes(data.sum() as f64));
+                    (t.panel_today.to_owned(), value)
+                }
+                _ => unreachable!("native rows have their own menu item"),
+            };
+            labels.push(format!("{name}: {value}"));
+            rows.push((name, value, (height - 24) as f32 + 23.));
+            height += 22;
+        }
         self.status_canvas.rtl = rtl;
         let image = self.status_canvas.cutout((MENU_WIDTH as usize * 2, height * 2), 2., |canvas| {
             canvas.mirror = rtl;
             let card = Rect::new(CARD_INSET, 4., MENU_WIDTH - 2. * CARD_INSET, height as f32 - 8.);
             canvas.rounded_rect(card, 10., theme.surface, 1.);
-            let mut y = 23.;
-            if chart {
+            if let Some(top) = chart_top {
+                let y = top - 37.;
                 for (x, name, speed, color) in [
                     (CONTENT_INSET, t.download, rate.rx, theme.download),
                     (MID_X + 8., t.upload, rate.tx, theme.upload),
@@ -177,39 +286,52 @@ impl App {
                     let size = if canvas.text_width(&value, bold(19.)) > 134. { 15. } else { 19. };
                     canvas.text(&value, (x, y + 22.), bold(size), theme.text, Align::Left);
                 }
-                graph(canvas, &samples, theme);
-                canvas.text(&span, (MID_X, 118.), 11., theme.muted, Align::Center);
-                y += 120.;
+                graph(canvas, &samples, theme, top);
+                if let Some(x) = marker {
+                    canvas.rect(Rect::new(x, top, 1., 46.), theme.text, 0.8);
+                }
+                let caption = canvas.elide(&caption, 11., CONTENT_RIGHT - CONTENT_INSET);
+                canvas.text(&caption, (MID_X, top + 58.), 11., theme.muted, Align::Center);
             }
-            for (name, value) in &rows {
+            for (name, value, y) in &rows {
+                let y = *y;
                 let room = CONTENT_RIGHT - CONTENT_INSET - 10. - canvas.text_width(value, bold(12.));
                 let name = canvas.elide(name, 12., room);
                 canvas.text(&name, (CONTENT_INSET, y), 12., theme.muted, Align::Left);
                 canvas.text(value, (CONTENT_RIGHT, y), bold(12.), theme.text, Align::Right);
-                y += 22.;
             }
         });
-        Some(Panel { image, label: labels.join("\n") })
+        Panel { image, label: labels.join("\n"), chart_top }
     }
+}
+
+/// Use exactly the interval drawn under the pointer, including any
+/// grouping at short sampling intervals. Never snap across a gap.
+fn sample_at(samples: &[(f64, Sample)], x: Option<f32>) -> Option<(f32, f64, Sample)> {
+    let x = x.filter(|x| (CONTENT_INSET..=CONTENT_RIGHT).contains(x))?;
+    let wanted = f64::from((CONTENT_RIGHT - x) / (CONTENT_RIGHT - CONTENT_INSET)) * 60.;
+    let &(age, sample) =
+        samples.iter().find(|(age, s)| !s.gap && *age <= wanted && wanted < age + s.seconds)?;
+    Some((x, age, sample))
 }
 
 /// The two directions share a scale. Missing intervals stay blank and a lone
 /// sample occupies only its actual fraction of the last minute.
-fn graph(canvas: &mut Canvas, samples: &[(f64, Sample)], theme: Theme) {
+fn graph(canvas: &mut Canvas, samples: &[(f64, Sample)], theme: Theme, top: f32) {
     let peak = samples.iter().map(|(_, s)| s.rate.rx.max(s.rate.tx)).fold(1., f64::max);
     let span = CONTENT_RIGHT - CONTENT_INSET;
     for i in 0..=4 {
         let x = CONTENT_INSET + (span - 0.5) * i as f32 / 4.;
-        canvas.rect(Rect::new(x, 60., 0.5, 46.), theme.grid, 0.8);
+        canvas.rect(Rect::new(x, top, 0.5, 46.), theme.grid, 0.8);
     }
-    canvas.rect(Rect::new(CONTENT_INSET, 82.5, span, 1.), theme.neutral, 0.6);
+    canvas.rect(Rect::new(CONTENT_INSET, top + 22.5, span, 1.), theme.neutral, 0.6);
     for (age, s) in samples.iter().filter(|(_, sample)| !sample.gap) {
         let right = CONTENT_RIGHT - (*age as f32 * span / 60.).min(span);
         let width = (s.seconds as f32 * span / 60.).min(right - CONTENT_INSET);
         let height = |rate: f64| if rate > 0. { (22. * rate / peak).max(1.) as f32 } else { 0. };
         let (down, up) = (height(s.rate.rx), height(s.rate.tx));
-        canvas.rect(Rect::new(right - width, 82. - down, width, down), theme.download, 1.);
-        canvas.rect(Rect::new(right - width, 84., width, up), theme.upload, 1.);
+        canvas.rect(Rect::new(right - width, top + 22. - down, width, down), theme.download, 1.);
+        canvas.rect(Rect::new(right - width, top + 24., width, up), theme.upload, 1.);
     }
 }
 
@@ -221,6 +343,15 @@ mod tests {
     use crate::quota::Moment;
     use crate::ui::{Host, IpInfo, theme};
 
+    impl StatusMenu {
+        fn panel(&self) -> Option<&Panel> {
+            self.blocks.iter().find_map(|block| match block {
+                Block::Card(panel) => Some(panel),
+                _ => None,
+            })
+        }
+    }
+
     fn local() -> App {
         let host =
             Host { public_ip: |_| panic!("the menu must never request a public IP"), ..Host::default() };
@@ -231,7 +362,8 @@ mod tests {
     fn card_is_centered_and_neutral_in_both_appearances() {
         let mut app = local();
         for dark in [false, true] {
-            let image = app.status_menu(None, dark).panel.unwrap().image;
+            let menu = app.status_menu(None, dark, None);
+            let image = &menu.panel().unwrap().image;
             assert_eq!(image.width, 2 * MENU_WIDTH as usize);
             let row = image.pixels.chunks_exact(image.width).nth(140).unwrap();
             let left = row.iter().position(|p| p[3] > 128).unwrap();
@@ -267,18 +399,18 @@ mod tests {
         );
         app.render(560, 460, 1., false);
         let frame = app.canvas.pixels.clone();
-        let menu = app.status_menu(None, false);
+        let menu = app.status_menu(None, false, None);
         assert!(frame == app.canvas.pixels);
         let t = menu.texts;
         assert_eq!(menu.heading.as_deref(), Some(t.apps));
         assert_eq!(menu.apps[0].0, "busy");
         assert!(menu.apps[0].1.contains(&app.units().rate(1000.)));
         assert!(menu.apps[0].1.contains(&app.units().rate(50.)));
-        let card = menu.panel.expect("traffic and quality");
+        let card = menu.panel().expect("traffic and quality");
         assert!(card.label.contains(&app.units().time(0.04)));
         assert!(card.label.contains(&format!("{}: {}", t.vpn, t.traffic)));
         assert!(!card.label.contains(t.panel_today));
-        assert!(menu.ip && menu.limit.is_none());
+        assert!(menu.order.contains(&Ip) && !menu.order.contains(&Limit));
         // The download peak belongs only at the right end of this one-second reading.
         let pixel = |x: usize| card.image.pixels[2 * 70 * card.image.width + 2 * x];
         let color = |p: [u8; 4]| u32::from_be_bytes([0, p[0], p[1], p[2]]);
@@ -286,11 +418,11 @@ mod tests {
         assert_eq!(color(pixel(100)), 0xf7f7f7);
         app.live.apply(Reading::default(), 1.);
         let names = menu.apps.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
-        let idle = app.status_menu(Some(&names), false);
+        let idle = app.status_menu(Some(&names), false, None);
         assert_eq!(idle.heading.as_deref(), Some(t.apps));
         assert_eq!(idle.apps.len(), 2);
-        assert!(idle.panel.expect("idle").label.contains(t.no_latency));
-        assert!(app.status_menu(None, false).apps.is_empty());
+        assert!(idle.panel().expect("idle").label.contains(t.no_latency));
+        assert!(app.status_menu(None, false, None).apps.is_empty());
     }
 
     #[test]
@@ -310,32 +442,32 @@ mod tests {
             app.live.apply(Reading { complete: true, apps, ..Reading::default() }, 1.);
         };
         let names = |menu: &StatusMenu| menu.apps.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
-        let empty = names(&app.status_menu(None, false));
+        let empty = names(&app.status_menu(None, false, None));
         assert!(empty.is_empty());
         feed(&mut app, &[("Mail", 100), ("Safari", 500)]);
-        let waiting = app.status_menu(Some(&empty), false);
+        let waiting = app.status_menu(Some(&empty), false, None);
         assert!(waiting.apps.is_empty());
         assert!(waiting.heading.unwrap().contains("Safari"));
-        let opening = app.status_menu(None, false);
+        let opening = app.status_menu(None, false, None);
         let pinned = names(&opening);
         assert_eq!(pinned, ["Safari", "Mail"]);
         let long = "長い名前\n🚀".repeat(50);
         feed(&mut app, &[(&long, 5_000_000_000), ("Mail", 995_500_000), ("Photos", 4000)]);
-        let live = app.status_menu(Some(&pinned), true);
+        let live = app.status_menu(Some(&pinned), true, None);
         assert_eq!(names(&live), pinned);
-        assert_eq!(live.panel.unwrap().image.height, opening.panel.unwrap().image.height);
+        assert_eq!(live.panel().unwrap().image.height, opening.panel().unwrap().image.height);
         assert!(live.apps[0].1.contains(&app.units().rate(0.)));
         assert!(live.apps[1].1.contains(&app.units().rate(995_500_000.)));
-        let next = app.status_menu(None, true);
+        let next = app.status_menu(None, true, None);
         assert_eq!(names(&next), [long, "Mail".into(), "Photos".into()]);
         for (_, title) in &next.apps {
             assert!(!title.contains('\n'));
             assert!(app.status_canvas.text_width(title, 14.) <= TITLE_WIDTH);
         }
         feed(&mut app, &[]);
-        let idle = app.status_menu(Some(&pinned), false);
+        let idle = app.status_menu(Some(&pinned), false, None);
         assert_eq!(names(&idle), pinned);
-        assert!(app.status_menu(None, false).apps.is_empty());
+        assert!(app.status_menu(None, false, None).apps.is_empty());
     }
 
     #[test]
@@ -343,23 +475,119 @@ mod tests {
         let mut app = local();
         app.settings.panel_traffic = false;
         app.settings.panel_quality = false;
+        app.settings.panel_vpn = false;
         app.settings.panel_apps = false;
         app.settings.panel_ip = false;
         app.settings.history_days = 7;
         let now = (app.host.now)();
         app.history.set_days(7, now);
-        let off = app.status_menu(None, false);
-        assert!(off.heading.is_none() && !off.ip);
-        let pending = off.panel.expect("reserve the daily row before the first sample");
+        let off = app.status_menu(None, false, None);
+        assert!(off.heading.is_none() && !off.order.contains(&Ip));
+        let pending = off.panel().expect("reserve the daily row before the first sample");
         assert!(pending.label.contains('—'));
         let reading = Reading { total: Traffic { rx: 432, tx: 10 }, ..Reading::default() };
         app.history.record(&reading, now);
         app.history.record(&reading, Moment { seconds: 3600, ..now });
-        let card = app.quick_panel(true).expect("today");
+        let today = app.status_menu(None, true, None);
+        let card = today.panel().expect("today");
         assert_eq!(card.image.height, pending.image.height);
         assert!(card.label.contains(&app.units().bytes(884.)));
         app.settings.panel_today = false;
-        assert!(app.quick_panel(true).is_none());
+        assert!(app.status_menu(None, true, None).panel().is_none());
+    }
+
+    fn sample(app: &mut App, name: &str, rx: u64, tx: u64) {
+        let total = Traffic { rx, tx };
+        let usage = Usage {
+            owner: Owner::from(name).into(),
+            traffic: total,
+            remote: None,
+            route: None,
+            quality: Quality::default(),
+        };
+        app.live.apply(Reading { complete: true, apps: vec![usage], total, ..Reading::default() }, 1.);
+    }
+
+    #[test]
+    fn app_click_uses_exact_opening_name_after_reorder_and_clears_stale_selection() {
+        use crate::ui::{Choice, Group, View};
+        let mut app = local();
+        let name = "Long application name ✨ first";
+        sample(&mut app, name, 100, 0);
+        let opening = app.status_menu(None, false, None);
+        let selected = &opening.apps[0].0;
+        assert!(!opening.apps[0].1.contains(name));
+        sample(&mut app, "Long application name ✨ second", 5000, 0);
+        app.show_settings();
+        app.show(View::Ports);
+        app.frozen = Some(Default::default());
+        app.app_query = "unrelated".into();
+        app.show_panel_app(selected);
+        assert_eq!(app.selected, Some(Choice::Program(name.into())));
+        assert_eq!((app.view, app.group), (View::Traffic, Group::Apps));
+        assert!(app.frozen.is_none() && app.page.is_none() && app.app_query.is_empty());
+        app.live.reset();
+        sample(&mut app, "Long application name ✨ second", 5000, 0);
+        app.show_panel_app(selected);
+        assert!(app.selected.is_none());
+        assert_eq!(app.view, View::Traffic);
+    }
+
+    #[test]
+    fn hover_reads_that_interval_across_midnight_gaps_and_mirrored_graphs() {
+        let mut app = local();
+        sample(&mut app, "Earlier", 2048, 321);
+        app.live.gap(1.);
+        sample(&mut app, "Now", 1, 5000);
+        app.last_sample = Some((Moment { seconds: 1, ..Moment::default() }, std::time::Instant::now()));
+        for language in [crate::i18n::Language::English, crate::i18n::Language::Arabic] {
+            app.language = language;
+            let x = |age: f32| {
+                let logical = CONTENT_RIGHT - age * (CONTENT_RIGHT - CONTENT_INSET) / 60.;
+                if language.is_rtl() { MENU_WIDTH - logical } else { logical }
+            };
+            let opening = app.status_menu(None, false, None);
+            let panel = opening.panel().unwrap();
+            let details = app.status_menu(None, false, Some(x(2.5)));
+            let hover = details.panel().unwrap();
+            assert_eq!(hover.chart_top, Some(60.));
+            assert_eq!(panel.image.height, hover.image.height);
+            for text in ["23:59:59", "Earlier", &app.units().rate(2048.), &app.units().rate(321.)] {
+                assert!(hover.label.contains(text), "{}", hover.label);
+            }
+            assert!(!hover.label.contains("Now"));
+            for age in [1.5, 4.] {
+                let blank = app.status_menu(None, false, Some(x(age)));
+                assert_eq!(blank.panel().unwrap().label, panel.label);
+            }
+        }
+    }
+
+    #[test]
+    fn native_actions_can_go_between_cards_and_hidden_sections_keep_their_places() {
+        let mut app = local();
+        app.settings = crate::settings::Settings::read("panel_order = ip,vpn,apps,quality,traffic");
+        app.act(Action::UseLimit(true));
+        let menu = app.status_menu(None, false, None);
+        let [Block::Address, Block::Card(vpn), Block::Applications, Block::Card(chart), Block::Quota(limit)] =
+            &menu.blocks[..]
+        else {
+            panic!("unexpected section order: {:?}", menu.order)
+        };
+        assert!(vpn.label.contains(menu.texts.vpn) && !vpn.label.contains(menu.texts.quality));
+        assert!(limit.contains(menu.texts.data_limit));
+        assert_eq!(chart.chart_top, Some(82.));
+        app.act(Action::PanelQuality(false));
+        app.act(Action::PanelLimit(false));
+        app.act(Action::MovePanel(Apps, false));
+        let menu = app.status_menu(None, true, None);
+        assert_eq!(menu.order, [Ip, Apps, Vpn, Graph]);
+        let card = menu.panel().unwrap();
+        assert_eq!(card.chart_top, Some(82.));
+        assert!(card.label.contains(menu.texts.vpn));
+        app.act(Action::PanelVpn(false));
+        app.act(Action::PanelQuality(true));
+        assert_eq!(app.status_menu(None, false, None).order, [Ip, Apps, NetworkQuality, Graph]);
     }
 
     #[test]
@@ -374,11 +602,18 @@ mod tests {
         assert!(app.page.is_none() && !app.is_small());
         app.ip[0] = IpCheck::Finished(Some(address), (app.host.now)());
         assert_eq!(app.panel_ip(0).map(|(ip, _)| ip), Some(address.public));
+        let menu = app.status_menu(None, false, None);
+        let masked = &menu.copies[0].as_ref().unwrap().1;
+        assert!(masked.contains("••••") && !masked.contains("192.0.2.7"));
+        app.settings.panel_reveal_ip = true;
+        assert!(app.panel_ip(0).unwrap().1.contains("192.0.2.7"));
         assert!(app.panel_ip(1).is_none());
         app.settings.privacy = true;
         assert!(app.panel_ip(0).is_none());
-        let hidden = app.status_menu(None, false);
-        assert!(!hidden.ip && !hidden.panel.expect("traffic").label.contains(hidden.texts.vpn));
+        let hidden = app.status_menu(None, false, None);
+        assert!(
+            !hidden.order.contains(&Ip) && !hidden.panel().expect("traffic").label.contains(hidden.texts.vpn)
+        );
         app.settings.privacy = false;
         app.host.now = || Moment { seconds: 300, ..Moment::default() };
         assert!(app.panel_ip(0).is_none());

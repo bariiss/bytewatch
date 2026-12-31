@@ -54,6 +54,18 @@ impl App {
                     && !interface.is_empty()
                 {
                     let route = (interface.clone(), net.gateway);
+                    if self.settings.monitor_outages
+                        && let Some(message) = self.outages.route(interface, self.language.texts())
+                    {
+                        self.events.record(
+                            (self.host.now)(),
+                            super::events::Category::Network,
+                            message.into(),
+                            None,
+                            None,
+                        );
+                        self.events.save();
+                    }
                     let changed = self.network_watch.route.as_ref().is_some_and(|old| old != &route);
                     self.network_watch.route = Some(route);
                     if changed && !manual {
@@ -87,6 +99,7 @@ impl App {
         if tick
             && self.network_watch.last.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
             && (self.settings.check_ip_on_change
+                || self.settings.monitor_outages
                 || self.ip.iter().any(|v| matches!(v, IpCheck::Finished(Some(_), _))))
         {
             self.refresh_network();

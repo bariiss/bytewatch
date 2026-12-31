@@ -2,7 +2,7 @@
 //!
 //! Usage: cargo run --example preview -- OUT.png [light|dark] [WIDTHxHEIGHT] [VIEW] [LANGUAGE]
 //!
-//! VIEW is one of: apps app quality app-quality search about settings languages limit
+//! VIEW is one of: apps app app-map app-inspector quality app-quality search about settings languages limit
 //! alerts alert slow small ports vpn vpn-app countries countries-map countries-zoom networks call ways menu version remote
 //! zoom history events commands processes fleet ip ip-start ip-button small-options small-selected small-empty idle settings-search
 
@@ -232,6 +232,13 @@ fn main() {
         app.render(width, height, 1.0, dark);
         app.handle(Event::Key(Key::Find));
         app.handle(Event::Key(Key::Enter));
+        if view == "app-map" {
+            app.show_country_map(true);
+        } else if view == "app-inspector" {
+            app.render(width, height, 1., dark);
+            app.handle(Event::Key(Key::Down));
+            app.handle(Event::Key(Key::Enter));
+        }
     }
     if view == "search" {
         for c in "cloudflare".chars() {
@@ -251,7 +258,10 @@ fn main() {
             app.handle(Event::Click(if app.is_rtl() { 110. } else { 180. }, 26.));
         }
     }
-    let page = matches!(view.as_str(), "settings" | "settings-search" | "languages" | "limit" | "alerts");
+    let page = matches!(
+        view.as_str(),
+        "settings" | "settings-search" | "panel-settings" | "languages" | "limit" | "alerts"
+    );
     if page {
         app.handle(Event::Key(Key::Settings));
         app.render(width, height, 1.0, dark);
@@ -261,6 +271,10 @@ fn main() {
         let x = (width as f32 / 2. - 420.).max(20.) + 50.;
         let x = if app.is_rtl() { width as f32 - x } else { x };
         app.handle(Event::Click(x, 73. + section as f32 * 36.));
+    }
+    if view == "panel-settings" {
+        let x = (width as f32 / 2. - 420.).max(20.) + 50.;
+        app.handle(Event::Click(if app.is_rtl() { width as f32 - x } else { x }, 109.));
     }
     if view == "settings-search" {
         app.handle(Event::Key(Key::Find));

@@ -3,6 +3,7 @@
 use crate::calls::{self, Calls};
 use crate::diagnosis::{Diagnosis, Strain};
 use crate::geo::{self, Country, Network, Place};
+use crate::quota::Moment;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -599,6 +600,8 @@ pub struct Connection {
     pub site: Option<Arc<str>>,
     /// The way it took last.
     pub route: Option<Route>,
+    /// First and last nonempty samples on the viewer's clock, when available.
+    pub(crate) observed: Option<(Moment, Moment)>,
     /// Readings since the last traffic.
     idle: u32,
     /// The lowest latency so far, and how often it was measured.
@@ -607,12 +610,21 @@ pub struct Connection {
 }
 
 impl Connection {
+    fn observe(&mut self, now: Moment) {
+        self.observed.get_or_insert((now, now)).1 = now;
+    }
+
     /// Adds the traffic of another program with the same address.
     fn absorb(&mut self, other: &Self) {
         self.activity |= other.activity;
         self.rate += other.rate;
         self.total += other.total;
         self.quality += other.quality;
+        if let Some((first, last)) = other.observed {
+            let (start, end) = self.observed.get_or_insert((first, last));
+            *start = std::cmp::min_by_key(*start, first, |at| at.number());
+            *end = std::cmp::max_by_key(*end, last, |at| at.number());
+        }
         if self.site.is_none() {
             self.site.clone_from(&other.site);
         }
@@ -649,6 +661,7 @@ impl AppTraffic {
         sites: &Sites,
         seconds: f64,
         ticks: u32,
+        now: Option<Moment>,
         strain: &mut Strain,
     ) {
         let mut sum = Delta::default();
@@ -661,6 +674,9 @@ impl AppTraffic {
             sum += delta;
             if !delta.traffic.is_zero() {
                 let connection = self.connections.entry(remote).or_default();
+                if let Some(now) = now {
+                    connection.observe(now);
+                }
                 connection.activity |= 1;
                 connection.rate = delta.traffic.per(seconds);
                 connection.total += delta.traffic;
@@ -812,6 +828,12 @@ impl End {
     }
 }
 
+impl Destination {
+    pub(crate) fn for_remote(remote: Option<Remote>, grouping: Grouping) -> Self {
+        End::of(remote).group(grouping)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortBy {
     Name,
@@ -878,6 +900,10 @@ impl Model {
     }
 
     pub fn apply(&mut self, reading: Reading, seconds: f64) {
+        self.apply_at(reading, seconds, None);
+    }
+
+    pub(crate) fn apply_at(&mut self, reading: Reading, seconds: f64, now: Option<Moment>) {
         let seconds = seconds.max(0.001);
         let ticks = ((self.measured + seconds).floor() - self.measured.floor()) as u32;
         self.measured += seconds;
@@ -931,13 +957,13 @@ impl Model {
         let mut strain = Strain::new(quality.sent, quality.resent);
         for (id, app) in &mut self.apps {
             app.add_paths(paths.remove(id).unwrap_or_default());
-            app.push(deltas.remove(id).unwrap_or_default(), &self.sites, seconds, ticks, &mut strain);
+            app.push(deltas.remove(id).unwrap_or_default(), &self.sites, seconds, ticks, now, &mut strain);
         }
         for (id, delta) in deltas {
             if delta.values().any(|delta| !delta.traffic.is_zero()) {
                 let mut app = AppTraffic::default();
                 app.add_paths(paths.remove(&id).unwrap_or_default());
-                app.push(delta, &self.sites, seconds, ticks, &mut strain);
+                app.push(delta, &self.sites, seconds, ticks, now, &mut strain);
                 self.apps.insert(id, app);
             }
         }
@@ -1004,11 +1030,24 @@ impl Model {
             sum.total += flow.total;
             sum.rate += flow.rate;
         }
-        let mut rows: Vec<_> = found.into_iter().collect();
-        rows.sort_by_cached_key(|(destination, _)| name(destination).to_lowercase());
-        let numbers = |(_, flow): &(_, Flow)| (flow.rate, flow.total, Quality::default());
-        sort(&mut rows, by, descending, |(destination, _)| name(destination).to_lowercase(), numbers);
-        rows
+        sorted_destinations(found, by, descending, name)
+    }
+
+    /// Limit the breakdown to the selected program's retained connections.
+    pub(crate) fn app_destinations(
+        app: &AppTraffic,
+        grouping: Grouping,
+        by: SortBy,
+        descending: bool,
+        name: impl Fn(&Destination) -> String,
+    ) -> Vec<(Destination, Flow)> {
+        let mut found: HashMap<Destination, Flow> = HashMap::new();
+        for (&remote, connection) in &app.connections {
+            let sum = found.entry(Destination::for_remote(remote, grouping)).or_default();
+            sum.total += connection.total;
+            sum.rate += connection.rate;
+        }
+        sorted_destinations(found, by, descending, name)
     }
 
     /// Apps in display order.
@@ -1017,6 +1056,19 @@ impl Model {
         sort(&mut rows, by, descending, |(id, _)| (id.name.to_lowercase(), *id), |(_, app)| app.numbers());
         rows
     }
+}
+
+fn sorted_destinations(
+    found: HashMap<Destination, Flow>,
+    by: SortBy,
+    descending: bool,
+    name: impl Fn(&Destination) -> String,
+) -> Vec<(Destination, Flow)> {
+    let mut rows: Vec<_> = found.into_iter().collect();
+    rows.sort_by_cached_key(|(destination, _)| name(destination).to_lowercase());
+    let numbers = |(_, flow): &(_, Flow)| (flow.rate, flow.total, Quality::default());
+    sort(&mut rows, by, descending, |(destination, _)| name(destination).to_lowercase(), numbers);
+    rows
 }
 
 /// Ties fall back to session total, then name, so idle rows do not jump around

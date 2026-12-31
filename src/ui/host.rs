@@ -76,7 +76,11 @@ pub struct Host {
     /// Only called on a worker after an explicit request in a local window.
     pub public_ip: fn(Family) -> Option<IpInfo>,
     pub network: fn() -> Network,
+    /// Whether a non-built-in display is active, when known.
+    pub external_display: fn() -> Option<bool>,
     pub test_connection: fn() -> Diagnostics,
+    pub check_internet: fn(&std::sync::atomic::AtomicBool) -> Option<bool>,
+    pub check_dns: fn() -> Option<f64>,
     pub test_speed: fn(&std::sync::atomic::AtomicBool) -> super::Speed,
     /// What to type for the newest version. Empty when it has to be downloaded.
     pub update_command: &'static str,
@@ -97,7 +101,10 @@ impl Host {
             program: nothing.program,
             public_ip: nothing.public_ip,
             network: nothing.network,
+            external_display: nothing.external_display,
             test_connection: nothing.test_connection,
+            check_internet: nothing.check_internet,
+            check_dns: nothing.check_dns,
             test_speed: nothing.test_speed,
             open_at_login: nothing.open_at_login,
             has_status_item: false,
@@ -131,7 +138,10 @@ impl Default for Host {
             newest: || None,
             public_ip: |_| None,
             network: Network::default,
+            external_display: || None,
             test_connection: Diagnostics::default,
+            check_internet: |_| None,
+            check_dns: || None,
             test_speed: |_| super::Speed::default(),
             update_command: "",
             install_update: None,

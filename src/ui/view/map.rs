@@ -11,6 +11,7 @@ use crate::gfx::{Align, Canvas, Color, Rect};
 use crate::model::{Destination, Flow};
 use crate::ui::Link;
 use crate::ui::layout::{Layout, MARGIN};
+use crate::ui::map_zoom::{Direction, MapView};
 use crate::ui::search::destination_name;
 
 /// Which row the list should highlight, and which row the strip shows.
@@ -158,28 +159,113 @@ fn legend_area(layout: Layout, map: Rect, mirrored: bool) -> Option<Rect> {
 }
 
 impl Frame<'_> {
+    pub(super) fn direction_track(&self, zoom: Rect) -> Rect {
+        if self.layout.plot.h < 106. {
+            Rect::new(zoom.x - 118., zoom.y, 112., zoom.h)
+        } else {
+            Rect { y: zoom.bottom() + 6., ..zoom }
+        }
+    }
+
+    pub(in crate::ui) fn direction_controls(&mut self, selected: Direction) {
+        let track = self.direction_track(self.zoom_track(self.country_switch_areas().0));
+        let t = self.theme;
+        self.canvas.rounded_rect(track, 14., t.raised, 1.);
+        let side = (track.w - 48.) / 2.;
+        for (offset, width, direction) in [
+            (0., 48., Direction::Both),
+            (48., side, Direction::Download),
+            (48. + side, side, Direction::Upload),
+        ] {
+            let area = Rect::new(track.x + offset, track.y, width, track.h);
+            let chosen = selected == direction;
+            if chosen || self.hovers(area) {
+                let inset = Rect::new(area.x + 2., area.y + 2., area.w - 4., area.h - 4.);
+                self.canvas.rounded_rect(inset, 12., if chosen { t.tab } else { t.grid }, 1.);
+            }
+            let (x, y) = (area.x + area.w / 2., area.y + area.h / 2.);
+            if direction == Direction::Both {
+                let all = self.canvas.elide(self.texts.event_all, 11.5, width - 6.);
+                self.label(&all, (x, y), 11.5, if chosen { t.text } else { t.muted }, Align::Center);
+            } else {
+                let (dy, color) =
+                    if direction == Direction::Download { (5., t.download) } else { (-5., t.upload) };
+                self.canvas.polyline(&[(x, y - dy), (x, y + dy)], 1.8, color);
+                self.canvas.polyline(&[(x - 4., y), (x, y + dy), (x + 4., y)], 1.8, color);
+            }
+            self.links.push((area, Link::MapDirection(direction)));
+        }
+    }
+
+    fn map_summary(&mut self, destination: Destination, flow: Flow, screen: (f32, f32), avoid: Rect) {
+        let (t, texts, plot) = (self.theme, self.texts, self.layout.plot);
+        if self.privacy || plot.h < 78. {
+            return;
+        }
+        let (px, py) = screen;
+        let (left, right) = if self.canvas.mirror {
+            (avoid.right() + 8., plot.right() - 8.)
+        } else {
+            (plot.x + 8., avoid.x - 8.)
+        };
+        let width = ((right - left) / 2. - 12.).min(254.);
+        if width < 150. {
+            return;
+        }
+        let x = if px + 12. + width <= right { px + 12. } else { px - 12. - width };
+        let area = Rect::new(
+            x.clamp(left, right - width),
+            (py - 35.).clamp(plot.y + 4., plot.bottom() - 74.),
+            width,
+            70.,
+        );
+        let area = if self.canvas.mirror { self.canvas.flip(area) } else { area };
+        self.card(area, 10.);
+        let x = area.x + 10.;
+        let name = self.canvas.elide(destination_name(&destination, self.language), bold(12.), width - 20.);
+        self.label(&name, (x, area.y + 14.), bold(12.), t.text, Align::Left);
+        for (dy, title, bytes, rate, color) in [
+            (35., texts.download, flow.total.rx, flow.rate.rx, t.download),
+            (55., texts.upload, flow.total.tx, flow.rate.tx, t.upload),
+        ] {
+            let y = area.y + dy;
+            self.canvas.circle((x + 3., y), 3., color);
+            let bytes = self.units.bytes(bytes as f64);
+            let full = format!("{bytes}  ·  {}", self.units.rate(rate));
+            let value = if self.canvas.text_width(&full, 11.5) + 66. <= width { full } else { bytes };
+            let room = width - 38. - self.canvas.text_width(&value, 11.5);
+            let title = self.canvas.elide(title, 11.5, room);
+            self.label(&title, (x + 11., y), 11.5, t.muted, Align::Left);
+            self.label(&value, (area.right() - 10., y), 11.5, t.text, Align::Right);
+        }
+    }
+
     pub(super) fn destination_map(
         &mut self,
         rows: &[(Destination, Flow)],
-        sum: u64,
+        view: MapView,
         pointer_row: Option<usize>,
         avoid: Rect,
-        map: Rect,
     ) -> MapResult {
         let (world, layout, plot) = (geo::world(), self.layout, self.layout.plot);
+        let (map, direction) = (view.zoom.bounds(layout), view.direction);
         let (theme, mirrored) = (self.theme, self.canvas.mirror);
         let mut nodes: Vec<Node> = Vec::new();
         if !self.privacy {
             for (row, (destination, flow)) in rows.iter().enumerate() {
                 let Destination::Country(country) = destination else { continue };
                 let Some(unit) = world.centroid(*country) else { continue };
-                let part = flow.total.sum() as f64 / sum.max(1) as f64;
+                let bytes = direction.bytes(*flow);
+                if bytes == 0 {
+                    continue;
+                }
+                let part = bytes as f64 / view.sum.max(1) as f64;
                 nodes.push(Node {
                     row,
                     destination: *destination,
                     country: *country,
                     part,
-                    active: flow.rate.rx + flow.rate.tx >= 1.0,
+                    active: direction.active(*flow),
                     center: on_map(map, unit),
                     radius: bubble_radius(part),
                 });
@@ -213,17 +299,13 @@ impl Frame<'_> {
         let cursor = self.cursor.filter(|row| *row < rows.len());
         let visible = |node: &Node| plot.contains(node.center) && !avoid.contains(node.center);
         let zoomed = map.w > layout.map().w;
-        let top = if zoomed {
-            nodes
-                .iter()
-                .filter(|node| visible(node))
-                .map(|node| node.row)
-                .max_by_key(|&row| rows[row].1.total.sum())
-        } else {
-            (0..rows.len()).max_by_key(|&row| rows[row].1.total.sum())
-        };
+        let top = nodes
+            .iter()
+            .filter(|node| !zoomed || visible(node))
+            .max_by(|a, b| a.part.total_cmp(&b.part))
+            .map(|node| node.row);
         let focus = pointer_row.or(map_hover).or(cursor).or(top);
-        let result = MapResult { hovered: map_hover, focus };
+        let first_link = self.links.len();
 
         // Labels keep clear of the legend too.
         let legend = (!nodes.is_empty() && !zoomed)
@@ -443,11 +525,31 @@ impl Frame<'_> {
         }
         self.canvas.clip_none();
         self.canvas.mirror = mirrored;
-        result
+
+        // Labels and overlapping markers follow the same stacking order as click targets.
+        if let Some(pointer) = self.pointer
+            && let Some(screen) = pointer_screen.filter(|p| plot.contains(*p) && !avoid.contains(*p))
+        {
+            if let Some((_, Link::Destination(destination))) =
+                self.links[first_link..].iter().rev().find(|(rect, _)| rect.contains(pointer))
+            {
+                map_hover = nodes.iter().find(|node| node.destination == *destination).map(|node| node.row);
+            }
+            if let Some(row) = map_hover {
+                let (destination, flow) = rows[row];
+                self.map_summary(destination, flow, screen, avoid);
+            }
+        }
+        MapResult { hovered: map_hover, focus: map_hover.or(focus) }
     }
 
     /// The line under the map, with the numbers of the focused destination.
-    pub(super) fn destination_strip(&mut self, rows: &[(Destination, Flow)], sum: u64, focus: Option<usize>) {
+    pub(super) fn destination_strip(
+        &mut self,
+        rows: &[(Destination, Flow)],
+        view: MapView,
+        focus: Option<usize>,
+    ) {
         let Some((destination, flow)) = focus.and_then(|index| rows.get(index)) else { return };
         let (theme, texts, units, area) = (self.theme, self.texts, self.units, self.layout.map_strip());
         let y = area.y + area.h / 2.0;
@@ -456,14 +558,24 @@ impl Frame<'_> {
         } else {
             (*destination, destination_name(destination, self.language))
         };
-        let part = flow.total.sum() as f64 / sum.max(1) as f64;
+        let bytes = view.direction.bytes(*flow);
+        let part = bytes as f64 / view.sum.max(1) as f64;
         let rate = |value: f64| if value >= 1.0 { units.rate(value) } else { "–".to_owned() };
-        let items = vec![
+        let mut items = vec![
             (texts.share, units.share(part), None),
             (texts.download, rate(flow.rate.rx), Some(theme.download)),
             (texts.upload, rate(flow.rate.tx), Some(theme.upload)),
-            (texts.session_total, units.bytes(flow.total.sum() as f64), None),
+            (texts.session_total, units.bytes(bytes as f64), None),
         ];
+        match view.direction {
+            Direction::Download => {
+                items.remove(2);
+            }
+            Direction::Upload => {
+                items.remove(1);
+            }
+            Direction::Both => {}
+        }
         let (gap, caption_style, value_style, name_style) = (18.0, 11.5, 12.5, bold(13.0));
         let item_width = |item: &(&'static str, String, Option<Color>)| {
             let dot = if item.2.is_some() { 12.0 } else { 0.0 };

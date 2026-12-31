@@ -1,5 +1,36 @@
 //! The world stays unmirrored, including when the controls run right to left.
-use super::{App, Destination, Grouping, Layout, Link, Rect, Response, Target};
+use super::{App, Destination, Flow, Grouping, Layout, Link, Rect, Response, Target, geo};
+use std::time::{Duration, Instant};
+
+const DOUBLE_CLICK: Duration = Duration::from_millis(300);
+const ANIMATION: Duration = Duration::from_millis(200);
+const FRAME: Duration = Duration::from_millis(16);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Direction {
+    #[default]
+    Both,
+    Download,
+    Upload,
+}
+
+impl Direction {
+    pub fn bytes(self, flow: Flow) -> u64 {
+        match self {
+            Self::Both => flow.total.sum(),
+            Self::Download => flow.total.rx,
+            Self::Upload => flow.total.tx,
+        }
+    }
+
+    pub fn active(self, flow: Flow) -> bool {
+        match self {
+            Self::Both => flow.rate.rx + flow.rate.tx >= 1.,
+            Self::Download => flow.rate.rx >= 1.,
+            Self::Upload => flow.rate.tx >= 1.,
+        }
+    }
+}
 
 type Point = (f32, f32);
 
@@ -10,7 +41,7 @@ pub(super) enum Action {
     In,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Zoom {
     pub factor: f32,
     // Fraction of the world at the center of the plot, independent of window size.
@@ -56,7 +87,40 @@ impl Zoom {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct MapView {
+    pub zoom: Zoom,
+    pub direction: Direction,
+    pub sum: u64,
+}
+
+struct Motion {
+    from: Zoom,
+    to: Zoom,
+    start: Instant,
+}
+
+struct Click {
+    point: Point,
+    destination: Destination,
+    deadline: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct Navigation {
+    pub direction: Direction,
+    motion: Option<Motion>,
+    click: Option<Click>,
+}
+
+impl Navigation {
+    pub fn cancel_click(&mut self) {
+        self.click = None;
+    }
+}
+
 pub(super) struct Drag {
+    double: bool,
     last: Point,
     moved: bool,
     destination: Option<Destination>,
@@ -67,24 +131,96 @@ impl App {
         (if self.is_rtl() { self.size.0 - x } else { x }, y)
     }
 
-    fn on_map(&self, at: Point) -> bool {
+    fn map_visible(&self) -> bool {
         self.country_map
             && self.grouping() == Some(Grouping::Countries)
             && self.page.is_none()
             && !self.about
             && !self.is_small()
             && self.menu.is_none()
-            && self.layout().plot.contains(at)
+    }
+
+    fn on_map(&self, at: Point) -> bool {
+        self.map_visible() && self.layout().plot.contains(at)
+    }
+
+    pub(super) fn map_has_destination(&self, destination: Destination) -> bool {
+        self.map_rows()
+            .into_iter()
+            .any(|(found, flow)| found == destination && self.navigation.direction.bytes(flow) > 0)
+    }
+
+    pub(super) fn map_shortcut(&mut self, key: char) -> bool {
+        if self.searching || !self.map_visible() {
+            return false;
+        }
+        let action = match key {
+            '+' | '=' => Action::In,
+            '-' | '−' => Action::Out,
+            '0' => Action::Reset,
+            _ => return false,
+        };
+        self.map_action(action);
+        true
+    }
+
+    fn animate_map(&mut self, mut to: Zoom) {
+        to.constrain();
+        self.navigation.motion =
+            (self.map_zoom != to).then(|| Motion { from: self.map_zoom, to, start: Instant::now() });
     }
 
     pub(super) fn map_action(&mut self, action: Action) {
-        let layout = self.layout();
-        let plot = layout.plot;
-        let center = (plot.x + plot.w / 2., plot.y + plot.h / 2.);
+        // Repeated keys accumulate against the target, starting at the last painted frame.
+        let mut to = self.navigation.motion.as_ref().map_or(self.map_zoom, |motion| motion.to);
         match action {
-            Action::In => self.map_zoom.scale(layout, center, 2.),
-            Action::Out => self.map_zoom.scale(layout, center, 0.5),
-            Action::Reset => self.map_zoom = Zoom::default(),
+            Action::In => to.factor = (to.factor * 2.).min(Zoom::MAX),
+            Action::Out => to.factor = (to.factor / 2.).max(1.),
+            Action::Reset => to = Zoom::default(),
+        }
+        self.animate_map(to);
+    }
+
+    /// Native windows request one more paint only while the map needs it.
+    pub(crate) fn map_delay(&self) -> Option<Duration> {
+        if self.navigation.motion.is_some() {
+            Some(FRAME)
+        } else {
+            self.navigation
+                .click
+                .as_ref()
+                .map(|click| click.deadline.saturating_duration_since(Instant::now()))
+        }
+    }
+
+    pub(super) fn advance_map(&mut self, now: Instant) {
+        if self.navigation.motion.is_none() && self.navigation.click.is_none() {
+            return;
+        }
+        if !self.map_visible() {
+            self.navigation.motion = None;
+            self.navigation.cancel_click();
+            return;
+        }
+        if let Some(Motion { from, to, start }) = &self.navigation.motion {
+            let t = now.saturating_duration_since(*start).as_secs_f32() / ANIMATION.as_secs_f32();
+            if t >= 1. {
+                self.map_zoom = *to;
+                self.navigation.motion = None;
+            } else {
+                let eased = t * t * (3. - 2. * t);
+                let mix = |a: f32, b: f32| a + eased * (b - a);
+                self.map_zoom.factor = mix(from.factor, to.factor);
+                self.map_zoom.center = (mix(from.center.0, to.center.0), mix(from.center.1, to.center.1));
+                self.map_zoom.constrain();
+            }
+        }
+        if self.navigation.click.as_ref().is_some_and(|click| now >= click.deadline)
+            && let Some(click) = self.navigation.click.take()
+            && !self.settings.privacy
+            && self.map_has_destination(click.destination)
+        {
+            self.open(Target::Destination(click.destination));
         }
     }
 
@@ -100,13 +236,15 @@ impl App {
         if !self.on_map(at) {
             return false;
         }
+        self.navigation.cancel_click();
+        self.navigation.motion = None;
         self.map_zoom.scale(self.layout(), self.map_point(at), ratio);
         self.pointer = Some(at);
         true
     }
 
     pub(super) fn start_map_drag(&mut self, at: Point, link: Option<&Link>) -> bool {
-        if self.map_zoom.factor <= 1. || !self.on_map(at) {
+        if !self.on_map(at) {
             return false;
         }
         let destination = match link {
@@ -114,7 +252,19 @@ impl App {
             Some(_) => return false,
             None => self.country_at_map(at),
         };
-        self.map_drag = Some(Drag { last: self.map_point(at), moved: false, destination });
+        if self.map_zoom.factor <= 1. && destination.is_none() {
+            return false;
+        }
+        // Stop exactly where the user pressed, so hit-testing and dragging agree.
+        self.navigation.motion = None;
+        self.searching = false;
+        let last = self.map_point(at);
+        let double = self.navigation.click.take().is_some_and(|click| {
+            Some(click.destination) == destination
+                && Instant::now() <= click.deadline
+                && (click.point.0 - last.0).hypot(click.point.1 - last.1) <= 5.
+        });
+        self.map_drag = Some(Drag { last, moved: false, destination, double });
         true
     }
 
@@ -141,7 +291,16 @@ impl App {
             && !self.settings.privacy
             && let Some(destination) = drag.destination
         {
-            return Some(self.open(Target::Destination(destination)));
+            if drag.double {
+                if let Destination::Country(country) = destination
+                    && let Some(center) = geo::world().centroid(country)
+                {
+                    self.animate_map(Zoom { center, factor: (self.map_zoom.factor * 2.).min(Zoom::MAX) });
+                }
+            } else {
+                self.navigation.click =
+                    Some(Click { point: drag.last, destination, deadline: Instant::now() + DOUBLE_CLICK });
+            }
         }
         Some(Response::Redraw)
     }

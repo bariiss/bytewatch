@@ -4,7 +4,7 @@
 //! result, so what is seen is what can be clicked.
 
 pub(super) mod history;
-
+mod inspector;
 pub(super) mod monitors;
 pub(super) mod processes;
 mod timeline;
@@ -33,10 +33,15 @@ pub enum Action {
     MenuBarChart(bool),
     PanelTraffic(bool),
     PanelQuality(bool),
+    MovePanel(crate::settings::Section, bool),
+    PanelVpn(bool),
+    PanelLimit(bool),
+    PanelRevealIp(bool),
     PanelToday(bool),
     PanelApps(bool),
     PanelIp(bool),
     SmallProfile(crate::settings::Profile),
+    AutoProfile(bool),
     SmallSnap(bool),
     SmallHover(bool),
     SmallOpacity(u32),
@@ -78,6 +83,7 @@ pub enum Action {
     Workloads,
     WorkloadsStart(crate::workloads::Group),
     Processes,
+    Inspect(Option<crate::model::Remote>),
     PauseProcesses,
     ClearEvents,
     EventType(Option<super::events::Category>),
@@ -85,6 +91,7 @@ pub enum Action {
     EventApp(u64),
     Privacy(bool),
     KeepEvents(bool),
+    MonitorOutages(bool),
     Bits(bool),
     SiteNames(bool),
     UseLimit(bool),
@@ -203,6 +210,8 @@ impl Page {
             page.workloads_report(app);
         } else if report == Action::Processes {
             page.process_report(app);
+        } else if let Action::Inspect(remote) = report {
+            page.inspector(app, remote);
         } else if report == Action::History {
             page.history_report(app);
         } else {
@@ -288,22 +297,16 @@ impl Page {
                 page.toggle(texts.menu_bar_chart, None, on, Action::MenuBarChart(!on));
                 page.close_card();
                 page.open_card(texts.quick_panel);
-                let on = settings.panel_traffic;
-                page.toggle(texts.traffic, None, on, Action::PanelTraffic(!on));
-                let on = settings.panel_quality;
-                let quality = format!("{} · {}", texts.quality, texts.vpn);
-                page.toggle(&quality, None, on, Action::PanelQuality(!on));
-                let on = settings.panel_today;
-                page.toggle(texts.panel_today, None, on, Action::PanelToday(!on));
-                let on = settings.panel_apps;
-                page.toggle(texts.show_apps, None, on, Action::PanelApps(!on));
-                let on = settings.panel_ip;
-                page.toggle(texts.my_ip, None, on, Action::PanelIp(!on));
+                page.panel_sections(state);
             }
         }
         if cfg!(target_os = "macos") {
             page.close_card();
             page.open_card(texts.small_window);
+        }
+        if !state.is_remote {
+            let on = settings.profiles.automatic;
+            page.toggle(texts.auto_profile, Some(texts.auto_profile_help), on, Action::AutoProfile(!on));
         }
         use crate::settings::Profile;
         page.choice(
@@ -454,6 +457,32 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
+    fn panel_sections(&mut self, state: &State<'_>) {
+        use crate::settings::Section::*;
+        let (s, t) = (state.settings, state.texts);
+        let sections = s.panel_order.sections();
+        for (index, &section) in sections.iter().enumerate() {
+            let (label, on, action) = match section {
+                Traffic => (t.traffic, s.panel_traffic, Action::PanelTraffic(!s.panel_traffic)),
+                Quality => (t.quality, s.panel_quality, Action::PanelQuality(!s.panel_quality)),
+                Vpn => (t.vpn, s.panel_vpn, Action::PanelVpn(!s.panel_vpn)),
+                Today => (t.panel_today, s.panel_today, Action::PanelToday(!s.panel_today)),
+                Apps => (t.show_apps, s.panel_apps, Action::PanelApps(!s.panel_apps)),
+                Limit => (t.data_limit, s.panel_limit, Action::PanelLimit(!s.panel_limit)),
+                Ip => (t.my_ip, s.panel_ip, Action::PanelIp(!s.panel_ip)),
+            };
+            let area = self.row(label, None, 118.);
+            for (x, down, arrow) in [(0., false, "↑"), (36., true, "↓")] {
+                if (down && index + 1 < sections.len()) || (!down && index > 0) {
+                    let button = Rect::new(area.x + x, area.y, 32., area.h);
+                    self.add(button, Shape::Button(arrow.to_owned()), Some(Action::MovePanel(section, down)));
+                }
+            }
+            self.add(Rect::new(area.right() - 42., area.y + 2., 42., 24.), Shape::Toggle(on), Some(action));
+        }
+        self.toggle(t.panel_reveal_ip, None, s.panel_reveal_ip, Action::PanelRevealIp(!s.panel_reveal_ip));
+    }
+
     fn small_options(&mut self, app: &super::App) {
         let Some(open) = &app.page else { return };
         let selected = &app.settings.small_apps;

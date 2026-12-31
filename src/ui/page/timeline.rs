@@ -1,8 +1,10 @@
 //! The same filters apply to both live and retained entries.
 use super::{Action, Builder, Rect, Shape};
-use crate::ui::App;
+use crate::i18n::fill;
 use crate::ui::events::Category;
+use crate::ui::outages::clock;
 use crate::ui::timeline::Period;
+use crate::ui::{App, Moment};
 use std::cmp::Reverse;
 use std::collections::HashSet;
 
@@ -48,6 +50,35 @@ impl Builder<'_> {
         if !app.is_remote() {
             let save = app.settings.keep_events;
             self.toggle(t.keep_events, Some(t.keep_events_help), save, Action::KeepEvents(!save));
+            let on = app.settings.monitor_outages;
+            if !app.settings.privacy || on {
+                self.toggle(t.outage_watch, Some(t.outage_help), on, Action::MonitorOutages(!on));
+            }
+            if !app.settings.privacy && matches!(filter.category, None | Some(Category::Network)) {
+                for (&date, day) in app.outages.days.iter().rev() {
+                    let today = now.number().div_euclid(86400);
+                    let day_number = Moment { date, seconds: 0 }.number().div_euclid(86400);
+                    let show = match filter.period {
+                        Period::All => true,
+                        Period::Today => date == now.date,
+                        Period::Week => (0..7).contains(&(today - day_number)),
+                        Period::Marker(..) => false,
+                    };
+                    if !show {
+                        continue;
+                    }
+                    let percent = 100. * (day.observed - day.down) as f64 / day.observed as f64;
+                    let summary = fill(
+                        t.outage_day,
+                        &[
+                            &app.units().number(&format!("{percent:.2}%")),
+                            &clock(day.down),
+                            &clock(day.observed),
+                        ],
+                    );
+                    self.row(&format!("{date} · {}", t.session_total), Some(&summary), 0.);
+                }
+            }
         }
         if let Some(error) = &app.events.error {
             self.row(t.events_error, Some(if app.settings.privacy { t.privacy_hidden } else { error }), 0.);
@@ -56,7 +87,7 @@ impl Builder<'_> {
             self.row(if app.events.rows.is_empty() { t.no_events } else { t.event_empty }, None, 0.);
         }
         self.close_card();
-        if !app.events.rows.is_empty() || app.events.error.is_some() {
+        if !app.events.rows.is_empty() || app.events.error.is_some() || !app.outages.days.is_empty() {
             self.buttons(&[(t.clear_events, Action::ClearEvents)]);
         }
         let apps: HashSet<_> = if app.settings.privacy || !shown.iter().any(|entry| entry.app.is_some()) {

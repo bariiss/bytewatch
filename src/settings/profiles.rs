@@ -31,6 +31,7 @@ impl Profile {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Profiles {
+    pub automatic: bool,
     current: Profile,
     saved: BTreeMap<Profile, Window>,
 }
@@ -137,6 +138,9 @@ impl Profiles {
     }
 
     pub(super) fn write(&self, add: &mut impl FnMut(&str, &str)) {
+        if self.automatic {
+            add("auto_profile", "yes");
+        }
         if self.current != Profile::Home {
             add("small_profile", self.current.key());
         }

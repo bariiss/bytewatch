@@ -30,6 +30,8 @@ const WM_GETMINMAXINFO: u32 = 0x0024;
 const WM_SETICON: u32 = 0x0080;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_CHAR: u32 = 0x0102;
+const WM_TIMER: u32 = 0x0113;
+const MAP_TIMER: usize = 1;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
@@ -202,6 +204,8 @@ unsafe extern "system" {
     fn DispatchMessageW(message: *const Message) -> isize;
     fn PostMessageW(window: Handle, message: u32, wparam: usize, lparam: isize) -> i32;
     fn PostQuitMessage(code: i32);
+    fn SetTimer(window: Handle, id: usize, milliseconds: u32, callback: *const c_void) -> usize;
+    fn KillTimer(window: Handle, id: usize) -> i32;
     fn DestroyWindow(window: Handle) -> i32;
     fn ShowWindow(window: Handle, command: i32) -> i32;
     fn SetWindowPos(window: Handle, after: Handle, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
@@ -1340,6 +1344,11 @@ unsafe extern "system" fn window_procedure(
     };
     match message {
         WM_PAINT => paint(window),
+        WM_TIMER if wparam == MAP_TIMER => {
+            // SAFETY: only our own timer on the live window. Each paint re-arms it if needed.
+            unsafe { KillTimer(window, MAP_TIMER) };
+            redraw(window);
+        }
         WM_ERASEBKGND => return 1, // Painting covers everything.
         WM_MEASURED => {
             redraw(window);
@@ -1497,6 +1506,10 @@ fn paint(window: Handle) {
         let (w, h) = (width as u32, height as u32);
         // SAFETY: `pixels` holds width * height 32-bit values as described by `info`.
         unsafe { SetDIBitsToDevice(context, 0, 0, w, h, 0, 0, 0, h, pixels.as_ptr().cast(), &info, 0) };
+        if let Some(delay) = app.map_delay() {
+            // SAFETY: a null callback posts WM_TIMER to this window.
+            unsafe { SetTimer(window, MAP_TIMER, delay.as_millis() as u32, null()) };
+        }
     }
     // SAFETY: matches the BeginPaint above.
     unsafe { EndPaint(window, &raw mut paint) };

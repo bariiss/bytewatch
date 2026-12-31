@@ -60,6 +60,8 @@ transfer. Countries and networks come from a database inside the app.
 start off. [My IP](#my-ip) contacts ipify.org on request or if you explicitly
 enable refresh on network changes. The optional speed test contacts Cloudflare.
 Its separate connection test resolves example.com and pings the local IPv4 gateway.
+[Outage monitoring](#outage-monitoring) is off by default and checks two public
+IPv4 addresses and DNS when enabled.
 A window about
 [another computer](#another-computer) uses the SSH connection that you ask for. An
 [AI assistant](#ai-assistants) that you connect yourself sends what it reads to the
@@ -111,6 +113,7 @@ cargo install --git https://github.com/bariiss/bytewatch
 | Action | Result |
 | --- | --- |
 | Click an app | Show its chart and connections; press `Esc` to go back |
+| Click a connection | Open [Network Inspector](#network-inspector). Press `Esc` to return to the same list |
 | Click the number next to an app | List the ways it was started, each with its own numbers |
 | Click a column title | Sort by it; click again to reverse |
 | `Tab` | Switch between **Traffic**, **Quality** and **Ports** |
@@ -135,6 +138,10 @@ On Linux, the icon appears in KDE Plasma, Xfce, Cinnamon and other desktops that
 StatusNotifierItem. GNOME needs the extension
 [AppIndicator](https://extensions.gnome.org/extension/615/appindicator-support/), which
 Ubuntu already has. Where there is no icon, closing the window quits Bytewatch.
+
+In the live lists, moving the pointer over a row holds the order while
+the numbers update. Move off the list to resume ranking by current traffic.
+If a row disappears, move to another row before selecting its replacement.
 
 ### Investigate a spike
 
@@ -210,6 +217,28 @@ overhead, including latency probes. The result describes this short transfer
 to Cloudflare. Loaded latency is shown only when probes overlap the transfer.
 You can cancel the test, or close the report to stop it.
 
+### Outage monitoring
+
+In **Settings → Timeline**, turn on **Monitor internet outages** to check
+TCP port 443 on Cloudflare (1.1.1.1) about every 30 seconds and Google
+(8.8.8.8) if the first check fails. These services can see your public IP.
+No application data is sent. A separate system DNS lookup for example.com
+can be cached. Privacy mode pauses monitoring. Remote windows never run it.
+
+When both TCP checks fail, the timeline marks a possible outage and includes
+any recent signs of congestion or packet loss. The next success shows the
+approximate duration. Filtering, a captive portal or IPv6-only access can
+mislead these tests. Brief interruptions between checks can go unnoticed.
+A slow DNS lookup (at least 500 ms) or failed lookup has a separate entry.
+About once a minute the default IPv4 interface name can suggest a switch
+to or from a VPN. This can miss split tunnels and custom interface names.
+
+Daily uptime and total downtime cover the last seven measured local days
+in this window. Each check describes the interval until the following check.
+Gaps over 45 seconds, clock jumps and pauses are excluded. Durations use
+hours, minutes and seconds. Clearing the timeline resets the totals.
+Only event messages can survive a restart, with **Save events locally** enabled.
+
 ### In the terminal
 
 `bytewatch top` shows the same numbers in the terminal, for example on a server without a
@@ -282,7 +311,23 @@ in a virtual machine, whose traffic belongs to the program that runs it.
 
 Choose Home, Work, VPN or Hotspot under the small window settings. Home
 keeps your existing choices. Each profile remembers the row count, apps,
-order and split rates. Profiles switch manually.
+order and split rates. Switching is manual by default. In a local window,
+turn on **Switch profiles automatically** to use the first matching rule.
+
+1. **VPN** when an app recently sent or received traffic over a VPN.
+2. **Hotspot** on a metered connection or with recent mobile traffic.
+3. **Work** when the system reports an active external display.
+4. **Home** for traffic on any unmetered Wi-Fi network. Bytewatch does
+   not read Wi-Fi names or distinguish your home network from other Wi-Fi.
+
+These rules use existing traffic labels and local display information.
+They make no network requests. Detection depends on what the system exposes.
+If nothing matches, the current profile stays selected. Choosing any profile
+manually turns automatic switching off.
+
+Switching waits while you choose apps or drag the resize grip. An open
+small window keeps its height until you resize it or switch back to the
+full window. Next time you open it, the selected profile's saved size applies.
 
 <img src="docs/small.png" alt="The small window: speed, a chart and the three busiest apps (sample data)" width="290">
 
@@ -331,12 +376,44 @@ Click **Countries** or **Networks** above the list to see where the traffic of a
 went since Bytewatch started. In **Countries**, the Chart / Map switch at the top of the
 chart opens a world map: countries with traffic are shaded, and a circle at each one
 shows its share. The chart is shown first, and the switch keeps its choice while Bytewatch
-runs. Zoom from 1× to 8× with **+** and **−**, the scroll wheel over the map, or a
-pinch on a Mac trackpad. Drag the enlarged map to pan. Click the zoom level to
-return to the full world. Point at a country or a row to highlight both and read its share, speed
-and total in the line under the map. Click a country, a circle, a label or a row to see
-the apps behind it. Your local network has a row of its own. **Unknown address** is
+runs.
+
+- Choose **↓** for downloads, **↑** for uploads or **All** for both. Circles and
+  shares on the map follow that choice. The list keeps both directions.
+- Double-click a country to zoom in on it. The **+** and **−** buttons and keys
+  zoom between 1× and 8×. Scrolling on the map or pinching on a Mac trackpad
+  zooms around the pointer. Drag to pan. Click the zoom level or press **0** to
+  see the whole world again. While typing in search, the keys enter text.
+- Point at a country with traffic to see its download and upload totals. The
+  line below the map shows the share and total for the selected direction.
+  Click a country, circle, label or row to see the apps behind it.
+
+To see just one program, open its connections in **Traffic** and choose
+**Map** above the chart. This map sums the connections still retained for
+that program. Pick a country to see just its connections, or choose **Chart**
+to restore your previous search. Clicking a country or network filters by
+its identity. Typing in the search box switches back to word matching.
+
+Your local network has a row of its own. **Unknown address** is
 traffic for which the system did not tell the address, or whose address is in no database.
+
+### Network Inspector
+
+Click a connection under an app or select it with the arrow keys and press
+`Enter`. Right-click still offers the copy menu. The inspector follows the
+selected address, port and protocol as rows move. It combines traffic to that
+endpoint within the selected app or startup path. Speeds are for the last
+sample. Totals cover the time Bytewatch has retained the connection.
+
+First and last seen are the times this window received samples with traffic,
+including when watching another computer. They do not indicate when a socket
+opened or closed. Resetting totals or dropping an idle entry clears its times.
+
+Network, AS number and country are estimates from the bundled IP database.
+The route is the last one reported for this endpoint. A missing route says
+nothing about VPN use. Site names come from information already available to
+Bytewatch. Opening the inspector sends no requests. Privacy mode hides endpoint
+details.
 
 ### Site names
 
@@ -492,7 +569,7 @@ With privacy mode off, the commands menu also opens the
 [process tree](docs/processes.md), [SSH hosts](docs/fleet.md)
 and, on Linux, [container and Kubernetes traffic](docs/workloads.md).
 
-On macOS, open the menu bar icon for a one-minute traffic graph,
+On macOS, open the [menu bar panel](docs/menu-bar.md) for a one-minute traffic graph,
 connection quality and the busiest apps. While the menu is open, rates
 update in place. Reopen it to refresh the app ranking. Choose the sections to display
 in Settings. The IP shortcut copies only recent results. Opening the

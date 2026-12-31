@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 /// What a row leads to.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Choice {
     /// Everything with this name.
     Program(String),
@@ -16,12 +16,57 @@ pub enum Choice {
 }
 
 /// What a row of any list stands for, wherever it is right now.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     App(Choice),
     Connection(Option<Remote>),
     Port(AppId, u16),
     Destination(Destination),
+}
+
+/// Row identity is captured from the last frame, before the next measurement
+/// can change the ranking. Only the order is held, never the actual counters.
+#[derive(Default)]
+pub(super) struct Order {
+    painted: Vec<Target>,
+    ranks: HashMap<Target, usize>,
+    hover: Option<(usize, Target)>,
+}
+
+impl Order {
+    pub fn paint(&mut self, targets: Vec<Target>) {
+        self.painted = targets;
+    }
+
+    pub fn point(&mut self, index: Option<usize>) {
+        if self.hover.as_ref().is_some_and(|(i, _)| Some(*i) == index) {
+            return;
+        }
+        let Some((index, target)) = index.and_then(|i| self.painted.get(i).map(|target| (i, target))) else {
+            self.release();
+            return;
+        };
+        if self.ranks.is_empty() {
+            self.ranks.extend(self.painted.iter().cloned().enumerate().map(|(i, t)| (t, i)));
+        }
+        self.hover = Some((index, target.clone()));
+    }
+
+    pub fn release(&mut self) {
+        self.ranks.clear();
+        self.hover = None;
+    }
+
+    pub fn arrange<T>(&self, rows: &mut [T], target: impl Fn(&T) -> Target) {
+        if !self.ranks.is_empty() {
+            rows.sort_by_cached_key(|row| self.ranks.get(&target(row)).copied().unwrap_or(usize::MAX));
+        }
+    }
+
+    pub fn safe(&self, index: usize, current: Option<&Target>) -> bool {
+        // A disappearing row must not hand its click to the next app.
+        self.hover.as_ref().is_none_or(|(i, target)| *i != index || Some(target) == current)
+    }
 }
 
 impl From<&str> for Choice {

@@ -6,12 +6,13 @@
 
 use crate::geo;
 use crate::i18n::{Language, Texts};
-use crate::model::{AppId, AppTraffic, Connection, Destination, OpenPort, Reach, Remote, Route};
+use crate::model::{AppId, AppTraffic, Connection, Destination, Grouping, OpenPort, Reach, Remote, Route};
 
 /// The words of a query, ready to compare.
 #[derive(Debug)]
 pub struct Search {
     words: Vec<String>,
+    exact: Option<(Grouping, Destination)>,
     /// Countries are found by their name in this language and in English.
     language: Language,
 }
@@ -26,10 +27,22 @@ pub enum Match {
 
 impl Search {
     pub fn new(query: &str, language: Language) -> Self {
-        Self { words: fold(query).split_whitespace().map(str::to_owned).collect(), language }
+        Self { words: fold(query).split_whitespace().map(str::to_owned).collect(), language, exact: None }
+    }
+
+    pub fn exact(grouping: Grouping, destination: Destination, language: Language) -> Self {
+        Self { words: Vec::new(), language, exact: Some((grouping, destination)) }
     }
 
     pub fn app(&self, id: &AppId, app: &AppTraffic) -> Option<Match> {
+        if let Some((_, destination)) = self.exact {
+            let (&remote, _) = app
+                .connections
+                .iter()
+                .filter(|(remote, c)| self.connection(**remote, c))
+                .max_by_key(|(remote, c)| (c.total.sum(), **remote))?;
+            return Some(Match::Connection(remote, destination_query(&destination, self.language)));
+        }
         let name = fold(&id.to_string());
         let rest: Vec<_> = self.words.iter().filter(|word| !contains(&name, word)).collect();
         if rest.is_empty() {
@@ -45,6 +58,9 @@ impl Search {
     }
 
     pub fn connection(&self, remote: Option<Remote>, connection: &Connection) -> bool {
+        if let Some((grouping, destination)) = self.exact {
+            return Destination::for_remote(remote, grouping) == destination;
+        }
         self.words.is_empty() || {
             let text = self.connection_text(remote, connection);
             self.words.iter().all(|word| contains(&text, word))

@@ -3,7 +3,7 @@
 mod map;
 
 use super::layout::{CONNECTION_ROW, Layout, MARGIN, ROW};
-use super::map_zoom::{Action as ZoomAction, Zoom};
+use super::map_zoom::{Action as ZoomAction, MapView, Zoom};
 use super::rows::{Place, Row};
 use super::search::{Match, destination_name, route_name};
 use super::theme::Theme;
@@ -666,9 +666,26 @@ impl Frame<'_> {
     }
 
     /// Crosshair and values for the moment under the pointer.
-    pub fn chart_tooltip(&mut self, series: &Series, model: Option<&crate::model::Model>, drag: Option<f64>) {
+    pub fn chart_tooltip(
+        &mut self,
+        series: &Series,
+        model: Option<&crate::model::Model>,
+        drag: Option<f64>,
+        switch: bool,
+    ) {
         if self.view == View::Ports {
             return;
+        }
+        // Both the app and countries charts can have a switch. Keep the
+        // tooltip clear of its physical position even in a mirrored layout.
+        let (mut left, mut right) = (6., self.layout.plot.right() - 6.);
+        if switch {
+            let track = self.country_switch_areas().0;
+            if self.canvas.mirror {
+                left = self.canvas.flip(track).right() + 6.;
+            } else {
+                right = track.x - 6.;
+            }
         }
         self.left_to_right(self.layout.plot, |frame, plot| {
             if let Some(start) = drag
@@ -682,12 +699,12 @@ impl Frame<'_> {
                     0.2,
                 );
             } else {
-                frame.tooltip(series, model);
+                frame.tooltip(series, model, (left, right));
             }
         });
     }
 
-    fn tooltip(&mut self, series: &Series, model: Option<&crate::model::Model>) {
+    fn tooltip(&mut self, series: &Series, model: Option<&crate::model::Model>, (left, right): (f32, f32)) {
         let (t, texts, units, plot) = (self.theme, self.texts, self.units, self.layout.plot);
         let Some((px, _)) = self.pointer.filter(|p| plot.contains(*p)) else { return };
         if self.offset.is_some() && self.hovers(self.return_button()) {
@@ -740,10 +757,14 @@ impl Frame<'_> {
         let width = |line: &(f32, &str, Color, String)| {
             self.canvas.text_width(line.1, 12.0) + self.canvas.text_width(&line.3, 12.0) + 59.0
         };
-        let widest = lines.iter().map(width).fold(168.0, f32::max).min(plot.w * 0.48);
+        let widest =
+            lines.iter().map(width).fold(168.0, f32::max).min(plot.w * 0.48).min((right - left).max(0.));
+        if widest < 100. {
+            return;
+        }
         let size = (widest, 36.0 + 20.0 * lines.len() as f32);
-        let x = if x + 14.0 + size.0 > plot.right() - 10.0 { x - 14.0 - size.0 } else { x + 14.0 };
-        let card = Rect::new(x.clamp(6., plot.right() - size.0 - 6.), plot.y + 6.0, size.0, size.1);
+        let x = if x + 14.0 + size.0 > right { x - 14.0 - size.0 } else { x + 14.0 };
+        let card = Rect::new(x.clamp(left, (right - size.0).max(left)), plot.y + 6.0, size.0, size.1);
         self.card(card, 12.0);
         let when = match (age + self.offset.unwrap_or_default()).round() {
             0.0 => texts.now.to_owned(),
@@ -1023,28 +1044,32 @@ impl Frame<'_> {
     /// not shown.
     pub fn destinations(
         &mut self,
-        group: Group,
+        group: Option<Group>,
         rows: &[(Destination, Flow)],
         sum: u64,
         sort: (SortBy, bool),
         scroll: f32,
-        zoom: Option<Zoom>,
+        mapping: Option<MapView>,
     ) {
         let (t, texts, layout) = (self.theme, self.texts, self.layout);
-        self.table_header("", layout.middle.map(|column| (column, texts.share)), sort);
-        self.groups(group, sort);
+        let first = if group.is_none() { texts.countries } else { "" };
+        self.table_header(first, layout.middle.map(|column| (column, texts.share)), sort);
+        if let Some(group) = group {
+            self.groups(group, sort);
+        }
         let pointer_row = self
             .pointer
             .filter(|point| layout.rows.contains(*point))
             .and_then(|point| layout.row_at(point, ROW, scroll))
             .filter(|index| *index < rows.len());
-        let map = zoom.map(|zoom| {
+        let map = mapping.map(|view| {
             let track = self.country_switch_areas().0;
             let controls = self.zoom_track(track);
-            let left = track.x.min(controls.x);
-            let avoid = Rect::new(left, track.y, track.right() - left, controls.bottom() - track.y);
+            let filters = self.direction_track(controls);
+            let left = track.x.min(controls.x).min(filters.x);
+            let avoid = Rect::new(left, track.y, track.right() - left, filters.bottom() - track.y);
             let avoid = if self.canvas.mirror { self.canvas.flip(avoid) } else { avoid };
-            self.destination_map(rows, sum, pointer_row, avoid, zoom.bounds(layout))
+            self.destination_map(rows, view, pointer_row, avoid)
         });
         self.canvas.clip(layout.rows);
         for (index, (destination, flow)) in visible(rows, ROW, scroll, layout.rows) {
@@ -1098,8 +1123,8 @@ impl Frame<'_> {
         }
         self.canvas.clip_none();
         self.scrollbar(layout.rows, layout.max_scroll(rows.len(), ROW), scroll);
-        if let Some(map) = map {
-            self.destination_strip(rows, sum, map.focus);
+        if let Some((map, view)) = map.zip(mapping) {
+            self.destination_strip(rows, view, map.focus);
         }
     }
 

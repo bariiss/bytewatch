@@ -185,13 +185,48 @@ pub fn test() -> Diagnostics {
         .gateway
         .filter(|ip| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback() && !ip.is_broadcast());
     let (latency, loss) = gateway.map(ping).unwrap_or_default();
+    Diagnostics { gateway, latency, loss, dns: dns() }
+}
+
+pub fn dns() -> Option<f64> {
     let start = Instant::now();
-    let dns = ("example.com.", 443)
+    ("example.com.", 443)
         .to_socket_addrs()
         .ok()
         .and_then(|mut it| it.next())
-        .map(|_| start.elapsed().as_secs_f64());
-    Diagnostics { gateway, latency, loss, dns }
+        .map(|_| start.elapsed().as_secs_f64())
+}
+
+/// TCP handshakes only. No DNS dependency and no application data.
+pub fn internet(cancelled: &std::sync::atomic::AtomicBool) -> Option<bool> {
+    use std::net::{SocketAddr, TcpStream};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let mut failed = 0;
+    for ip in [[1, 1, 1, 1], [8, 8, 8, 8]] {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        match TcpStream::connect_timeout(&SocketAddr::from((ip, 443)), Duration::from_millis(1500)) {
+            Ok(_) => return Some(true),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::HostUnreachable
+                        | std::io::ErrorKind::NetworkUnreachable
+                        | std::io::ErrorKind::NetworkDown
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                failed += 1
+            }
+            Err(_) => {}
+        }
+    }
+    (failed == 2).then_some(false)
 }
 
 #[cfg(test)]

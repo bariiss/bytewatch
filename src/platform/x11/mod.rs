@@ -389,7 +389,20 @@ impl Window {
             let _ = sender.send(Input::Measured(update));
         });
 
-        while let Ok(first) = inputs.recv() {
+        loop {
+            let first = if let Some(delay) = self.app.map_delay().filter(|_| self.visible) {
+                match inputs.recv_timeout(delay) {
+                    Ok(input) => input,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        self.draw()?;
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                let Ok(input) = inputs.recv() else { break };
+                input
+            };
             // Handle everything that is waiting before drawing once.
             let mut dirty = false;
             for input in std::iter::once(first).chain(inputs.try_iter()) {
@@ -460,6 +473,9 @@ impl Window {
                     0xff53 => Event::Key(Key::Right),
                     0xff54 => Event::Key(Key::Down),
                     0xff67 => Event::Key(Key::Menu),
+                    0xffab => Event::Text('+'),
+                    0xffad => Event::Text('-'),
+                    0xffb0 => Event::Text('0'),
                     0x63 if modifiers & CONTROL != 0 => Event::Key(Key::Copy),
                     0x76 if modifiers & CONTROL != 0 => {
                         let Atoms { clipboard, text, pasted, .. } = self.atoms;

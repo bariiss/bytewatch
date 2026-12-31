@@ -1,6 +1,6 @@
 [package]
 name = "bytewatch"
-version = "0.13.1"
+version = "0.14.0"
 edition = "2024"
 rust-version = "1.101"
 description = "See which apps are using your network, live."

@@ -100,6 +100,7 @@ impl Monitors {
 
 impl App {
     pub fn stop_monitors(&mut self) {
+        self.navigation.cancel_click();
         let Some(open) = &mut self.page else { return };
         open.speed_test = None;
         if matches!(open.report, Some(Action::Fleet | Action::Workloads | Action::Processes)) {

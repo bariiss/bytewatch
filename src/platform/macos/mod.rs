@@ -5,6 +5,7 @@
 
 mod compact;
 mod notifications;
+mod panel;
 mod text;
 
 use super::autostart;
@@ -12,8 +13,10 @@ use crate::collect;
 use crate::gfx::{DrawText, Image};
 use crate::i18n::{Texts, fill};
 use crate::platform::HIDDEN;
-use crate::ui::quick_panel::{MENU_WIDTH, Panel};
 use crate::ui::{App, DEFAULT_SIZE, DOWNLOAD, Event, Key, MIN_SIZE, Response, TITLE, WEBSITE};
+use panel::{
+    STATUS_MENU_IS_OPEN, fill_status_menu, refresh_status_menu, status_menu_closes, status_menu_opens,
+};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::mem::DropGuard;
 use std::path::PathBuf;
@@ -666,7 +669,9 @@ fn view_class() -> Id {
         add(c"menuNeedsUpdate:", fill_status_menu as *const c_void, c"v@:@");
         add(c"menuWillOpen:", status_menu_opens as *const c_void, c"v@:@");
         add(c"menuDidClose:", status_menu_closes as *const c_void, c"v@:@");
-        add(c"panelIp:", panel_ip as *const c_void, c"v@:@");
+        add(c"panelIp:", panel::panel_ip as *const c_void, c"v@:@");
+        add(c"panelApp:", panel::panel_app as *const c_void, c"v@:@");
+        add(c"panelHover:", panel::panel_hover as *const c_void, c"v@:@");
         add(c"windowDidExitFullScreen:", left_full_screen as *const c_void, c"v@:@");
         add(c"openWindow:", open_window as *const c_void, c"v@:@");
         add(c"showFull:", show_full as *const c_void, c"v@:@");
@@ -677,6 +682,7 @@ fn view_class() -> Id {
         add(c"openWebsite:", open_website as *const c_void, c"v@:@");
         add(c"drawRect:", draw as *const c_void, c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}");
         add(c"viewDidChangeEffectiveAppearance", appearance_changed as *const c_void, c"v@:");
+        add(c"paintMap:", paint_map as *const c_void, c"v@:@");
         // The invisible title bar would keep the clicks on our first row to itself.
         add(c"mouseDownCanMoveWindow", always_no as *const c_void, c"c@:");
         add(c"mouseDown:", mouse_down as *const c_void, c"v@:@");
@@ -894,180 +900,11 @@ fn copy_text(pasteboard: Id, text: &str) -> bool {
     }
 }
 
-static STATUS_MENU_IS_OPEN: AtomicBool = AtomicBool::new(false);
-/// Which rows were inserted before the permanent menu actions.
-#[derive(Default, Clone)]
-struct Listed {
-    apps: Vec<String>,
-    panel_height: Option<usize>,
-    heading: bool,
-    limit: bool,
-    copies: [Option<std::net::IpAddr>; 2],
-}
-
-static LISTED: Mutex<Option<Listed>> = Mutex::new(None);
-
-extern "C" fn status_menu_opens(_: Id, _: Sel, _: Id) {
-    STATUS_MENU_IS_OPEN.store(true, Ordering::Relaxed);
-}
-
-extern "C" fn status_menu_closes(_: Id, _: Sel, _: Id) {
-    STATUS_MENU_IS_OPEN.store(false, Ordering::Relaxed);
-}
-
-extern "C" fn panel_ip(view: Id, selector: Sel, sender: Id) {
-    // SAFETY: only the status menu items below send this action.
-    let index = unsafe { send!(sender, c"tag"; isize) }.cast_unsigned();
-    let shown = LISTED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .and_then(|listed| listed.copies.get(index).copied().flatten());
-    let cached = app().as_ref().and_then(|app| app.panel_ip(index));
-    if let Some((ip, _)) = cached
-        && Some(ip) == shown
-        && copy_text(clipboard(), &ip.to_string())
-    {
-        return;
-    }
-    // Missing or expired result: offer the explicit check, without starting it.
-    if let Some(app) = app().as_mut() {
-        app.show_panel_ip();
-    }
-    open_window(view, selector, sender);
-}
-
-fn update_panel(item: Id, panel: &Panel) {
-    let size = Point { x: panel.image.width as f64 / 2., y: panel.image.height as f64 / 2. };
-    // SAFETY: the menu item retains its image view and the view retains its image.
-    // `item` is the first item of this menu, only updated on the main thread.
-    unsafe {
-        let mut view = send!(item, c"view"; Id);
-        if view.is_null() {
-            let frame = RectF { origin: Point::default(), size };
-            let allocated = send!(class(c"NSImageView"), c"alloc"; Id);
-            view = send!(allocated, c"initWithFrame:", frame => RectF; Id);
-            // Keep the image centered if a localized command makes the menu wider.
-            send!(view, c"setAutoresizingMask:", 2 => usize; ()); // NSViewWidthSizable
-            send!(view, c"setImageAlignment:", 0 => usize; ()); // NSImageAlignCenter
-            send!(view, c"setImageScaling:", 2 => usize; ()); // NSImageScaleNone
-            send!(item, c"setView:", view => Id; ());
-            send!(view, c"release"; ());
-        }
-        send!(view, c"setImage:", ns_image(&panel.image, size.x) => Id; ());
-        send!(view, c"setAccessibilityLabel:", string(&panel.label) => Id; ());
-    }
-}
-
-/// During tracking, change only the contents of existing rows. AppKit can
-/// call menuNeedsUpdate: repeatedly before a click has been delivered.
-fn refresh_status_menu(objects: &Objects) {
-    let Some(kept) = LISTED.lock().unwrap_or_else(PoisonError::into_inner).clone() else { return };
-    let dark = is_dark(objects.view);
-    let Some(lines) = app().as_mut().map(|a| a.status_menu(Some(&kept.apps), dark)) else { return };
-    if lines.panel.as_ref().map(|p| p.image.height) != kept.panel_height
-        || lines.heading.is_some() != kept.heading
-        || lines.limit.is_some() != kept.limit
-        || lines.apps.len() != kept.apps.len()
-    {
-        return; // Defer structural changes to the next opening.
-    }
-    // SAFETY: only fill_status_menu creates the rows, in this order. It
-    // never mutates the structure during tracking.
-    unsafe {
-        let at = |index: isize| send!(objects.status_menu, c"itemAtIndex:", index => isize; Id);
-        let mut index = 0;
-        if let Some(panel) = &lines.panel {
-            update_panel(at(index), panel);
-            index += 1;
-        }
-        if let Some(heading) = &lines.heading {
-            if lines.apps.is_empty() {
-                send!(at(index), c"setTitle:", string(heading) => Id; ());
-            }
-            index += 1;
-            for (_, title) in &lines.apps {
-                send!(at(index), c"setTitle:", string(title) => Id; ());
-                index += 1;
-            }
-            index += 1; // separator
-        }
-        if let Some(limit) = &lines.limit {
-            send!(at(index), c"setTitle:", string(limit) => Id; ());
-        }
-    }
-}
-
-/// Take one snapshot per opening, including the empty state and IP shortcuts.
-extern "C" fn fill_status_menu(view: Id, _: Sel, menu: Id) {
-    if STATUS_MENU_IS_OPEN.load(Ordering::Relaxed) {
-        return;
-    }
-    let dark = is_dark(view);
-    let Some((lines, copies)) = app().as_mut().map(|a| {
-        let lines = a.status_menu(None, dark);
-        let copies: [_; 2] = std::array::from_fn(|i| a.panel_ip(i));
-        (lines, copies)
-    }) else {
-        return;
-    };
-    let listed = Listed {
-        apps: lines.apps.iter().map(|(name, _)| name.clone()).collect(),
-        panel_height: lines.panel.as_ref().map(|p| p.image.height),
-        heading: lines.heading.is_some(),
-        limit: lines.limit.is_some(),
-        copies: copies.each_ref().map(|entry| entry.as_ref().map(|(address, _)| *address)),
-    };
-    *LISTED.lock().unwrap_or_else(PoisonError::into_inner) = Some(listed);
-    let texts = lines.texts;
-    // SAFETY: `menu` is the live menu that is about to open.
-    unsafe {
-        send!(menu, c"removeAllItems"; ());
-        send!(menu, c"setMinimumWidth:", f64::from(MENU_WIDTH) => f64; ());
-    }
-    if let Some(panel) = &lines.panel {
-        update_panel(add_item(menu, texts.quick_panel, None, ""), panel);
-    }
-    let open = Some(c"showFull:");
-    let settings = Some(c"showSettings:");
-    let mut items = Vec::new();
-    if let Some(heading) = lines.heading {
-        add_item(menu, &heading, None, "");
-        items.extend(lines.apps.iter().map(|(_, title)| add_item(menu, title, open, "")));
-        add_separator(menu);
-    }
-    if let Some(limit) = lines.limit {
-        items.push(add_item(menu, &limit, settings, ""));
-        add_separator(menu);
-    }
-    if lines.ip {
-        let mut add_ip = |title: &str, index: isize| {
-            let item = add_item(menu, title, Some(c"panelIp:"), "");
-            // SAFETY: `item` is a live NSMenuItem. Only the family index is stored.
-            unsafe { send!(item, c"setTag:", index => isize; ()) };
-            items.push(item);
-        };
-        for (index, cached) in copies.into_iter().enumerate() {
-            if let Some((_, title)) = cached {
-                add_ip(&title, index.cast_signed());
-            }
-        }
-        add_ip(&format!("{}…", texts.my_ip), 2);
-    }
-    items.push(add_item(menu, texts.panel_details, open, ""));
-    items.push(add_item(menu, texts.small_window, Some(c"showSmall:"), ""));
-    items.push(add_item(menu, &format!("{}…", texts.settings), settings, ","));
-    items.push(add_item(menu, &fill(texts.about, &[TITLE]), Some(c"showAbout:"), ""));
-    items.push(add_item(menu, &fill(texts.on_github, &[TITLE]), Some(c"openWebsite:"), ""));
-    add_separator(menu);
-    add_item(menu, &fill(texts.quit, &[TITLE]), Some(c"terminate:"), "q");
-    for item in items {
-        // SAFETY: `item` was just created and `view` implements its action.
-        unsafe { send!(item, c"setTarget:", view => Id; ()) };
-    }
-}
-
 extern "C" fn appearance_changed(view: Id, _: Sel) {
+    redraw(view);
+}
+
+extern "C" fn paint_map(view: Id, _: Sel, _: Id) {
     redraw(view);
 }
 
@@ -1390,6 +1227,16 @@ extern "C" fn draw(view: Id, _: Sel, _: RectF) {
         CGImageRelease(image);
         CGDataProviderRelease(provider);
         CGColorSpaceRelease(space);
+    }
+    if let Some(delay) = app.map_delay() {
+        // SAFETY: the live view implements paintMap: on this main run loop.
+        unsafe {
+            let action = sel_registerName(c"paintMap:".as_ptr());
+            send!(class(c"NSObject"), c"cancelPreviousPerformRequestsWithTarget:selector:object:",
+                view => Id, action => Sel, null_mut() => Id; ());
+            send!(view, c"performSelector:withObject:afterDelay:",
+                action => Sel, null_mut() => Id, delay.as_secs_f64() => f64; ());
+        }
     }
 }
 
