@@ -3,6 +3,7 @@
 mod map;
 
 use super::layout::{CONNECTION_ROW, Layout, MARGIN, ROW};
+use super::map_zoom::{Action as ZoomAction, Zoom};
 use super::rows::{Place, Row};
 use super::search::{Match, destination_name, route_name};
 use super::theme::Theme;
@@ -939,6 +940,8 @@ impl Frame<'_> {
         let (texts, plot) = (self.texts, self.layout.plot);
         let width = |name: &str| self.canvas.text_width(name, 11.5) + 22.0;
         let (chart, map) = (width(texts.chart), width(texts.map));
+        let extra = (108. - chart - map).max(0.) / 2.;
+        let (chart, map) = (chart + extra, map + extra);
         let track = Rect::new(
             self.layout.width - MARGIN - (chart + map + 4.0),
             plot.y + 8.0,
@@ -959,6 +962,8 @@ impl Frame<'_> {
     pub fn country_switch(&mut self, map_shown: bool) {
         let (track, chart, map) = self.country_switch_areas();
         let (t, texts) = (self.theme, self.texts);
+        // Cover the inset around the segments so the map cannot receive the click.
+        self.links.push((track, Link::CountrySwitchBackground));
         self.canvas.rounded_rect(track, track.h / 2.0, t.raised, 1.0);
         for (area, name, chosen, link) in [
             (chart, texts.chart, !map_shown, Link::CountryMap(false)),
@@ -974,6 +979,46 @@ impl Frame<'_> {
         }
     }
 
+    fn zoom_track(&self, switch: Rect) -> Rect {
+        if self.layout.plot.h < 74. {
+            Rect::new(switch.x - 118., switch.y, 112., switch.h)
+        } else {
+            Rect::new(switch.x, switch.bottom() + 6., switch.w, switch.h)
+        }
+    }
+
+    pub fn zoom_controls(&mut self, factor: f32) {
+        let track = self.zoom_track(self.country_switch_areas().0);
+        let t = self.theme;
+        self.canvas.rounded_rect(track, 14., t.raised, 1.);
+        let scale = if factor.fract() == 0. { format!("{factor}×") } else { format!("{factor:.1}×") };
+        let side = (track.w - 48.) / 2.;
+        for (offset, width, action, label, enabled) in [
+            (0., side, ZoomAction::Out, "−", factor > 1.),
+            (side, 48., ZoomAction::Reset, scale.as_str(), factor > 1.),
+            (side + 48., side, ZoomAction::In, "+", factor < Zoom::MAX),
+        ] {
+            let area = Rect::new(track.x + offset, track.y, width, track.h);
+            let hovered = enabled && self.hovers(area);
+            if hovered {
+                let inset = Rect::new(area.x + 2., area.y + 2., area.w - 4., area.h - 4.);
+                self.canvas.rounded_rect(inset, 12., t.tab, 1.);
+            }
+            let center = (area.x + area.w / 2., area.y + area.h / 2.);
+            let reset = action == ZoomAction::Reset;
+            let label = if reset && hovered { "1×" } else { label };
+            self.label(
+                label,
+                center,
+                if reset { 12. } else { 17. },
+                if enabled { t.text } else { t.muted },
+                Align::Center,
+            );
+            // Even at a limit, consume the click instead of opening a country underneath.
+            self.links.push((area, Link::MapZoom(action)));
+        }
+    }
+
     /// Where the traffic goes. `sum` is that of all rows, also of those that are
     /// not shown.
     pub fn destinations(
@@ -983,24 +1028,24 @@ impl Frame<'_> {
         sum: u64,
         sort: (SortBy, bool),
         scroll: f32,
-        map_shown: bool,
+        zoom: Option<Zoom>,
     ) {
         let (t, texts, layout) = (self.theme, self.texts, self.layout);
         self.table_header("", layout.middle.map(|column| (column, texts.share)), sort);
         self.groups(group, sort);
-        let switch = (group == Group::Countries).then(|| self.country_switch_areas());
-        let avoid = switch.as_ref().map(
-            |(track, _, _)| {
-                if self.canvas.mirror { self.canvas.flip(*track) } else { *track }
-            },
-        );
         let pointer_row = self
             .pointer
             .filter(|point| layout.rows.contains(*point))
             .and_then(|point| layout.row_at(point, ROW, scroll))
             .filter(|index| *index < rows.len());
-        let map = (group == Group::Countries && map_shown)
-            .then(|| self.destination_map(rows, sum, pointer_row, avoid));
+        let map = zoom.map(|zoom| {
+            let track = self.country_switch_areas().0;
+            let controls = self.zoom_track(track);
+            let left = track.x.min(controls.x);
+            let avoid = Rect::new(left, track.y, track.right() - left, controls.bottom() - track.y);
+            let avoid = if self.canvas.mirror { self.canvas.flip(avoid) } else { avoid };
+            self.destination_map(rows, sum, pointer_row, avoid, zoom.bounds(layout))
+        });
         self.canvas.clip(layout.rows);
         for (index, (destination, flow)) in visible(rows, ROW, scroll, layout.rows) {
             let row = layout.row(index, ROW, scroll);

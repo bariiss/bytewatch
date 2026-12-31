@@ -687,6 +687,7 @@ fn view_class() -> Id {
         add(c"mouseDragged:", mouse_moved as *const c_void, c"v@:@");
         add(c"mouseExited:", mouse_exited as *const c_void, c"v@:@");
         add(c"scrollWheel:", scroll as *const c_void, c"v@:@");
+        add(c"magnifyWithEvent:", magnify as *const c_void, c"v@:@");
         add(c"copy:", copy as *const c_void, c"v@:@");
         add(c"paste:", paste as *const c_void, c"v@:@");
         add(c"find:", find as *const c_void, c"v@:@");
@@ -946,6 +947,10 @@ fn update_panel(item: Id, panel: &Panel) {
             let frame = RectF { origin: Point::default(), size };
             let allocated = send!(class(c"NSImageView"), c"alloc"; Id);
             view = send!(allocated, c"initWithFrame:", frame => RectF; Id);
+            // Keep the image centered if a localized command makes the menu wider.
+            send!(view, c"setAutoresizingMask:", 2 => usize; ()); // NSViewWidthSizable
+            send!(view, c"setImageAlignment:", 0 => usize; ()); // NSImageAlignCenter
+            send!(view, c"setImageScaling:", 2 => usize; ()); // NSImageScaleNone
             send!(item, c"setView:", view => Id; ());
             send!(view, c"release"; ());
         }
@@ -1227,6 +1232,15 @@ extern "C" fn mouse_exited(view: Id, _: Sel, _: Id) {
     dispatch(view, Event::PointerLeft);
 }
 
+extern "C" fn magnify(view: Id, _: Sel, event: Id) {
+    let (x, y) = position(view, event);
+    // SAFETY: AppKit sends a magnification NSEvent to this selector.
+    let delta = unsafe { send!(event, c"magnification"; f64) };
+    if app().as_mut().is_some_and(|app| app.magnify_map(x, y, 1. + delta as f32)) {
+        redraw(view);
+    }
+}
+
 extern "C" fn scroll(view: Id, _: Sel, event: Id) {
     // SAFETY: AppKit passes a valid NSEvent to event handlers.
     let (delta, precise) = unsafe {
@@ -1234,6 +1248,10 @@ extern "C" fn scroll(view: Id, _: Sel, event: Id) {
     };
     // Mouse wheels report lines, trackpads report points.
     let points = if precise { delta } else { delta * 28.0 };
+    let (x, y) = position(view, event);
+    if let Some(app) = app().as_mut() {
+        app.scroll_position(x, y);
+    }
     dispatch(view, Event::Scroll(-points as f32));
 }
 

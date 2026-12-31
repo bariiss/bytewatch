@@ -13,6 +13,10 @@ pub(crate) struct Panel {
 // Leave room for the native menu gutters and shortcut column. Even very
 // long program names must fit alongside both rates without moving the menu.
 pub(crate) const MENU_WIDTH: f32 = 336.;
+const CARD_INSET: f32 = 8.;
+const CONTENT_INSET: f32 = CARD_INSET + 14.;
+const CONTENT_RIGHT: f32 = MENU_WIDTH - CONTENT_INSET;
+const MID_X: f32 = MENU_WIDTH / 2.;
 // AppKit reserves a shortcut column even for items with no shortcut.
 // Also allow for fallback fonts and the native menu's checkmark gutter.
 const TITLE_WIDTH: f32 = MENU_WIDTH - 112.;
@@ -108,7 +112,13 @@ impl App {
     }
 
     fn quick_panel(&mut self, dark: bool) -> Option<Panel> {
-        let (t, units, theme) = (self.texts(), self.units(), self.theme(dark));
+        let (t, units, mut theme) = (self.texts(), self.units(), self.theme(dark));
+        // The menu has a neutral material. Reserve color for the two series.
+        let dark = self.is_dark(dark);
+        theme.surface = if dark { 0x202020 } else { 0xf7f7f7 };
+        theme.grid = if dark { 0x383838 } else { 0xdcdcdc };
+        theme.neutral = if dark { 0x999999 } else { 0x888888 };
+        theme.muted = if dark { 0xababab } else { 0x606060 };
         let mut rows = Vec::new();
         let series = &self.live.overall;
         if self.settings.panel_quality {
@@ -139,7 +149,7 @@ impl App {
         if !chart && rows.is_empty() {
             return None;
         }
-        let samples = if chart { series.recent(60., 120) } else { Vec::new() };
+        let samples = if chart { series.minute_bars(120) } else { Vec::new() };
         let span = fill(t.last_minutes, &[&units.number("1")]);
         let mut labels = Vec::new();
         if chart {
@@ -151,14 +161,16 @@ impl App {
         let rtl = self.is_rtl();
         let rate = series.rate;
         self.status_canvas.rtl = rtl;
-        let image = self.status_canvas.cutout((640, height * 2), 2., |canvas| {
+        let image = self.status_canvas.cutout((MENU_WIDTH as usize * 2, height * 2), 2., |canvas| {
             canvas.mirror = rtl;
-            canvas.rounded_rect(Rect::new(8., 4., 304., height as f32 - 8.), 10., theme.surface, 1.);
+            let card = Rect::new(CARD_INSET, 4., MENU_WIDTH - 2. * CARD_INSET, height as f32 - 8.);
+            canvas.rounded_rect(card, 10., theme.surface, 1.);
             let mut y = 23.;
             if chart {
-                for (x, name, speed, color) in
-                    [(22., t.download, rate.rx, theme.download), (168., t.upload, rate.tx, theme.upload)]
-                {
+                for (x, name, speed, color) in [
+                    (CONTENT_INSET, t.download, rate.rx, theme.download),
+                    (MID_X + 8., t.upload, rate.tx, theme.upload),
+                ] {
                     canvas.circle((x + 4., y), 4., color);
                     canvas.text(name, (x + 14., y), 12., theme.muted, Align::Left);
                     let value = units.rate(speed);
@@ -166,14 +178,14 @@ impl App {
                     canvas.text(&value, (x, y + 22.), bold(size), theme.text, Align::Left);
                 }
                 graph(canvas, &samples, theme);
-                canvas.text(&span, (160., 118.), 11., theme.muted, Align::Center);
+                canvas.text(&span, (MID_X, 118.), 11., theme.muted, Align::Center);
                 y += 120.;
             }
             for (name, value) in &rows {
-                let room = 266. - canvas.text_width(value, bold(12.));
+                let room = CONTENT_RIGHT - CONTENT_INSET - 10. - canvas.text_width(value, bold(12.));
                 let name = canvas.elide(name, 12., room);
-                canvas.text(&name, (22., y), 12., theme.muted, Align::Left);
-                canvas.text(value, (298., y), bold(12.), theme.text, Align::Right);
+                canvas.text(&name, (CONTENT_INSET, y), 12., theme.muted, Align::Left);
+                canvas.text(value, (CONTENT_RIGHT, y), bold(12.), theme.text, Align::Right);
                 y += 22.;
             }
         });
@@ -185,13 +197,15 @@ impl App {
 /// sample occupies only its actual fraction of the last minute.
 fn graph(canvas: &mut Canvas, samples: &[(f64, Sample)], theme: Theme) {
     let peak = samples.iter().map(|(_, s)| s.rate.rx.max(s.rate.tx)).fold(1., f64::max);
-    for x in [22., 91., 160., 229., 298.] {
+    let span = CONTENT_RIGHT - CONTENT_INSET;
+    for i in 0..=4 {
+        let x = CONTENT_INSET + (span - 0.5) * i as f32 / 4.;
         canvas.rect(Rect::new(x, 60., 0.5, 46.), theme.grid, 0.8);
     }
-    canvas.rect(Rect::new(22., 82.5, 276., 1.), theme.neutral, 0.6);
+    canvas.rect(Rect::new(CONTENT_INSET, 82.5, span, 1.), theme.neutral, 0.6);
     for (age, s) in samples.iter().filter(|(_, sample)| !sample.gap) {
-        let right = 298. - (*age as f32 * 4.6).min(276.);
-        let width = (s.seconds as f32 * 4.6).min(right - 22.);
+        let right = CONTENT_RIGHT - (*age as f32 * span / 60.).min(span);
+        let width = (s.seconds as f32 * span / 60.).min(right - CONTENT_INSET);
         let height = |rate: f64| if rate > 0. { (22. * rate / peak).max(1.) as f32 } else { 0. };
         let (down, up) = (height(s.rate.rx), height(s.rate.tx));
         canvas.rect(Rect::new(right - width, 82. - down, width, down), theme.download, 1.);
@@ -211,6 +225,21 @@ mod tests {
         let host =
             Host { public_ip: |_| panic!("the menu must never request a public IP"), ..Host::default() };
         App::new(Font::system().expect("a system font"), host)
+    }
+
+    #[test]
+    fn card_is_centered_and_neutral_in_both_appearances() {
+        let mut app = local();
+        for dark in [false, true] {
+            let image = app.status_menu(None, dark).panel.unwrap().image;
+            assert_eq!(image.width, 2 * MENU_WIDTH as usize);
+            let row = image.pixels.chunks_exact(image.width).nth(140).unwrap();
+            let left = row.iter().position(|p| p[3] > 128).unwrap();
+            let right = row.iter().rev().position(|p| p[3] > 128).unwrap();
+            assert_eq!((left, right), (16, 16));
+            let gray = if dark { 0x20 } else { 0xf7 };
+            assert_eq!(row[200], [gray, gray, gray, 255]);
+        }
     }
 
     #[test]
@@ -253,8 +282,8 @@ mod tests {
         // The download peak belongs only at the right end of this one-second reading.
         let pixel = |x: usize| card.image.pixels[2 * 70 * card.image.width + 2 * x];
         let color = |p: [u8; 4]| u32::from_be_bytes([0, p[0], p[1], p[2]]);
-        assert_eq!(color(pixel(296)), theme::LIGHT.download);
-        assert_eq!(color(pixel(100)), theme::LIGHT.surface);
+        assert_eq!(color(pixel(CONTENT_RIGHT as usize - 2)), theme::LIGHT.download);
+        assert_eq!(color(pixel(100)), 0xf7f7f7);
         app.live.apply(Reading::default(), 1.);
         let names = menu.apps.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
         let idle = app.status_menu(Some(&names), false);

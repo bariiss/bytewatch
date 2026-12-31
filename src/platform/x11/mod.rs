@@ -479,8 +479,11 @@ impl Window {
             (4, 1) => Event::Click(point().0, point().1),
             (5, 1) => Event::Release(point().0),
             (4, 3) => Event::RightClick(point().0, point().1),
-            (4, 4) => Event::Scroll(-56.0),
-            (4, 5) => Event::Scroll(56.0),
+            (4, button @ (4 | 5)) => {
+                let (x, y) = point();
+                self.app.scroll_position(x, y);
+                Event::Scroll(if button == 4 { -56. } else { 56. })
+            }
             (6, _) => Event::PointerMoved(point().0, point().1),
             (8, _) => Event::PointerLeft,
             (0 | 1, _) if self.checking_copy == Some(u16_at(&head, 2)) => {

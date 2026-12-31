@@ -268,6 +268,7 @@ unsafe extern "system" {
     fn DestroyMenu(menu: Handle) -> i32;
     fn GetKeyState(key: i32) -> i16;
     fn GetCursorPos(point: *mut Point) -> i32;
+    fn ScreenToClient(window: Handle, point: *mut Point) -> i32;
     fn MessageBoxW(window: Handle, text: *const u16, title: *const u16, kind: u32) -> i32;
 }
 
@@ -1392,6 +1393,15 @@ unsafe extern "system" fn window_procedure(
             dispatch(window, Event::RightClick(x, y));
         }
         WM_MOUSEWHEEL => {
+            // Wheel coordinates are screen pixels, unlike WM_MOUSEMOVE.
+            let mut at = Point { x: i32::from(lparam as i16), y: i32::from((lparam >> 16) as i16) };
+            // SAFETY: the target window is live and the point is writable.
+            if unsafe { ScreenToClient(window, &mut at) } != 0 {
+                let scale = scale(window);
+                if let Some(app) = app().as_mut() {
+                    app.scroll_position(at.x as f32 / scale, at.y as f32 / scale);
+                }
+            }
             let notches = f32::from((wparam >> 16) as i16) / 120.0;
             dispatch(window, Event::Scroll(-notches * 84.0));
         }

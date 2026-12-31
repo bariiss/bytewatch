@@ -331,7 +331,9 @@ Click **Countries** or **Networks** above the list to see where the traffic of a
 went since Bytewatch started. In **Countries**, the Chart / Map switch at the top of the
 chart opens a world map: countries with traffic are shaded, and a circle at each one
 shows its share. The chart is shown first, and the switch keeps its choice while Bytewatch
-runs. On the map, point at a country or a row to highlight both and read its share, speed
+runs. Zoom from 1× to 8× with **+** and **−**, the scroll wheel over the map, or a
+pinch on a Mac trackpad. Drag the enlarged map to pan. Click the zoom level to
+return to the full world. Point at a country or a row to highlight both and read its share, speed
 and total in the line under the map. Click a country, a circle, a label or a row to see
 the apps behind it. Your local network has a row of its own. **Unknown address** is
 traffic for which the system did not tell the address, or whose address is in no database.

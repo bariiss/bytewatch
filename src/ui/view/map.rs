@@ -53,11 +53,69 @@ fn on_map(map: Rect, (x, y): (f32, f32)) -> (f32, f32) {
     (map.x + x * map.w, map.y + y * map.h)
 }
 
-fn outlines_of(map: Rect, country: Country) -> Vec<Vec<(f32, f32)>> {
+// Clip before rasterizing. At 8× a bitmap of the entire world would use
+// 64 times as much memory. Keep the clipping edges outside the visible stroke.
+fn project_ring(map: Rect, plot: Rect, ring: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut points: Vec<_> = ring.iter().map(|&unit| on_map(map, unit)).collect();
+    if map.w <= plot.w
+        && map.h <= plot.h
+        && map.x >= plot.x
+        && map.y >= plot.y
+        && map.right() <= plot.right()
+        && map.bottom() <= plot.bottom()
+    {
+        return points;
+    }
+    for (vertical, edge, lower) in [
+        (true, plot.x - 2., true),
+        (true, plot.right() + 2., false),
+        (false, plot.y - 2., true),
+        (false, plot.bottom() + 2., false),
+    ] {
+        let Some(mut previous) = points.last().copied() else { break };
+        let distance = |(x, y): (f32, f32)| {
+            let d = if vertical { x } else { y } - edge;
+            if lower { d } else { -d }
+        };
+        if points.iter().all(|&p| distance(p) >= 0.) {
+            continue;
+        }
+        let mut clipped = Vec::new();
+        for current in points {
+            let (a, b) = (distance(previous), distance(current));
+            if (a >= 0.) != (b >= 0.) {
+                let t = a / (a - b);
+                clipped.push((
+                    previous.0 + t * (current.0 - previous.0),
+                    previous.1 + t * (current.1 - previous.1),
+                ));
+            }
+            if b >= 0. {
+                clipped.push(current);
+            }
+            previous = current;
+        }
+        points = clipped;
+    }
+    points
+}
+
+#[test]
+fn clipped_ring_preserves_land_even_when_all_corners_are_offscreen() {
+    let map = Rect::new(-500., -250., 1000., 600.);
+    let plot = Rect::new(0., 0., 100., 80.);
+    let points = project_ring(map, plot, &[(0., 0.), (1., 0.), (1., 1.), (0., 1.)]);
+    assert_eq!(points.len(), 4);
+    for corner in [(-2., -2.), (102., -2.), (102., 82.), (-2., 82.)] {
+        assert!(points.iter().any(|p| (p.0 - corner.0).hypot(p.1 - corner.1) < 0.01));
+    }
+}
+
+fn outlines_of(map: Rect, plot: Rect, country: Country) -> Vec<Vec<(f32, f32)>> {
     geo::world()
         .shapes_of(country)
         .flat_map(|shape| shape.rings.iter())
-        .map(|ring| ring.iter().map(|&point| on_map(map, point)).collect())
+        .map(|ring| project_ring(map, plot, ring))
         .collect()
 }
 
@@ -105,9 +163,10 @@ impl Frame<'_> {
         rows: &[(Destination, Flow)],
         sum: u64,
         pointer_row: Option<usize>,
-        avoid: Option<Rect>,
+        avoid: Rect,
+        map: Rect,
     ) -> MapResult {
-        let (world, layout, map, plot) = (geo::world(), self.layout, self.layout.map(), self.layout.plot);
+        let (world, layout, plot) = (geo::world(), self.layout, self.layout.plot);
         let (theme, mirrored) = (self.theme, self.canvas.mirror);
         let mut nodes: Vec<Node> = Vec::new();
         if !self.privacy {
@@ -130,8 +189,7 @@ impl Frame<'_> {
         // Drawing and the pointer use the same place on the window.
         let pointer_screen = self.pointer.map(|(x, y)| if mirrored { (layout.width - x, y) } else { (x, y) });
         let mut map_hover = None;
-        let covered = |point: &(f32, f32)| avoid.is_some_and(|area| area.contains(*point));
-        if let Some(point) = pointer_screen.filter(|point| plot.contains(*point) && !covered(point)) {
+        if let Some(point) = pointer_screen.filter(|point| plot.contains(*point) && !avoid.contains(*point)) {
             let found = nodes
                 .iter()
                 .enumerate()
@@ -153,13 +211,25 @@ impl Frame<'_> {
             };
         }
         let cursor = self.cursor.filter(|row| *row < rows.len());
-        let top = (0..rows.len()).max_by_key(|&row| rows[row].1.total.sum());
+        let visible = |node: &Node| plot.contains(node.center) && !avoid.contains(node.center);
+        let zoomed = map.w > layout.map().w;
+        let top = if zoomed {
+            nodes
+                .iter()
+                .filter(|node| visible(node))
+                .map(|node| node.row)
+                .max_by_key(|&row| rows[row].1.total.sum())
+        } else {
+            (0..rows.len()).max_by_key(|&row| rows[row].1.total.sum())
+        };
         let focus = pointer_row.or(map_hover).or(cursor).or(top);
         let result = MapResult { hovered: map_hover, focus };
 
         // Labels keep clear of the legend too.
-        let legend =
-            (!nodes.is_empty()).then(|| legend_area(layout, map, mirrored)).flatten().and_then(|area| {
+        let legend = (!nodes.is_empty() && !zoomed)
+            .then(|| legend_area(layout, map, mirrored))
+            .flatten()
+            .and_then(|area| {
                 let title = self.texts.share;
                 let samples = [
                     (0.5, self.units.share(0.5)),
@@ -192,6 +262,7 @@ impl Frame<'_> {
         order.sort_by(|&a, &b| nodes[b].part.total_cmp(&nodes[a].part));
         let focus_node = focus.and_then(|row| nodes.iter().position(|node| node.row == row));
         let mut label_order = order.clone();
+        label_order.retain(|&at| visible(&nodes[at]));
         if let Some(at) = focus_node
             && let Some(position) = label_order.iter().position(|&index| index == at)
         {
@@ -199,9 +270,7 @@ impl Frame<'_> {
             label_order.insert(0, at);
         }
         let mut placed: Vec<Rect> = Vec::new();
-        if let Some(area) = avoid {
-            placed.push(Rect { x: area.x - 6.0, y: area.y - 6.0, w: area.w + 12.0, h: area.h + 12.0 });
-        }
+        placed.push(Rect::new(avoid.x - 6., avoid.y - 6., avoid.w + 12., avoid.h + 12.));
         if let Some(legend) = &legend {
             placed.push(Rect {
                 x: legend.rect.x - 6.0,
@@ -265,12 +334,13 @@ impl Frame<'_> {
         }
 
         self.canvas.mirror = false;
+        self.canvas.clip(plot);
         let land = theme.map_land;
         let all: Vec<Vec<(f32, f32)>> = world
             .shapes()
             .iter()
             .flat_map(|shape| shape.rings.iter())
-            .map(|ring| ring.iter().map(|&point| on_map(map, point)).collect())
+            .map(|ring| project_ring(map, plot, ring))
             .collect();
         self.canvas.polygons(all, land, 1.0);
 
@@ -280,14 +350,14 @@ impl Frame<'_> {
             for node in &nodes {
                 if !seen.contains(&node.country) {
                     seen.push(node.country);
-                    tinted.extend(outlines_of(map, node.country));
+                    tinted.extend(outlines_of(map, plot, node.country));
                 }
             }
             self.canvas.polygons(tinted, theme.accent, 0.30);
         }
         if let Some(at) = focus_node {
             let node = &nodes[at];
-            let outline = outlines_of(map, node.country);
+            let outline = outlines_of(map, plot, node.country);
             if !outline.is_empty() {
                 self.canvas.polygons(outline.clone(), theme.accent, 0.62);
                 for line in outline {
@@ -322,7 +392,12 @@ impl Frame<'_> {
                 ring(self.canvas, center, r + 4.1, 1.15, theme.text);
             }
             let hit = (r + 6.0).max(12.0);
-            let hit = Rect::new(center.0 - hit, center.1 - hit, hit * 2.0, hit * 2.0);
+            let (x, y) = ((center.0 - hit).max(plot.x), (center.1 - hit).max(plot.y));
+            let (right, bottom) = ((center.0 + hit).min(plot.right()), (center.1 + hit).min(plot.bottom()));
+            if right <= x || bottom <= y {
+                continue;
+            }
+            let hit = Rect::new(x, y, right - x, bottom - y);
             let hit = if mirrored { self.canvas.flip(hit) } else { hit };
             self.links.push((hit, Link::Destination(node.destination)));
         }
@@ -366,6 +441,7 @@ impl Frame<'_> {
                 self.label(label, (rect.x + 2.0 * max_r + 8.0, cy), 12.0, theme.muted, Align::Left);
             }
         }
+        self.canvas.clip_none();
         self.canvas.mirror = mirrored;
         result
     }

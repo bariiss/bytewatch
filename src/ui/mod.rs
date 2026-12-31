@@ -7,6 +7,7 @@ mod events;
 mod host;
 pub mod icon;
 mod layout;
+mod map_zoom;
 mod menu;
 mod network_watch;
 mod notes;
@@ -259,6 +260,8 @@ enum Link {
     Group(Group),
     /// Switches the countries view between its chart and its map.
     CountryMap(bool),
+    MapZoom(map_zoom::Action),
+    CountrySwitchBackground,
     Alert,
     CloseAlert,
     CheckVersions,
@@ -405,6 +408,8 @@ pub struct App {
     group: Group,
     /// Whether the countries view shows the map instead of the chart.
     country_map: bool,
+    map_zoom: map_zoom::Zoom,
+    map_drag: Option<map_zoom::Drag>,
     sort: SortBy,
     descending: bool,
     /// How the other views were sorted when the user left them.
@@ -531,6 +536,8 @@ impl App {
             view: View::Traffic,
             group: Group::Apps,
             country_map: false,
+            map_zoom: map_zoom::Zoom::default(),
+            map_drag: None,
             sort: View::Traffic.first_sort(),
             descending: true,
             sorts: HashMap::new(),
@@ -952,11 +959,20 @@ impl App {
         (if self.is_rtl() { self.size.0 - x } else { x }, y)
     }
 
+    /// A wheel event can arrive without a preceding mouse move, for example
+    /// after the window changes size. Do not synthesize a drag to that point.
+    pub(crate) fn scroll_position(&mut self, x: f32, y: f32) {
+        self.pointer = Some(self.locate(x, y));
+    }
+
     pub fn handle(&mut self, event: Event) -> Response {
         if matches!(event, Event::Release(_)) && self.small_drag.take().is_some() {
             return self.change_settings();
         }
         if let Event::Release(x) = event {
+            if let Some(response) = self.finish_map_drag(x / self.zoom) {
+                return response;
+            }
             if let Some(response) = self.finish_reorder() {
                 return response;
             }
@@ -972,6 +988,9 @@ impl App {
                 self.frozen = None;
             }
             return Response::Redraw;
+        }
+        if !matches!(event, Event::PointerMoved(..)) {
+            self.map_drag = None;
         }
         if self.drag.is_some() && !matches!(event, Event::PointerMoved(..)) {
             self.leave_range();
@@ -1072,11 +1091,20 @@ impl App {
             return response;
         }
         match event {
-            Event::PointerMoved(x, y) => self.pointer = Some((x, y)),
+            Event::PointerMoved(x, y) => {
+                self.pointer = Some((x, y));
+                if self.map_drag.is_some() {
+                    self.pan_map((x, y));
+                }
+            }
             Event::PointerLeft => self.pointer = None,
             Event::Click(x, y) => return self.click((x, y)),
             Event::RightClick(x, y) => return self.right_click((x, y)),
-            Event::Scroll(by) => self.scroll_by(by),
+            Event::Scroll(by) => {
+                if !self.pointer.is_some_and(|at| self.zoom_map(at, (-by / 200.).exp())) {
+                    self.scroll_by(by);
+                }
+            }
             Event::Release(_) => return Response::Nothing,
             Event::Key(Key::Commands) => return self.commands(),
             Event::Key(Key::Space | Key::Escape) if self.range.is_some() => self.leave_range(),
@@ -1507,6 +1535,8 @@ impl App {
             }
             Link::Group(group) if group == self.group => self.sort_by(SortBy::Name),
             Link::Group(group) => self.group(group),
+            Link::MapZoom(action) => self.map_action(action),
+            Link::CountrySwitchBackground => return Response::Nothing,
             Link::CountryMap(map) => {
                 if self.country_map == map {
                     return Response::Nothing;
@@ -1630,6 +1660,9 @@ impl App {
         }
         // Clicking somewhere else is the same as pressing Enter.
         let finished = self.finish_typed_limit();
+        if self.start_map_drag(at, link.as_ref()) {
+            return Response::Redraw.max(finished);
+        }
         let response = match link {
             Some(link) => self.follow(link),
             None => self.click_window(at),
@@ -1735,15 +1768,13 @@ impl App {
         if !self.country_map || self.settings.privacy {
             return None;
         }
-        let map = self.layout().map();
-        if !map.contains(at) {
+        let layout = self.layout();
+        let map = self.map_zoom.bounds(layout);
+        let at = self.map_point(at);
+        if !layout.plot.contains(at) || !map.contains(at) {
             return None;
         }
-        let x = if self.is_rtl() {
-            (map.right() - at.0) / map.w.max(1.0)
-        } else {
-            (at.0 - map.x) / map.w.max(1.0)
-        };
+        let x = (at.0 - map.x) / map.w.max(1.0);
         let y = (at.1 - map.y) / map.h.max(1.0);
         let country = geo::world().country_at((x, y))?;
         let destination = Destination::Country(country);
@@ -2457,7 +2488,7 @@ impl App {
         let rate = self.settings.menu_bar_speeds.then_some(self.live.overall.rate);
         // The letters are too small for other scripts.
         let units = Format { bits: self.settings.bits, ..crate::units::PLAIN };
-        let samples = self.settings.menu_bar_chart.then(|| self.live.overall.recent(60., 24));
+        let samples = self.settings.menu_bar_chart.then(|| self.live.overall.minute_bars(24));
         icon::status(
             &mut self.status_canvas,
             Status { rate, warning: warning.as_deref(), samples: samples.as_deref() },
@@ -2690,7 +2721,14 @@ impl App {
                 View::Traffic if let Some(grouping) = grouping => {
                     let (rows, all) = found_destinations(model, &search, grouping, language, sort);
                     let sum = all.iter().map(|(_, flow)| flow.total.sum()).sum();
-                    frame.destinations(self.group, &rows, sum, sort, self.scroll, mapping);
+                    frame.destinations(
+                        self.group,
+                        &rows,
+                        sum,
+                        sort,
+                        self.scroll,
+                        mapping.then_some(self.map_zoom),
+                    );
                     let is_named = |(destination, _): &&(Destination, Flow)| {
                         matches!(destination, Destination::Country(_) | Destination::Network(_))
                     };
@@ -2755,6 +2793,9 @@ impl App {
         }
         if countries {
             frame.country_switch(self.country_map);
+            if mapping {
+                frame.zoom_controls(self.map_zoom.factor);
+            }
         }
         if self.view == View::Traffic && selected.is_none() {
             frame.coverage(model);
@@ -3686,6 +3727,103 @@ mod tests {
     }
 
     #[test]
+    fn map_zoom_anchors_the_pointer_and_separates_clicks_from_drags() {
+        for language in [Language::English, Language::Arabic] {
+            let mut app = app_with_countries(&[("mail", "193.140.0.1", 3000, 50)]);
+            app.language = language;
+            app.group(Group::Countries);
+            app.show_country_map(true);
+            app.render(880, 720, 1., true);
+            let turkey = Destination::Country(Country::by_code(*b"TR").unwrap());
+            let marker = |app: &App| {
+                let area = app.links.iter().find(|(_, link)| *link == Link::Destination(turkey)).unwrap().0;
+                app.map_point(center(area))
+            };
+            let (x, y) = marker(&app);
+            app.handle(Event::PointerMoved(x, y));
+            app.handle(Event::Scroll(-200. * 2_f32.ln()));
+            app.render(880, 720, 1., true);
+            assert!((app.map_zoom.factor - 2.).abs() < 0.01);
+            let (u, v) = marker(&app);
+            assert!((x - u).hypot(y - v) < 0.1);
+            app.handle(Event::Click(x, y));
+            app.handle(Event::PointerMoved(x - 23., y + 12.));
+            app.handle(Event::Release(x - 23.));
+            assert_eq!(app.group, Group::Countries);
+            app.render(880, 720, 1., true);
+            let (u, v) = marker(&app);
+            assert!((u - x + 23.).hypot(v - y - 12.) < 0.1);
+            assert_eq!(app.country_at_map(app.map_point((u, v))), Some(turkey));
+            app.handle(Event::Click(u, v));
+            app.handle(Event::Release(u));
+            assert_eq!(app.group, Group::Apps);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn magnification_only_targets_an_unobstructed_country_map() {
+        let mut app = app_with_countries(&[("mail", "193.140.0.1", 3000, 50)]);
+        app.group(Group::Countries);
+        app.render(880, 720, 1., true);
+        let (x, y) = center(app.layout().plot);
+        assert!(!app.magnify_map(x, y, 1.5));
+        app.show_country_map(true);
+        app.render(880, 720, 1., true);
+        assert!(!app.magnify_map(x, app.layout().rows.y + 10., 1.5));
+        assert!(app.magnify_map(x, y, 1.5));
+        assert_eq!(app.map_zoom.factor, 1.5);
+        app.handle(Event::Key(Key::Commands));
+        assert!(!app.magnify_map(x, y, 2.));
+        app.handle(Event::Key(Key::Escape));
+        assert!(app.magnify_map(x, y, 0.5));
+        assert_eq!(app.map_zoom.factor, 1.);
+    }
+
+    #[test]
+    fn map_zoom_buttons_reset_and_keep_hits_inside_the_plot() {
+        use map_zoom::Action::{In, Out, Reset};
+        let mut app = app_with_countries(&[("mail", "193.140.0.1", 3000, 50)]);
+        app.group(Group::Countries);
+        app.show_country_map(true);
+        app.render(620, 520, 1., true);
+        let base = app.layout().map();
+        let button = |app: &mut App, action| {
+            let area = app.links.iter().find(|(_, link)| *link == Link::MapZoom(action)).unwrap().0;
+            click(app, area);
+            app.render(620, 520, 1., true);
+        };
+        button(&mut app, In);
+        assert_eq!(app.map_zoom.factor, 2.);
+        let (x, y) = center(app.layout().rows);
+        app.scroll_position(x, y);
+        app.handle(Event::Scroll(100.));
+        assert_eq!(app.map_zoom.factor, 2.);
+        let (x, y) = center(base);
+        app.scroll_position(x, y);
+        app.handle(Event::Scroll(-1e9));
+        app.render(620, 520, 1., true);
+        assert_eq!(app.map_zoom.factor, 8.);
+        let plot = app.layout().plot;
+        for (area, link) in &app.links {
+            if matches!(link, Link::Destination(_) | Link::MapZoom(_)) {
+                assert!(
+                    area.x >= plot.x
+                        && area.y >= plot.y
+                        && area.right() <= plot.right()
+                        && area.bottom() <= plot.bottom()
+                );
+            }
+        }
+        button(&mut app, Out);
+        assert_eq!(app.map_zoom.factor, 4.);
+        button(&mut app, Reset);
+        assert_eq!(app.map_zoom.bounds(app.layout()), base);
+        button(&mut app, Out);
+        assert_eq!(app.map_zoom.factor, 1.);
+    }
+
+    #[test]
     fn the_country_map_keeps_its_geography_in_arabic() {
         let draw_text: crate::gfx::DrawText =
             |_, _, _, _| Some(Drawn { coverage: Coverage::default(), advance: 20.0 });
@@ -3751,7 +3889,13 @@ mod tests {
                 let chart = app.links.iter().find(|(_, link)| *link == Link::CountryMap(false)).unwrap().0;
                 let map_choice =
                     app.links.iter().find(|(_, link)| *link == Link::CountryMap(true)).unwrap().0;
-                for area in [chart, map_choice] {
+                let controls: Vec<_> = app
+                    .links
+                    .iter()
+                    .filter_map(|(area, link)| matches!(link, Link::MapZoom(_)).then_some(*area))
+                    .collect();
+                assert_eq!(controls.len(), if map { 3 } else { 0 });
+                for area in [chart, map_choice].into_iter().chain(controls) {
                     assert!(area.x >= plot.x && area.right() <= plot.right(), "{language:?} {map}: {area:?}");
                     assert!(
                         area.y >= plot.y && area.bottom() <= plot.bottom(),

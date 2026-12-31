@@ -517,6 +517,17 @@ impl Series {
             shown
         });
         let recent: Vec<Sample> = recent.copied().collect();
+        self.group_recent(&recent, most)
+    }
+
+    /// Bars show intervals. Unlike a line chart they need no extra point
+    /// at the left boundary, which could skew the scale or the oldest bar.
+    pub(crate) fn minute_bars(&self, most: usize) -> Vec<(f64, Sample)> {
+        let recent: Vec<_> = self.interval(0., 60.).collect();
+        self.group_recent(&recent, most)
+    }
+
+    fn group_recent(&self, recent: &[Sample], most: usize) -> Vec<(f64, Sample)> {
         let size = recent.len().div_ceil(most.max(1)).max(1);
         // The newest group may still be growing.
         let first = (self.taken % size).min(recent.len());
@@ -1309,6 +1320,24 @@ mod tests {
         }
         assert!((600..=602).contains(&m.overall.history.len()));
         assert_eq!(m.apps[&AppId::from("a")].series.history.len(), m.overall.history.len());
+    }
+
+    #[test]
+    fn minute_bars_ignore_expired_peaks_before_grouping() {
+        for seconds in [0.5, 1., 2., 5.] {
+            let mut model = Model::default();
+            model.apply(reading(t(1_000_000, 0), &[], true), seconds);
+            let n = (60. / seconds) as usize;
+            for _ in 0..n {
+                model.apply(reading(t(100, 0), &[], true), seconds);
+            }
+            assert_eq!(model.overall.minute_bars(120).len(), n);
+            for most in [24, 120] {
+                let bars = model.overall.minute_bars(most);
+                assert!(bars.iter().all(|(age, s)| *age < 60. && s.rate.rx == 100. / seconds));
+                assert_eq!(bars.iter().map(|(_, s)| s.seconds).sum::<f64>(), 60.);
+            }
+        }
     }
 
     #[test]
