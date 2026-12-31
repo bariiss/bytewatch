@@ -84,6 +84,9 @@ jobs:
           dark apps en
           light history tr
           dark events en
+          dark settings-search tr
+          light processes en
+          light ip ar
           dark zoom ar
           light commands de
           light app ar

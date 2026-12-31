@@ -4,7 +4,7 @@
 //!
 //! VIEW is one of: apps app quality app-quality search about settings languages limit
 //! alerts alert slow small ports vpn vpn-app countries networks call ways menu version remote
-//! zoom history events commands fleet ip ip-start ip-button small-options small-selected small-empty idle
+//! zoom history events commands processes fleet ip ip-start ip-button small-options small-selected small-empty idle settings-search
 
 use bytewatch::collect::{Notice, Update};
 use bytewatch::gfx::{Font, png};
@@ -225,7 +225,7 @@ fn main() {
             app.handle(Event::Click(if app.is_rtl() { 110. } else { 180. }, 26.));
         }
     }
-    let page = matches!(view.as_str(), "settings" | "languages" | "limit" | "alerts");
+    let page = matches!(view.as_str(), "settings" | "settings-search" | "languages" | "limit" | "alerts");
     if page {
         app.handle(Event::Key(Key::Settings));
         app.render(width, height, 1.0, dark);
@@ -235,6 +235,12 @@ fn main() {
         let x = (width as f32 / 2. - 420.).max(20.) + 50.;
         let x = if app.is_rtl() { width as f32 - x } else { x };
         app.handle(Event::Click(x, 73. + section as f32 * 36.));
+    }
+    if view == "settings-search" {
+        app.handle(Event::Key(Key::Find));
+        for c in "IP".chars() {
+            app.handle(Event::Text(c));
+        }
     }
     if view == "languages" {
         let from_edge = width as f32 / 2.0 - 320.0_f32.min(width as f32 / 2.0 - 20.0) + 60.0;
@@ -257,17 +263,22 @@ fn main() {
         app.handle(Event::Click(width as f32 * 0.46, 166.));
         app.handle(Event::Release(width as f32 * 0.81));
     }
-    if matches!(view.as_str(), "history" | "events" | "commands" | "fleet" | "ip" | "ip-start") {
+    if matches!(view.as_str(), "history" | "events" | "commands" | "processes" | "fleet" | "ip" | "ip-start")
+    {
         app.render(width, height, 1., dark);
         app.handle(Event::Key(Key::Commands));
         if view != "commands" {
-            let steps = match view.as_str() {
-                "events" => 4,
-                "fleet" => 5,
-                "history" => 6 + usize::from(cfg!(target_os = "linux")),
-                _ => 7 + usize::from(cfg!(target_os = "linux")),
+            let texts = app.texts();
+            let label = match view.as_str() {
+                "events" => texts.events,
+                "processes" => texts.processes,
+                "fleet" => texts.fleet,
+                "history" => texts.history,
+                _ => texts.my_ip,
             };
-            for _ in 0..steps {
+            let steps = app.menu_labels().iter().position(|name| *name == label).expect("preview command");
+            // The first Down selects row zero, since the menu opens without a selection.
+            for _ in 0..=steps {
                 app.handle(Event::Key(Key::Down));
             }
             app.handle(Event::Key(Key::Enter));

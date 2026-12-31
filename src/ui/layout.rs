@@ -120,6 +120,13 @@ impl Layout {
         Rect::new(self.width - 12.0 - self.after - width, self.toolbar_y - 14.0, width, 28.0)
     }
 
+    pub fn settings_search(&self, done_width: f32) -> Rect {
+        let button = self.done_button(done_width);
+        let right = button.x - 12.;
+        let width = ((right - self.tab(0).x) * 0.57).clamp(120., 250.);
+        Rect::new(right - width, button.y, width, button.h)
+    }
+
     /// Everything below the toolbar, for the settings.
     pub fn page(&self) -> Rect {
         let top = self.page_top;

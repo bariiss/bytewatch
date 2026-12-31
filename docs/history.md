@@ -16,11 +16,15 @@ period, or open History while viewing one app. A one-day chart shows hours,
 and longer charts show days, with the latest measurement period on the right.
 Names grouped into **Other apps** have no individual breakdown.
 
-Comparisons use combined download and upload bytes. Today includes only
-readings so far, and yesterday includes all its saved readings. Reports of
-at least seven days also compare the latest seven days with the preceding
-seven when retained. Each date needs at least one measurement. Missing hours
-can still affect the comparison. A zero baseline has no percentage change.
+Comparisons use combined download and upload bytes for matching local hours.
+At 14:35, for example, the cutoff for today and yesterday is 14:00. An hour
+counts only if both dates have readings for it. The report and exports still
+include the current hour. Reports of at least seven days also compare the
+latest seven days with the preceding seven when retained. The same cutoff
+applies to the last day of each week. Earlier days pair with the same weekday
+one week before. Bytewatch shows a comparison once every pair of dates has
+at least one matching elapsed hour. Gaps within an hour can affect totals.
+A zero baseline has no percentage change.
 
 When recording is enabled, the day selector on the report changes only
 the period shown. Change retention under **Settings → Measurement**.
@@ -38,6 +42,18 @@ internet plan.
 ## Terminal and exports
 
 **Copy CSV** and **Copy JSON** put the selected period on the system clipboard.
+**Save CSV…** and **Save JSON…** open a file chooser with a generic filename.
+Choose a new name. Bytewatch leaves existing files untouched, even if the
+dialog offers to replace one. The report shows the result without displaying
+the path. Saved files use the measurements available when you clicked Save.
+On Unix, Bytewatch creates the file with owner-only permissions. A failed
+write can leave an incomplete file at the chosen destination.
+
+On Linux, the dialog requires Zenity or KDialog in `/usr/bin`. Only the
+suggested filename goes to the dialog. Keep the report and selection open
+until you choose a destination. If neither dialog is available, use Copy or
+the terminal commands below.
+
 An app report includes only that app's totals. Select **Show all apps** to
 export the full report, including apps beyond the current ranking page.
 Clipboard managers or device sync may retain a copy after you delete history.

@@ -8,18 +8,25 @@ mod host;
 pub mod icon;
 mod layout;
 mod menu;
+mod network_watch;
 mod notes;
+mod notifications;
 mod page;
 mod prompts;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod quick_panel;
 mod rows;
 mod search;
 mod small;
+mod speed;
 mod theme;
+mod timeline;
 mod view;
 
 pub use host::{Diagnostics, Family, Host, IpInfo, Network};
 pub use layout::MIN_SIZE;
 pub use notes::{origin_text, state_text};
+pub use speed::Speed;
 
 use crate::alerts::{Alert, Kind, Rules, Watcher};
 use crate::collect::{Notice, Pace, Update};
@@ -206,6 +213,8 @@ pub enum Response {
     Copy,
     /// The user wants to see the file `App::subject` in its folder.
     ShowInFolder,
+    /// Open a save dialog with a proposed filename and return the request ID.
+    SaveHistory(&'static str, u64),
     /// Language, colors, the menu bar item or the kind of window may be
     /// different now.
     SettingsChanged,
@@ -234,6 +243,7 @@ impl Icons {
 /// Where a click on some part of the window leads.
 #[derive(Clone, Debug, PartialEq)]
 enum Link {
+    Timeline(u64, u64),
     PublicIp,
     ShowAllApps,
     Settings,
@@ -256,8 +266,13 @@ enum Link {
 /// The settings while they are open.
 #[derive(Debug, Default)]
 struct OpenPage {
+    query: String,
+    finding: bool,
+    timeline: timeline::Filter,
     confirm: Option<Action>,
     monitors: page::monitors::Monitors,
+    processes: page::processes::Report,
+    speed_test: Option<speed::Worker>,
     /// Stable control indices even if another program starts during a click.
     small_choices: Vec<String>,
     picker: small::Picker,
@@ -322,6 +337,9 @@ struct SavedRange {
 
 pub struct App {
     canvas: Canvas,
+    // The menu bar draws at 2x even on a 1x display. Sharing the window's
+    // canvas would evict its glyphs and consume its frame buffer on every tick.
+    status_canvas: Canvas,
     host: Host,
     settings: Settings,
     pace: Pace,
@@ -334,7 +352,7 @@ pub struct App {
     meter: Option<Meter>,
     watcher: Watcher,
     /// What the user has not closed yet, the newest last.
-    alerts: Vec<Alert>,
+    alerts: Vec<notifications::Card>,
     events: events::Events,
     history: History,
     last_sample: Option<(Moment, std::time::Instant)>,
@@ -363,8 +381,10 @@ pub struct App {
     // Session only. Reopening the page must not repeat external requests.
     ip: [IpCheck<IpInfo>; 2],
     previous_public: [Option<IpAddr>; 2],
+    network_watch: network_watch::Watch,
     network: IpCheck<Network>,
     diagnostics: IpCheck<Diagnostics>,
+    speeds: speed::Results,
     page: Option<OpenPage>,
     /// Areas of the last frame that lead somewhere.
     links: Vec<(Rect, Link)>,
@@ -431,7 +451,9 @@ impl App {
         }
         let mut settings = Settings::read(&stored_settings);
         if host.remote.is_some() {
+            settings.fleet_favorites.clear();
             if fallback {
+                settings.profiles = Default::default();
                 settings.small_apps.clear();
                 settings.small_custom = false;
             }
@@ -459,6 +481,7 @@ impl App {
             events::Events::local(&host.folder, settings.keep_events)
         };
         let mut this = Self {
+            status_canvas: canvas.sibling(),
             canvas,
             origins: Origins::new(host.origins),
             icons: Icons { load: host.icon, known: HashMap::new() },
@@ -488,8 +511,10 @@ impl App {
             feed: None,
             ip: [IpCheck::Idle, IpCheck::Idle],
             previous_public: [None; 2],
+            network_watch: network_watch::Watch::default(),
             network: IpCheck::Idle,
             diagnostics: IpCheck::Idle,
+            speeds: speed::Results::default(),
             page: None,
             links: Vec::new(),
             zoom: 1.0,
@@ -549,13 +574,14 @@ impl App {
         self.feed.take().map_or_else(|| Source::ThisComputer(self.pace.clone()), Source::Other)
     }
 
-    fn remember(&mut self, now: Moment, message: String) {
-        self.events.add(now, message);
+    fn remember_network(&mut self, now: Moment, message: &str) {
+        self.events.record(now, events::Category::Network, message.into(), None, None);
         self.events.save();
     }
 
     /// Adds a measurement. Returns what the user should be told right away.
     pub fn update(&mut self, update: Update) -> Vec<String> {
+        self.poll_network(true);
         let mut messages = Vec::new();
         // Administrator rights here do not help over there.
         let helps = |notice: &Notice| !self.is_remote() || notice.action(self.texts()).is_none();
@@ -565,7 +591,7 @@ impl App {
         if previous != self.notice
             && let Some(notice) = self.notice
         {
-            self.remember(now, notice.text(self.texts()).into());
+            self.remember_network(now, notice.text(self.texts()));
         }
         if self.notice == Some(Notice::ConnectionLost) {
             return messages; // The last numbers stay.
@@ -574,12 +600,15 @@ impl App {
             if let Some((_, then)) = self.last_sample {
                 self.live.gap(then.elapsed().as_secs_f64() - update.seconds);
             }
-            self.remember(now, self.texts().reconnected.into());
+            self.events.forget_samples();
+            self.remember_network(now, self.texts().reconnected);
         }
         if !self.is_remote() && self.settings.history_days > 0 {
             self.history.record(&update.reading, now);
             self.refresh_history(now);
         }
+        let sample = self.live.measured + update.seconds.max(0.001);
+        self.network_transitions(now, sample, &update.reading);
         self.last_sample = Some((now, std::time::Instant::now()));
         self.unsaved += update.seconds;
         self.metered = update.reading.metered;
@@ -588,18 +617,20 @@ impl App {
             messages.extend(news.and_then(|level| self.limit_text(level)));
         }
         let rules = &self.settings.alerts;
-        let alerts = self.watcher.record(&update.reading, update.seconds, rules, now);
+        let mut alerts = self.watcher.record(&update.reading, update.seconds, rules, now);
         messages.extend(
             alerts
                 .iter()
                 .map(|alert| notes::alert_text(alert, self.language, &self.units(), self.settings.privacy)),
         );
-        self.alerts.extend(alerts);
         let counting = self.meter.is_some() || !self.settings.alerts.app_limits.is_empty();
         if self.watcher.take_changed() || !messages.is_empty() || (counting && self.unsaved >= SAVE_EVERY) {
             self.save_usage();
         }
+        self.update_processes(&update);
+        let was_slow = self.live.diagnosis.finding().is_problem();
         self.live.apply(update.reading, update.seconds);
+        self.quality_transition(now, was_slow);
         if let Some(open) = &mut self.page
             && open.report == Some(Action::SmallOptions)
         {
@@ -610,15 +641,10 @@ impl App {
         }
         if let Some(alert) = self.watcher.call(&self.live, update.seconds, &self.settings.alerts) {
             messages.push(notes::alert_text(&alert, self.language, &self.units(), self.settings.privacy));
-            self.alerts.push(alert);
+            alerts.push(alert);
         }
-        self.alerts.drain(..self.alerts.len().saturating_sub(MOST_ALERTS));
-        if !messages.is_empty() {
-            for message in &messages {
-                self.events.add(now, message.clone());
-            }
-            self.events.save();
-        }
+        self.timeline_alerts(now, &alerts, &messages);
+        self.deliver_alerts(now, alerts, &mut messages);
         self.look_for_new_version(now.number());
         if let Some(lookup) = &self.lookup {
             let found = lookup.found();
@@ -683,6 +709,9 @@ impl App {
 
     /// Stores what is not stored yet. Call this before the program ends.
     pub fn close(&mut self) {
+        if let Some(open) = &mut self.page {
+            open.speed_test = None;
+        }
         self.stop_monitors();
         self.desk = None;
         if !self.is_remote() {
@@ -831,6 +860,7 @@ impl App {
         if !self.is_remote() {
             let now = (self.host.now)();
             self.events.set_enabled(self.settings.keep_events);
+            self.settings.alerts.muted.retain(|_, until| *until > now.number());
             self.history.set_days(self.settings.history_days, now);
             self.refresh_history(now);
         }
@@ -969,7 +999,10 @@ impl App {
         }
         let layout = self.layout();
         let is_control = if self.page.is_some() {
-            layout.done_button(self.button_width(self.texts().done)).contains(at)
+            let width = self.button_width(self.texts().done);
+            layout.done_button(width).contains(at)
+                || (self.page.as_ref().is_some_and(|p| p.report.is_none())
+                    && layout.settings_search(width).contains(at))
         } else {
             layout.search.contains(at) || (0..View::ALL.len()).any(|index| layout.tab(index).contains(at))
         };
@@ -1112,6 +1145,7 @@ impl App {
     fn run(&mut self, command: Option<Command>) -> Response {
         match command {
             Some(Command::Open(target)) => self.open(target).max(Response::Redraw),
+            Some(Command::Mute(app, duration)) => self.mute(app, duration),
             Some(Command::Pin(app)) => {
                 if !self.settings.pinned.remove(&app) {
                     self.settings.pinned.insert(app);
@@ -1131,6 +1165,11 @@ impl App {
         }
     }
 
+    /// Labels in keyboard navigation order for the currently visible menu.
+    pub fn menu_labels(&self) -> Vec<&'static str> {
+        self.menu.as_ref().map_or_default(Menu::names)
+    }
+
     fn commands(&mut self) -> Response {
         let texts = self.texts();
         let mut items: Vec<_> = View::ALL
@@ -1140,6 +1179,7 @@ impl App {
         items.push(Item { name: texts.events, command: Command::Action(Action::Events) });
         if !self.is_remote() {
             if !self.settings.privacy {
+                items.push(Item { name: texts.processes, command: Command::Action(Action::Processes) });
                 items.push(Item { name: texts.fleet, command: Command::Action(Action::Fleet) });
                 if cfg!(target_os = "linux") {
                     items.push(Item { name: texts.workloads, command: Command::Action(Action::Workloads) });
@@ -1247,6 +1287,12 @@ impl App {
             let name =
                 if self.settings.pinned.contains(choice.name()) { texts.unpin_app } else { texts.pin_app };
             items.push(Item { name, command: Command::Pin(choice.name().to_owned()) });
+        }
+        if let Target::App(choice) = target
+            && !self.is_remote()
+            && choice.name() != UNATTRIBUTED
+        {
+            self.mute_items(choice.name(), &mut items);
         }
         items
     }
@@ -1413,6 +1459,12 @@ impl App {
 
     fn follow(&mut self, link: Link) -> Response {
         match link {
+            Link::Timeline(first, last) => {
+                self.act(Action::Events);
+                if let Some(open) = &mut self.page {
+                    open.timeline.period = timeline::Period::Marker(first, last);
+                }
+            }
             Link::Settings => return self.show_settings(),
             Link::PublicIp => return self.act(Action::PublicIp),
             Link::ShowAllApps => return self.act(Action::ActiveOnly(false)),
@@ -1445,21 +1497,23 @@ impl App {
             }
             Link::Alert
                 if matches!(
-                    self.alerts.last(),
+                    self.alerts.last().map(|card| &card.alert),
                     Some(Alert { kind: Kind::NewPort(_) | Kind::WiderPort(_), .. })
                 ) =>
             {
                 self.show(View::Ports);
-                self.app_query = self.alerts.pop().map(|alert| alert.app).unwrap_or_default();
+                self.app_query = self.alerts.pop().map(|card| card.alert.app).unwrap_or_default();
             }
-            Link::Alert if matches!(self.alerts.last(), Some(Alert { kind: Kind::Call(_), .. })) => {
+            Link::Alert
+                if self.alerts.last().is_some_and(|card| matches!(card.alert.kind, Kind::Call(_))) =>
+            {
                 self.alerts.pop();
                 self.select(None);
                 self.show(View::Quality);
             }
             Link::Alert => {
                 self.leave_range();
-                let name = self.alerts.pop().map(|alert| alert.app).unwrap_or_default();
+                let name = self.alerts.pop().map(|card| card.alert.app).unwrap_or_default();
                 let app = Choice::Program(name);
                 if app.find(self.model()).is_some() {
                     self.select(Some(app));
@@ -1748,8 +1802,8 @@ impl App {
         if let Some(report) = open.report {
             return Some(Page::report(self, report));
         }
-        let today = (self.host.now)().date;
         let state = State {
+            query: &open.query,
             settings: &self.settings,
             texts: self.texts(),
             units: self.units(),
@@ -1760,8 +1814,8 @@ impl App {
             open_at_login: (self.host.open_at_login)(None),
             has_status_item: self.host.has_status_item,
             status_item_has_text: self.host.status_item_has_text,
-            used: self.meter.as_ref().map_or_default(Meter::used),
-            renews_on: self.settings.limit.and_then(|limit| limit.renewal.next(today)),
+            meter: self.meter.as_ref(),
+            now: (self.host.now)(),
             notifications_off: (self.host.notifications_off)(),
             is_remote: self.is_remote(),
         };
@@ -1769,6 +1823,50 @@ impl App {
     }
 
     fn handle_page(&mut self, event: Event) -> Response {
+        if let Some(open) = &mut self.page
+            && open.report.is_none()
+        {
+            match event {
+                Event::Key(Key::Find) => {
+                    open.finding = true;
+                    return self.finish_editing().max(Response::Redraw);
+                }
+                Event::Key(Key::Escape) if open.finding || !open.query.is_empty() => {
+                    open.finding = false;
+                    open.query.clear();
+                    open.scroll = 0.;
+                    return Response::Redraw;
+                }
+                Event::Key(Key::Enter) if !open.query.trim().is_empty() => {
+                    let Some(action) = self.page().and_then(|p| p.first_result()) else {
+                        return Response::Nothing;
+                    };
+                    return self.act(action);
+                }
+                Event::Text(_) | Event::Key(Key::Space | Key::Backspace)
+                    if open.editing.is_none() && (open.finding || matches!(event, Event::Text(_))) =>
+                {
+                    open.finding = true;
+                    open.listing_languages = false;
+                    open.scroll = 0.;
+                    match event {
+                        Event::Key(Key::Backspace) => {
+                            open.query.pop();
+                        }
+                        Event::Key(Key::Space) if open.query.len() < 256 => open.query.push(' '),
+                        Event::Text(c) if !c.is_control() && open.query.len() < 256 => open.query.push(c),
+                        _ => {}
+                    }
+                    return Response::Redraw;
+                }
+                _ => {}
+            }
+        }
+        if matches!(event, Event::Key(Key::Space))
+            && self.page.as_ref().is_some_and(|open| open.report == Some(Action::Processes))
+        {
+            return self.act(Action::PauseProcesses);
+        }
         if let Some(open) = &mut self.page
             && open.report == Some(Action::Fleet)
             && open.monitors.input(event)
@@ -1834,6 +1932,19 @@ impl App {
 
     fn click_page(&mut self, at: (f32, f32)) -> Response {
         let layout = self.layout();
+        let field = layout.settings_search(self.button_width(self.texts().done));
+        if let Some(open) = &mut self.page
+            && open.report.is_none()
+        {
+            open.finding = field.contains(at);
+            if open.finding {
+                if at.0 >= field.right() - field.h && !open.query.is_empty() {
+                    open.scroll = 0.;
+                    open.query.clear();
+                }
+                return self.finish_editing().max(Response::Redraw);
+            }
+        }
         let scroll = self.page.as_ref().map_or_default(|open| open.scroll);
         if self.small_options() && at.1 < layout.page().y {
             if small::confirm().contains(at) {
@@ -1909,6 +2020,7 @@ impl App {
     fn refresh_network(&mut self) {
         if !self.is_remote() && !self.settings.privacy && !matches!(self.network, IpCheck::Waiting(_)) {
             let read = self.host.network;
+            self.network_watch.sampled();
             self.network = IpCheck::start(self.host.now, move || Some(read()));
         }
     }
@@ -1916,6 +2028,8 @@ impl App {
     fn apply_action(&mut self, action: Action) -> Response {
         if let Action::Jump(y) = action {
             if let Some(open) = &mut self.page {
+                open.query.clear();
+                open.finding = false;
                 open.scroll = y;
                 self.scroll_page(0.);
             }
@@ -1926,9 +2040,13 @@ impl App {
             Action::Jump(_) => unreachable!(),
             Action::Fleet
             | Action::FleetConnect
+            | Action::FleetSave
+            | Action::FleetUse(_)
+            | Action::FleetForget(_)
             | Action::FleetDisconnect(_)
             | Action::Workloads
             | Action::WorkloadsStart(_) => return self.monitor_action(action),
+            Action::Processes | Action::PauseProcesses => return self.process_action(action),
             Action::SmallOptions => {
                 let mut open = OpenPage {
                     report: Some(action),
@@ -1975,6 +2093,21 @@ impl App {
             {
                 return Response::Nothing;
             }
+            Action::TestSpeed | Action::CancelSpeed => {
+                let Some(open) = &mut self.page else { return Response::Nothing };
+                if self.host.remote.is_some() || settings.privacy || open.report != Some(Action::PublicIp) {
+                    return Response::Nothing;
+                }
+                if action == Action::CancelSpeed {
+                    open.speed_test = None;
+                } else if open.speed_test.is_none() {
+                    open.speed_test = speed::Worker::start(&self.host);
+                    if open.speed_test.is_none() {
+                        self.speeds.record(Speed::default(), (self.host.now)());
+                    }
+                }
+                return Response::Redraw;
+            }
             Action::TestConnection => {
                 if !matches!(self.diagnostics, IpCheck::Waiting(_)) {
                     self.refresh_network();
@@ -1989,15 +2122,7 @@ impl App {
                 {
                     open.scroll = 0.;
                     self.refresh_network();
-                    let lookup = self.host.public_ip;
-                    // Missing IPv6 or a transient lookup failure is not an address change.
-                    for (previous, result) in self.previous_public.iter_mut().zip(&self.ip) {
-                        if let IpCheck::Finished(Some(info), _) = result {
-                            *previous = Some(info.public);
-                        }
-                    }
-                    self.ip = [Family::V4, Family::V6]
-                        .map(|family| IpCheck::start(self.host.now, move || lookup(family)));
+                    self.lookup_ip();
                 }
                 return Response::Redraw;
             }
@@ -2015,11 +2140,35 @@ impl App {
                 }
                 return Response::Redraw;
             }
-            Action::Privacy(on) => settings.privacy = on,
-            Action::KeepEvents(on) => settings.keep_events = on && self.host.remote.is_none(),
+            Action::Privacy(on) => {
+                settings.privacy = on;
+                self.network_watch = network_watch::Watch::default();
+                self.network = IpCheck::Idle;
+                self.ip = [IpCheck::Idle, IpCheck::Idle];
+                self.previous_public = [None; 2];
+                self.diagnostics = IpCheck::Idle;
+            }
+            Action::AutoIp(on) if self.host.remote.is_none() => {
+                settings.check_ip_on_change = on;
+                self.network_watch.restart();
+            }
+            Action::AutoIp(_) => return Response::Nothing,
+            Action::KeepEvents(on) => {
+                settings.keep_events = on && self.host.remote.is_none();
+                if !on && let Some(open) = &mut self.page {
+                    open.timeline = timeline::Filter::default();
+                }
+            }
+            Action::EventType(_) | Action::EventPeriod(_) | Action::EventApp(_) => {
+                return self.timeline_action(action);
+            }
             Action::ClearEvents => {
                 self.events.clear();
                 self.alerts.clear();
+                if let Some(open) = &mut self.page {
+                    open.timeline = timeline::Filter::default();
+                    open.scroll = 0.;
+                }
                 return Response::Redraw;
             }
             Action::HistoryDays(days) => settings.history_days = days,
@@ -2031,6 +2180,8 @@ impl App {
             | Action::HistoryUploads(_)
             | Action::HistoryPage(_)
             | Action::HistoryCsv
+            | Action::SaveHistoryCsv
+            | Action::SaveHistoryJson
             | Action::HistoryJson => return self.history_action(action),
             Action::Behavior(on) => settings.alerts.behavior = on,
             Action::ActiveOnly(on) => settings.active_only = on,
@@ -2065,6 +2216,7 @@ impl App {
             Action::ResetTotals => {
                 self.leave_range();
                 self.live.reset();
+                self.events.forget_samples();
                 self.frozen = None;
                 self.selected = None;
                 return Response::Redraw;
@@ -2085,6 +2237,15 @@ impl App {
             Action::KeepRunning(on) => settings.keep_running = on,
             Action::MenuBarSpeeds(on) => settings.menu_bar_speeds = on,
             Action::MenuBarChart(on) => settings.menu_bar_chart = on,
+            Action::PanelTraffic(on) => settings.panel_traffic = on,
+            Action::PanelQuality(on) => settings.panel_quality = on,
+            Action::PanelToday(on) => settings.panel_today = on,
+            Action::PanelApps(on) => settings.panel_apps = on,
+            Action::PanelIp(on) => settings.panel_ip = on,
+            Action::SmallProfile(profile) => {
+                settings.select_profile(profile);
+                self.small_scroll = 0.;
+            }
             Action::SmallSnap(on) => settings.small_snap = on,
             Action::SmallHover(on) => settings.small_hover = on,
             Action::SmallOpacity(value) => settings.small_opacity = value,
@@ -2104,6 +2265,13 @@ impl App {
                 }
             }
             Action::AlertNewApps(on) => settings.alerts.new_apps = on,
+            Action::QuietCalls(on) => settings.alerts.quiet_calls = on,
+            Action::QuietNights(on) => settings.alerts.quiet_nights = on,
+            Action::Unmute(index) => {
+                if let Some(name) = settings.alerts.muted.keys().nth(index).cloned() {
+                    settings.alerts.muted.remove(&name);
+                }
+            }
             Action::AlertLongUploads(on) => settings.alerts.long_uploads = on,
             Action::AlertHeavyUse(bytes) => settings.alerts.heavy_use = bytes,
             Action::RemoveAppLimit(index) => {
@@ -2188,9 +2356,23 @@ impl App {
 
     /// An app and its speed, for a menu.
     pub fn app_line(&self, name: &str) -> String {
-        let speeds = rows::speeds(&self.live, |app| app.series.rate);
-        let speed = speeds.iter().find(|(_, app, _)| *app == name).map_or(0.0, |(speed, ..)| *speed);
+        // The menu already chose the names. Sum just this program's launchers
+        // without allocating and sorting another ranking for each line.
+        let mut rate = crate::model::Rate::default();
+        for (id, app) in &self.live.apps {
+            if id.name == name {
+                rate += app.series.rate;
+            }
+        }
+        let total = rate.rx + rate.tx;
+        let speed = if total >= 1. { total } else { 0. };
         format!("{name}   {}", self.units().rate(speed))
+    }
+
+    /// Release the window's large backing buffer while only the menu bar remains.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn release_window_frame(&mut self) {
+        self.canvas = self.canvas.sibling();
     }
 
     /// The logo, `size` pixels wide and high.
@@ -2212,7 +2394,7 @@ impl App {
         let units = Format { bits: self.settings.bits, ..crate::units::PLAIN };
         let samples = self.settings.menu_bar_chart.then(|| self.live.overall.recent(60., 24));
         icon::status(
-            &mut self.canvas,
+            &mut self.status_canvas,
             Status { rate, warning: warning.as_deref(), samples: samples.as_deref() },
             &units,
             scale,
@@ -2244,11 +2426,15 @@ impl App {
             self.copy_result = None;
         }
         let feedback = (self.save_error, self.copy_result.map(|(_, success)| success));
-        for check in &mut self.ip {
-            check.poll(self.host.now);
-        }
-        self.network.poll(self.host.now);
+        self.poll_network(false);
         self.diagnostics.poll(self.host.now);
+        if let Some(open) = &mut self.page {
+            if self.settings.privacy || self.host.remote.is_some() {
+                open.speed_test = None;
+            } else {
+                self.speeds.poll(&mut open.speed_test, self.host.now);
+            }
+        }
         let size = (width as f32 / scale, height as f32 / scale);
         // Larger text needs a larger window; everything has to stay reachable.
         let room = (size.0 / MIN_SIZE.0).min(size.1 / MIN_SIZE.1);
@@ -2312,7 +2498,7 @@ impl App {
             && open.report == Some(Action::SmallOptions)
         {
             frame.small_options_bar(&self.settings, open);
-            frame.page(page, open.scroll);
+            frame.page(page, open.scroll, false);
             frame.small_grip(size.1, self.small_drag.is_some());
             frame.feedback(feedback);
             self.links.clear();
@@ -2333,10 +2519,16 @@ impl App {
                 Some(Action::PublicIp) => texts.my_ip,
                 Some(Action::Fleet) => texts.fleet,
                 Some(Action::Workloads) => texts.workloads,
+                Some(Action::Processes) => texts.processes,
                 _ => texts.settings,
             };
-            frame.page_toolbar(title, texts.done);
-            frame.page(page, open.scroll);
+            let field = open.report.is_none().then_some(Field {
+                text: &open.query,
+                hint: texts.search_settings,
+                active: open.finding,
+            });
+            frame.page_toolbar(title, texts.done, field);
+            frame.page(page, open.scroll, !open.query.trim().is_empty());
             if let Some(action) = open.confirm {
                 frame.confirmation(action, self.settings.history_days);
             } else if !self.about {
@@ -2364,6 +2556,10 @@ impl App {
             View::Ports => frame.port_counts(&model.ports),
         }
         frame.chart(series, paused);
+        let over_marker = self.frozen.is_none()
+            && self.selected.is_none()
+            && self.view != View::Ports
+            && frame.timeline_markers(&self.events, self.live.measured);
         if let Some((id, app)) = &selected {
             let text = frame.mask_query(&self.connection_query);
             let rows = found_connections(app, &search, sort);
@@ -2479,11 +2675,14 @@ impl App {
             let help = doubt.map_or(help.to_owned(), |origin| notes::origin_text(&origin, texts));
             frame.footer(self.notice, &count(texts, counted, shown, all), &help, None);
         }
-        frame.chart_tooltip(series, selected.is_none().then_some(model), self.drag);
+        if !over_marker {
+            frame.chart_tooltip(series, selected.is_none().then_some(model), self.drag);
+        }
         if self.view == View::Traffic && selected.is_none() {
             frame.coverage(model);
         }
-        if let Some(alert) = self.alerts.last() {
+        if let Some(card) = self.alerts.last() {
+            let alert = &card.alert;
             let origin = if matches!(alert.kind, Kind::NewApp) {
                 origins.get(&alert.path).filter(|_| {
                     crate::collect::program_name(&alert.path).as_deref() == Some(alert.app.as_str())
@@ -2491,7 +2690,7 @@ impl App {
             } else {
                 None
             };
-            frame.alert(alert, origin);
+            frame.alert(card, origin);
         }
         if self.drag.is_none() {
             frame.button_names(has_search, &self.open);
@@ -2777,6 +2976,7 @@ mod tests {
     #[test]
     fn menus_stay_inside_the_window_in_every_language() {
         let mut app = app(&["a"]);
+        app.settings.alerts.new_apps = true;
         for language in Language::ALL {
             app.language = language;
             for (width, height) in [(560, 460), (1100, 700)] {
@@ -2789,6 +2989,8 @@ mod tests {
                     let area = menu.area_of(language.texts().copy_name);
                     assert!(area.x > 0.0 && area.right() < width as f32, "{language:?}");
                     assert!(area.y > 0.0 && area.bottom() < height as f32, "{language:?}");
+                    let last = menu.area_of(language.texts().mute_indefinitely);
+                    assert!(last.bottom() < height as f32, "{language:?}");
                 }
             }
         }
@@ -3263,6 +3465,37 @@ mod tests {
     }
 
     #[test]
+    fn menu_speed_threshold_is_applied_after_combining_launchers() {
+        let mut app = app(&[]);
+        started_by(&mut app, &["Terminal", "Editor"]);
+        for program in app.live.apps.values_mut() {
+            program.series.rate = crate::model::Rate { rx: 0.25, tx: 0.25 };
+        }
+        assert_eq!(app.busiest(5), ["git"]);
+        assert_eq!(app.app_line("git"), "git   1 B/s");
+        for program in app.live.apps.values_mut() {
+            program.series.rate.tx = 0.;
+        }
+        assert!(app.busiest(5).is_empty());
+        assert_eq!(app.app_line("git"), "git   0 B/s");
+    }
+
+    #[test]
+    fn menu_bar_drawing_preserves_the_window_frame() {
+        let mut app = app(&["mail"]);
+        let frame = app.render(560, 460, 1., false).to_owned();
+        let first = app.status_image(2.);
+        assert!(app.canvas.pixels == frame);
+        #[cfg(target_os = "macos")]
+        {
+            app.release_window_frame();
+            assert_eq!(app.canvas.pixels.capacity(), 0);
+        }
+        assert!(app.status_image(2.).pixels == first.pixels);
+        assert!(app.render(560, 460, 1., false) == frame.as_slice());
+    }
+
+    #[test]
     fn menus_list_the_busiest_apps() {
         let app = app(&["small", "large"]);
         assert_eq!(app.busiest(1), ["large"]);
@@ -3436,6 +3669,89 @@ mod tests {
     }
 
     #[test]
+    fn settings_search_uses_localized_labels_and_keeps_report_shortcuts_separate() {
+        let mut app = app_on(Host { languages: vec!["tr".into()], ..Host::default() }, &[]);
+        app.show_settings();
+        app.render(560, 460, 1., true);
+        let field = app.layout().settings_search(app.button_width(app.texts().done));
+        assert!(!app.is_title_bar(center(field)));
+        click(&mut app, field);
+        for c in "ag degistiginde".chars() {
+            app.handle(Event::Text(c));
+        }
+        assert!(matches!(app.page().unwrap().first_result(), Some(Action::Jump(_))));
+        key(&mut app, Key::Enter);
+        assert!(app.page.as_ref().unwrap().query.is_empty());
+        assert!(!app.settings.check_ip_on_change);
+        key(&mut app, Key::Find);
+        for c in "qzxyz".chars() {
+            app.handle(Event::Text(c));
+        }
+        assert!(app.page().unwrap().first_result().is_none());
+        key(&mut app, Key::Enter);
+        assert_eq!(app.page.as_ref().unwrap().query, "qzxyz");
+        key(&mut app, Key::Escape);
+        assert!(app.page.as_ref().unwrap().query.is_empty());
+        assert!(app.page().unwrap().area_of(Action::AutoIp(true)).is_some());
+        key(&mut app, Key::Escape);
+        assert!(app.page.is_none());
+    }
+
+    #[test]
+    fn only_opted_in_route_changes_request_an_ip_and_events_never_identify_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let mut app = app_on(
+            Host {
+                public_ip: |family| {
+                    CALLS.fetch_add(1, Ordering::Relaxed);
+                    (family == Family::V4)
+                        .then_some(IpInfo { public: [192, 0, 2, 2].into(), local: [10, 0, 0, 1].into() })
+                },
+                ..Host::default()
+            },
+            &[],
+        );
+        let snapshot = |app: &mut App, interface: &str| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send((
+                Some(Network { interface: Some(interface.to_owned()), ..Network::default() }),
+                Moment::default(),
+            ))
+            .unwrap();
+            app.network = IpCheck::Waiting(rx);
+            app.poll_network(false);
+        };
+        let info = IpInfo { public: [192, 0, 2, 1].into(), local: [10, 0, 0, 1].into() };
+        app.ip[0] = IpCheck::Finished(Some(info), Moment::default());
+        snapshot(&mut app, "en0");
+        assert!(!app.ip_is_stale());
+        snapshot(&mut app, "en1");
+        assert!(app.ip_is_stale());
+        assert!(!app.settings.check_ip_on_change);
+        app.act(Action::AutoIp(true));
+        snapshot(&mut app, "en1");
+        snapshot(&mut app, "en1");
+        assert!(matches!(app.ip[0], IpCheck::Finished(Some(_), _)));
+        snapshot(&mut app, "utun1");
+        for _ in 0..100 {
+            app.poll_network(false);
+            if !app.ip.iter().any(|s| matches!(s, IpCheck::Waiting(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(app.events.rows.iter().filter(|e| e.message == app.texts().ip_changed).count(), 1);
+        assert!(!app.ip_is_stale());
+        app.act(Action::Privacy(true));
+        snapshot(&mut app, "en2");
+        assert!(app.ip_is_stale());
+        assert!(matches!(app.ip[0], IpCheck::Idle));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
     fn ip_refresh_compares_successful_checks_of_the_same_family() {
         let mut app = app(&[]);
         app.act(Action::PublicIp);
@@ -3453,6 +3769,45 @@ mod tests {
         assert!(app.page().unwrap().shows_change());
         app.settings.privacy = true;
         assert!(!app.page().unwrap().shows_change());
+    }
+
+    #[test]
+    fn speed_test_is_local_explicit_single_and_cancellable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STARTS: AtomicUsize = AtomicUsize::new(0);
+        static STOPS: AtomicUsize = AtomicUsize::new(0);
+        let host = Host {
+            test_speed: |cancel| {
+                STARTS.fetch_add(1, Ordering::Relaxed);
+                while !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                STOPS.fetch_add(1, Ordering::Relaxed);
+                Speed::default()
+            },
+            ..Host::default()
+        };
+        let mut remote = app_on(host.clone().watching("other", false), &[]);
+        assert_eq!(remote.act(Action::TestSpeed), Response::Nothing);
+        let mut app = app_on(host, &[]);
+        assert_eq!(app.act(Action::TestSpeed), Response::Nothing);
+        app.act(Action::PublicIp);
+        app.settings.privacy = true;
+        assert!(app.page().unwrap().area_of(Action::TestSpeed).is_none());
+        assert_eq!(app.act(Action::TestSpeed), Response::Nothing);
+        app.settings.privacy = false;
+        assert!(app.page.as_ref().unwrap().speed_test.is_none());
+        press(&mut app, Action::TestSpeed);
+        app.act(Action::TestSpeed);
+        assert!(app.page().unwrap().area_of(Action::TestSpeed).is_none());
+        press(&mut app, Action::CancelSpeed);
+        assert_eq!(STOPS.load(Ordering::Relaxed), 1);
+        app.act(Action::TestSpeed);
+        key(&mut app, Key::Escape);
+        assert_eq!(STARTS.load(Ordering::Relaxed), 2);
+        assert_eq!(STOPS.load(Ordering::Relaxed), 2);
+        assert!(app.speeds.latest.is_none());
+        assert!(matches!(app.ip, [IpCheck::Idle, IpCheck::Idle]));
     }
 
     #[test]
@@ -3532,9 +3887,15 @@ mod tests {
         let hour = Action::HistoryHour(now.date, now.seconds / 3600);
         press(&mut app, hour);
         assert!(app.page().unwrap().area_of(Action::HistoryCsv).is_none());
+        assert_eq!(app.act(Action::SaveHistoryJson), Response::Nothing);
         press(&mut app, Action::HistoryBack);
         assert_eq!(press(&mut app, Action::HistoryCsv), Response::Copy);
         assert_eq!(app.subject(), app.history.summary(30, now).csv());
+        let Response::SaveHistory("bytewatch.csv", cancel) = press(&mut app, Action::SaveHistoryCsv) else {
+            panic!("expected CSV dialog")
+        };
+        assert_eq!(app.act(Action::SaveHistoryCsv), Response::Nothing);
+        app.history_destination(cancel, Ok(None));
         press(&mut app, hour);
         press(&mut app, Action::HistoryUploads(true));
         press(&mut app, Action::HistoryApp(0));
@@ -3544,7 +3905,24 @@ mod tests {
         assert!(!app.subject().contains(r#""name":"download""#));
         assert!(app.subject().contains(r#""days":1"#));
         assert!(app.selected.is_none());
+        let expected = app.subject().to_owned();
+        let path = std::env::temp_dir().join(format!("bytewatch-ui-export-{}.json", std::process::id()));
+        let Response::SaveHistory("bytewatch.json", save) = press(&mut app, Action::SaveHistoryJson) else {
+            panic!("expected JSON dialog")
+        };
+        app.history_destination(cancel, Ok(Some(path.clone())));
+        assert!(!path.exists());
+        app.history.record(&reading, now);
+        app.refresh_history(now);
+        app.history_destination(save, Ok(Some(path.clone())));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        std::fs::remove_file(&path).unwrap();
+        let Response::SaveHistory(_, stale) = press(&mut app, Action::SaveHistoryJson) else {
+            panic!("expected another dialog")
+        };
         press(&mut app, Action::HistoryAll);
+        app.history_destination(stale, Ok(Some(path.clone())));
+        assert!(!path.exists());
         assert!(app.page().unwrap().area_of(Action::HistoryApp(1)).is_some());
         assert_eq!(app.settings.history_days, 30);
     }
@@ -3652,23 +4030,23 @@ mod tests {
         let path = std::env::temp_dir().join(format!("bytewatch-restore-events-{}", std::process::id()));
         let host = Host { folder: Folder(Some(path.clone())), ..Host::default() };
         let mut local = app_on(host.clone(), &[]);
-        local.remember(Moment::default(), "session".into());
+        local.remember_network(Moment::default(), "session");
         local.act(Action::KeepEvents(true));
         local.act(Action::Privacy(true));
         local.act(Action::Bits(true));
-        local.remember(Moment::default(), "saved".into());
+        local.remember_network(Moment::default(), "saved");
         local.show_settings();
         press(&mut local, Action::RestoreDefaults);
         prompts::accept(&mut local);
         assert!(!local.settings.bits);
         assert!(local.settings.keep_events && local.settings.privacy);
         assert_eq!(local.events.rows.len(), 2);
-        assert_eq!(local.events.rows[1].1, "session");
+        assert_eq!(local.events.rows[1].message, "session");
 
         let again = app_on(host, &[]);
         assert!(again.settings.keep_events && again.settings.privacy);
         assert_eq!(again.events.rows.len(), 1);
-        assert_eq!(again.events.rows[0].1, "saved");
+        assert_eq!(again.events.rows[0].message, "saved");
         std::fs::remove_dir_all(path).unwrap();
     }
 
@@ -3680,18 +4058,130 @@ mod tests {
         assert!(!local.settings.keep_events && !local.settings.privacy);
         local.show_settings();
         press(&mut local, Action::KeepEvents(true));
-        local.remember(Moment::default(), "local".into());
+        local.remember_network(Moment::default(), "local");
         let mut remote = app_on(host.clone().watching("server", false), &[]);
         assert!(!remote.settings.keep_events && remote.events.rows.is_empty());
-        remote.remember(Moment::default(), "remote".into());
+        remote.remember_network(Moment::default(), "remote");
         remote.events.clear();
         let mut again = app_on(host, &[]);
         assert_eq!(again.events.rows.len(), 1);
-        assert_eq!(again.events.rows[0].1, "local");
+        assert_eq!(again.events.rows[0].message, "local");
         again.apply_action(Action::KeepEvents(false));
         assert!(again.events.rows.is_empty());
         assert!(!path.join("events.txt").exists());
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn muting_from_the_app_menu_keeps_the_timeline_and_usage() {
+        let mut app = app(&["Mail"]);
+        app.settings.alerts.app_limits.insert("Mail".into(), 1);
+        let row = app.layout().row(0, ROW, 0.);
+        let choices = right_click(&mut app, row);
+        assert!(choices.contains(&ENGLISH.mute_hour) && choices.contains(&ENGLISH.mute_today));
+        assert_eq!(choose(&mut app, ENGLISH.mute_indefinitely), Response::SettingsChanged);
+        assert_eq!(app.settings.alerts.muted["Mail"], i64::MAX);
+        assert!(measure(&mut app, "Mail", 100).is_empty());
+        assert!(app.alerts.is_empty());
+        assert!(app.watcher.used_today("Mail") >= 100);
+        assert!(app.events.rows.iter().any(|row| row.message.contains("Mail")));
+        assert!(right_click(&mut app, row).contains(&ENGLISH.unmute));
+        choose(&mut app, ENGLISH.unmute);
+        assert!(app.settings.alerts.muted.is_empty());
+        right_click(&mut app, row);
+        choose(&mut app, ENGLISH.mute_hour);
+        assert_eq!(app.settings.alerts.muted["Mail"], 3600);
+        app.show_settings();
+        press(&mut app, Action::Unmute(0));
+        assert!(app.settings.alerts.muted.is_empty());
+    }
+
+    #[test]
+    fn quiet_times_and_expiration_apply_at_delivery() {
+        let mut app = app(&["Mail"]);
+        app.settings.alerts.quiet_nights = true;
+        app.settings.alerts.quiet_calls = true;
+        app.settings.alerts.muted.insert("Mail".into(), 8 * 3600);
+        let deliver = |app: &mut App, hour: u32| {
+            let at = Moment { seconds: hour * 3600, ..Moment::default() };
+            let mut messages = vec!["quota".to_owned(), "Mail".to_owned()];
+            let alert = Alert { app: "Mail".into(), path: String::new(), kind: Kind::NewApp };
+            app.deliver_alerts(at, vec![alert], &mut messages);
+            messages
+        };
+        assert!(deliver(&mut app, 6).is_empty());
+        assert_eq!(deliver(&mut app, 7), ["quota"]);
+        assert_eq!(deliver(&mut app, 8).len(), 2);
+        assert!(app.settings.alerts.muted.is_empty());
+        assert_eq!(deliver(&mut app, 21).len(), 2);
+        assert!(deliver(&mut app, 22).is_empty());
+        let calls = [(AppId::from("Teams"), Traffic { rx: 100_000, tx: 100_000 })].into();
+        app.live.calls.update(&calls, 10.0);
+        assert!(deliver(&mut app, 12).is_empty());
+        app.settings.alerts.quiet_calls = false;
+        assert_eq!(deliver(&mut app, 12).len(), 2);
+    }
+
+    #[test]
+    fn one_card_per_app_and_kind_within_one_minute() {
+        let mut app = app(&[]);
+        let port =
+            |name: &str, number| Alert { app: name.into(), path: String::new(), kind: Kind::NewPort(number) };
+        let alerts = vec![
+            port("Mail", 80),
+            port("Mail", 443),
+            port("Sync", 80),
+            Alert { app: "Mail".into(), path: String::new(), kind: Kind::NewApp },
+        ];
+        let mut messages = vec![String::new(); alerts.len()];
+        app.deliver_alerts(Moment::default(), alerts, &mut messages);
+        assert_eq!(messages.len(), 3);
+        assert!(messages[0].starts_with("×2") && messages[0].contains("443"));
+        for (seconds, count) in [(59, 0), (60, 1)] {
+            let mut messages = vec![String::new()];
+            app.deliver_alerts(
+                Moment { seconds, ..Moment::default() },
+                vec![port("Mail", 8080)],
+                &mut messages,
+            );
+            assert_eq!(messages.len(), count);
+        }
+        assert_eq!(app.alerts.len(), 4);
+    }
+
+    #[test]
+    fn timeline_clusters_measured_events_and_opens_only_visible_live_apps() {
+        let mut app = app(&["a"]);
+        app.settings.alerts.app_limits.insert("a".into(), 1);
+        let mut tunnel = usage("a", 100, 0);
+        tunnel.route = Some(Route::Vpn);
+        let reading = Reading { apps: vec![tunnel], metered: true, ..Reading::default() };
+        for _ in 0..2 {
+            app.update(Update { reading: reading.clone(), seconds: 1., notice: None });
+        }
+        assert_eq!(app.events.rows.len(), 3); // One metered switch, first VPN use and the alert.
+        let newest = app.events.rows[0].id;
+        let oldest = app.events.rows[2].id;
+        app.remember_network(Moment::default(), "outside the sample");
+        let dot = link(&mut app, &Link::Timeline(oldest, newest));
+        click(&mut app, dot);
+        assert_eq!(app.page.as_ref().unwrap().timeline.period, timeline::Period::Marker(oldest, newest));
+        let inspect = Action::EventApp(newest);
+        assert!(app.page().unwrap().area_of(inspect).is_some());
+        press(&mut app, Action::EventType(Some(events::Category::Network)));
+        assert!(app.page().unwrap().area_of(inspect).is_none());
+        press(&mut app, Action::EventType(None));
+        press(&mut app, Action::EventPeriod(timeline::Period::All));
+        app.settings.privacy = true;
+        assert!(app.page().unwrap().area_of(inspect).is_none());
+        assert_eq!(app.act(inspect), Response::Nothing);
+        app.settings.privacy = false;
+        press(&mut app, inspect);
+        assert_eq!(app.selected, Some("a".into()));
+        assert!(app.page.is_none());
+        app.apply_action(Action::ResetTotals);
+        app.render(860, 640, 1., true);
+        assert!(!app.links.iter().any(|(_, link)| matches!(link, Link::Timeline(..))));
     }
 
     #[test]
@@ -4214,6 +4704,28 @@ mod tests {
         assert!(app.page.is_none() && app.is_small());
         assert_eq!(app.small_size(), (290., 110.));
         assert_eq!(Settings::read(&app.settings.write()).small_rows, 1);
+    }
+
+    #[test]
+    fn small_profile_choice_restores_each_list_and_remote_fallback_excludes_local_names() {
+        use crate::settings::Profile;
+        let path = std::env::temp_dir().join(format!("bytewatch-profiles-{}", std::process::id()));
+        let folder = Folder(Some(path.clone()));
+        let mut app = app_on(Host { folder: folder.clone(), ..Host::default() }, &["browser"]);
+        app.settings.small_apps = vec!["home-only".into()];
+        app.settings.fleet_favorites.push("local-only".into());
+        app.show_settings();
+        assert_eq!(press(&mut app, Action::SmallProfile(Profile::Work)), Response::SettingsChanged);
+        assert!(app.settings.small_apps.is_empty());
+        app.settings.small_apps.push("work-only".into());
+        assert_eq!(press(&mut app, Action::SmallProfile(Profile::Home)), Response::SettingsChanged);
+        assert_eq!(app.settings.small_apps, ["home-only"]);
+        let mut remote = app_on(Host { folder, remote: Some("host".into()), ..Host::default() }, &[]);
+        assert!(remote.settings.fleet_favorites.is_empty());
+        assert!(remote.settings.small_apps.is_empty());
+        remote.settings.select_profile(Profile::Work);
+        assert!(remote.settings.small_apps.is_empty());
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

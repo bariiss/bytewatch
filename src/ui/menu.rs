@@ -5,6 +5,7 @@ use super::view::Frame;
 use crate::gfx::{Align, Canvas, Rect};
 
 pub enum Command {
+    Mute(String, super::notifications::Mute),
     Pin(String),
     View(super::View),
     Action(super::page::Action),
@@ -72,7 +73,6 @@ impl Menu {
         self.chosen.map(|index| self.items.swap_remove(index).command)
     }
 
-    #[cfg(test)]
     pub fn names(&self) -> Vec<&'static str> {
         self.items.iter().map(|item| item.name).collect()
     }

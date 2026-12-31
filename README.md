@@ -57,7 +57,8 @@
 Bytewatch only counts bytes. It does not read, store or send what your apps
 transfer. Countries and networks come from a database inside the app.
 [Site name lookups](#site-names) and GitHub checks for [new versions](#new-versions)
-start off. [My IP](#my-ip) contacts ipify.org only when you request a check.
+start off. [My IP](#my-ip) contacts ipify.org on request or if you explicitly
+enable refresh on network changes. The optional speed test contacts Cloudflare.
 Its separate connection test resolves example.com and pings the local IPv4 gateway.
 A window about
 [another computer](#another-computer) uses the SSH connection that you ask for. An
@@ -154,18 +155,22 @@ last minute, newest on the right. A five-second measurement marks only
 the second it arrived. The macOS menu bar also shows the last minute next
 to the speeds, with upload above download.
 
-Open **Settings → Events** for the latest 200 alerts and changes in
+Open **Settings → Timeline** for the latest 200 alerts and changes in
 measurement status in this window, including dismissed notifications.
-The log stays in memory by default. Under **Alerts** you can save up to
+Filter by day or type, or click a dot on the live traffic chart to see
+what happened there. App links require a live app in the current session.
+The log stays in memory by default. Under **Timeline** you can save up to
 200 new local events between sessions. These messages may include app names.
 Clearing the log also dismisses pending alerts. Turning off event storage
-clears the log after confirmation.
+clears the log after confirmation. This version can read older logs.
+After it saves categories, version 0.12 can no longer read that file.
 
 Under **Settings → History**, choose 1, 7 or 30 days to start keeping
 usage summaries locally. The report shows hourly activity for each day
 and totals per app. From an app's detail view, use Cmd+K or Ctrl+K and
 choose History for that program. Select an hour to see its apps, sort by
-upload or copy CSV and JSON to the clipboard. Comparisons appear when
+upload, save a new file or copy CSV and JSON to the clipboard. Comparisons
+cover the same hours in each period and appear when
 there is enough recorded history. See [storage and export](docs/history.md).
 
 ### My IP
@@ -184,7 +189,12 @@ IPv6, the service is unreachable or `curl` is unavailable.
 
 Use **Refresh** after switching networks. Each address is compared with its
 last successful check in this window. A change appears beside that protocol.
-There are no background IP requests. Results and check times stay in
+**Refresh IP on network change** is off by default. When enabled, Bytewatch
+checks the local route about once a minute and contacts ipify.org if the
+interface or IPv4 gateway changes. It skips the first observation and
+doesn't make requests in privacy mode or in remote windows. Changing VPN
+servers without a route change may require a manual refresh. The timeline
+records a change without either address. Results and check times stay in
 memory for this window, including when you leave the page. They are
 never written to usage history. The network section lists the default
 interface, gateway, DNS servers and Wi-Fi signal when available.
@@ -193,6 +203,12 @@ interface, gateway, DNS servers and Wi-Fi signal when available.
 sends three pings to the default IPv4 gateway. A cached DNS result can be
 fast. The latency and loss readings describe the path to the gateway only.
 A gateway may ignore pings even while internet access works.
+
+The separate **Speed test** contacts speed.cloudflare.com only on request.
+It downloads 4 MB and uploads 1 MB of zeros. Allow up to 5.1 MB plus protocol
+overhead, including latency probes. The result describes this short transfer
+to Cloudflare. Loaded latency is shown only when probes overlap the transfer.
+You can cancel the test, or close the report to stop it.
 
 ### In the terminal
 
@@ -263,6 +279,10 @@ other, and shows no latency for them. The traffic of Podman without root belongs
 in a virtual machine, whose traffic belongs to the program that runs it.
 
 ### Small window
+
+Choose Home, Work, VPN or Hotspot under the small window settings. Home
+keeps your existing choices. Each profile remembers the row count, apps,
+order and split rates. Profiles switch manually.
 
 <img src="docs/small.png" alt="The small window: speed, a chart and the three busiest apps (sample data)" width="290">
 
@@ -384,6 +404,11 @@ programs, so they are missing there.
 
 ### Data limit
 
+The forecast uses live samples from the current period. It needs an hour
+of observations for a daily limit, or 24 hours for other periods. Editing
+the balance or changing which networks count restarts the estimate. Long
+gaps still count toward usage but are excluded from the observed rate.
+
 Turn on **Watch a data limit** in the settings, for example for a mobile
 connection. Enter the limit, the day on which it starts again, and what you have
 used so far. The window then shows how much is used and by which app. At 80% and
@@ -408,6 +433,11 @@ What was used while Bytewatch was closed does not count then, because nobody kno
 which network that was.
 
 ### Alerts
+
+Right-click an app to mute its alerts. Optional quiet hours run from
+22:00 to 07:00 local time. You can also silence alerts during detected
+calls. Repeated messages for the same app and rule share a notification
+for one minute. The timeline keeps the individual events.
 
 All alerts are off until you turn them on in the settings. Bytewatch can tell you
 when
@@ -444,14 +474,22 @@ and daily usage for apps with a limit stay in a local file while alerts need the
 
 ### Settings
 
+Press Cmd+F or Ctrl+F in Settings to search labels and descriptions.
+Enter opens the first match. Escape clears the search.
 Use the sidebar to jump to a section. Report shortcuts stay visible while
 you scroll. Shortening or disabling history asks for confirmation before
 discarding records. If a setting cannot be saved, retry from the warning.
 
 Privacy mode hides addresses and network details on screen and in new
 notifications. It leaves measurement and previously saved data intact.
-With privacy mode off, the commands menu also opens [SSH hosts](docs/fleet.md)
+With privacy mode off, the commands menu also opens the
+[process tree](docs/processes.md), [SSH hosts](docs/fleet.md)
 and, on Linux, [container and Kubernetes traffic](docs/workloads.md).
+
+On macOS, open the menu bar icon for a one-minute traffic graph,
+connection quality and the busiest apps. Choose the sections to display
+in Settings. The IP shortcut copies only recent results. Opening the
+menu does not start an IP lookup. See [performance measurements](docs/performance.md).
 
 ![The settings, with the list of languages open (sample data)](docs/settings.png)
 

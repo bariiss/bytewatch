@@ -3,6 +3,7 @@
 
 mod notifier;
 mod protocol;
+mod save;
 #[cfg(target_env = "gnu")]
 mod text;
 mod tray;
@@ -22,6 +23,7 @@ use tray::{Choice, Line, Look, News, Start, Tray};
 
 enum Input {
     Server(Message),
+    Destination(u64, io::Result<Option<PathBuf>>),
     Disconnected,
     Measured(Update),
     Tray(News),
@@ -382,6 +384,7 @@ impl Window {
             }
             let _ = events.send(Input::Disconnected);
         });
+        let dialogs = sender.clone();
         self.app.source().spawn(move |update| {
             let _ = sender.send(Input::Measured(update));
         });
@@ -390,7 +393,7 @@ impl Window {
             // Handle everything that is waiting before drawing once.
             let mut dirty = false;
             for input in std::iter::once(first).chain(inputs.try_iter()) {
-                match self.handle(input)? {
+                match self.handle(input, &dialogs)? {
                     Next::Wait => {}
                     Next::Redraw => dirty = true,
                     Next::Quit => {
@@ -406,8 +409,12 @@ impl Window {
         Ok(())
     }
 
-    fn handle(&mut self, input: Input) -> io::Result<Next> {
+    fn handle(&mut self, input: Input, dialogs: &Sender<Input>) -> io::Result<Next> {
         let message = match input {
+            Input::Destination(id, path) => {
+                self.app.history_destination(id, path);
+                return Ok(Next::Redraw);
+            }
             Input::Disconnected => return Ok(Next::Quit),
             Input::Measured(update) => {
                 self.app.update(update).into_iter().for_each(|message| self.notifier.show(message));
@@ -558,6 +565,15 @@ impl Window {
             Response::OpenDownload => {
                 open(DOWNLOAD);
                 Next::Wait
+            }
+            Response::SaveHistory(filename, id) => {
+                let sender = dialogs.clone();
+                if let Err(error) = std::thread::Builder::new().spawn(move || {
+                    let _ = sender.send(Input::Destination(id, save::history_path(filename)));
+                }) {
+                    self.app.history_destination(id, Err(error));
+                }
+                Next::Redraw
             }
             Response::Copy => {
                 self.checking_copy = Some(self.x.own_selection(self.window, self.atoms.clipboard)?);

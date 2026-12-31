@@ -152,11 +152,12 @@ impl Frame<'_> {
     }
 
     /// The newest alert, on top of everything until it is closed.
-    pub fn alert(&mut self, alert: &Alert, origin: Option<&Origin>) {
+    pub fn alert(&mut self, card: &super::notifications::Card, origin: Option<&Origin>) {
         const ICON: f32 = 26.0;
         const CLOSE: f32 = 26.0;
         let (t, footer) = (self.theme, self.layout.footer);
-        let mut text = alert_text(alert, self.language, &self.units, self.privacy);
+        let alert = &card.alert;
+        let mut text = card.text(self.language, &self.units, self.privacy);
         if let Some(origin) = origin {
             text.push_str(" · ");
             text.push_str(&origin_text(origin, self.texts));

@@ -2,6 +2,7 @@
 //!
 //! Closing the window leaves the icon in the notification area running.
 
+mod save;
 mod text;
 
 use crate::collect;
@@ -1261,6 +1262,13 @@ fn dispatch(window: Handle, event: Event) {
         Response::RequestAccess => restart_as_administrator(window),
         Response::OpenWebsite => open(window, WEBSITE),
         Response::OpenDownload => open(window, DOWNLOAD),
+        Response::SaveHistory(filename, id) => {
+            let path = save::history_path(window, filename);
+            if let Some(app) = app().as_mut() {
+                app.history_destination(id, path);
+            }
+            redraw(window);
+        }
         Response::Copy | Response::ShowInFolder => {
             let subject = app().as_ref().map_or_default(|app| app.subject().to_owned());
             if response == Response::Copy {

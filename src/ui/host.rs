@@ -77,6 +77,7 @@ pub struct Host {
     pub public_ip: fn(Family) -> Option<IpInfo>,
     pub network: fn() -> Network,
     pub test_connection: fn() -> Diagnostics,
+    pub test_speed: fn(&std::sync::atomic::AtomicBool) -> super::Speed,
     /// What to type for the newest version. Empty when it has to be downloaded.
     pub update_command: &'static str,
     /// Optional fixed Homebrew installer. Only invoked on explicit request.
@@ -97,6 +98,7 @@ impl Host {
             public_ip: nothing.public_ip,
             network: nothing.network,
             test_connection: nothing.test_connection,
+            test_speed: nothing.test_speed,
             open_at_login: nothing.open_at_login,
             has_status_item: false,
             status_item_has_text: false,
@@ -130,6 +132,7 @@ impl Default for Host {
             public_ip: |_| None,
             network: Network::default,
             test_connection: Diagnostics::default,
+            test_speed: |_| super::Speed::default(),
             update_command: "",
             install_update: None,
             remote: None,

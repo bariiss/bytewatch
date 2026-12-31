@@ -194,6 +194,14 @@ impl History {
         self.dirty |= self.hours.len() + self.minutes.len() != before;
     }
 
+    /// Physical interface totals only. A measured zero differs from a missing day.
+    pub fn day_total(&self, date: Date) -> Option<Traffic> {
+        self.hours.range((date, 0)..=(date, 23)).map(|(_, hour)| hour.total).reduce(|mut sum, traffic| {
+            add(&mut sum, traffic);
+            sum
+        })
+    }
+
     pub fn record(&mut self, reading: &Reading, now: Moment) {
         if self.days == 0 {
             return;
@@ -265,27 +273,37 @@ impl History {
         Some(Summary { total: bucket.total, apps, ..Summary::default() })
     }
 
-    /// Adjacent calendar periods ending today. A missing day is not zero usage.
+    /// Compare the same elapsed local hours. Today's partial hour has no
+    /// equivalent in older history because we retain only the last 60 minutes.
     pub(crate) fn compare(&self, app: Option<&str>, days: u8, now: Moment) -> Option<[Traffic; 2]> {
         let span = days.checked_mul(2)?;
-        if days == 0 || span > self.days {
+        if days == 0 || span > self.days || now.seconds < 3600 {
             return None;
         }
+        let midnight = Moment { date: now.date, seconds: 0 }.number();
+        let days = usize::from(days);
         let mut periods = [Traffic::default(); 2];
-        let mut dates = 0;
-        let mut last = None;
-        for (&(date, _), bucket) in self.hours.iter().rev() {
-            if !in_range(date, span, now) {
+        let mut paired = vec![false; days];
+        let mut previous = vec![[None; 24]; days];
+        // The map visits the older period first. Match by calendar age and
+        // hour, so a missing day cannot shift the remaining pairs.
+        for (&(date, hour), bucket) in &self.hours {
+            let age = (midnight - Moment { date, seconds: 0 }.number()).div_euclid(86_400);
+            if !(0..i64::from(span)).contains(&age) {
                 continue;
             }
-            if last != Some(date) {
-                dates += 1;
-                last = Some(date);
+            let age = age as usize;
+            if age >= days {
+                previous[age - days][hour as usize] = Some(bucket);
+            } else if (age != 0 || hour < now.seconds.min(86_399) / 3600)
+                && let Some(older) = previous[age][hour as usize]
+            {
+                add(&mut periods[0], bucket.amount(app));
+                add(&mut periods[1], older.amount(app));
+                paired[age] = true;
             }
-            let older = usize::from(!in_range(date, days, now));
-            add(&mut periods[older], bucket.amount(app));
         }
-        (dates == span).then_some(periods)
+        paired.into_iter().all(|measured| measured).then_some(periods)
     }
 
     fn summarize(&self, app: Option<&str>, days: u8, now: Moment) -> Summary {
@@ -395,6 +413,24 @@ fn read(dir: &Path) -> io::Result<(Series, Series)> {
 
 fn replace(dir: &Path, text: &str) -> io::Result<()> {
     crate::settings::replace_private(dir, FILE, NEW, text)
+}
+
+/// The destination comes from the user's save dialog. Never truncate a file
+/// or follow a final symlink, even when it appeared after the dialog closed.
+pub(crate) fn save_export(path: &Path, text: &str) -> io::Result<()> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected an absolute path"));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
 }
 
 const USAGE: &str = "Usage: bytewatch history [1|7|30] [--csv|--json]";
@@ -601,7 +637,7 @@ mod tests {
 
     #[test]
     fn history_comparisons_require_adjacent_recorded_days() {
-        let now = at("2028-03-01", 90);
+        let now = at("2028-03-01", 150);
         let yesterday = at("2028-02-29", 90);
         let mut history = History::load(&Folder::default(), 30, now);
         for day in 17..=29 {
@@ -609,8 +645,8 @@ mod tests {
         }
         assert_eq!(history.compare(None, 1, now), None);
         assert_eq!(history.compare(None, 7, now), None);
-        history.record(&sample(), now);
-        history.record(&sample(), now);
+        history.record(&sample(), at("2028-03-01", 90));
+        history.record(&sample(), at("2028-03-01", 90));
         let hour = history.hour(yesterday.date, 1, 7, now).unwrap();
         assert_eq!(hour.total, sample().total);
         assert_eq!(hour.apps[0].0, "Browser");
@@ -620,6 +656,41 @@ mod tests {
         assert_eq!(history.compare(Some("Browser"), 7, now).unwrap().map(Traffic::sum), [8 * 24, 7 * 24]);
         history.set_days(7, now);
         assert_eq!(history.compare(None, 7, now), None);
+    }
+
+    #[test]
+    fn only_matching_hours_before_the_current_hour_are_comparable() {
+        let now = at("2028-03-01", 150);
+        let mut history = History::load(&Folder::default(), 7, now);
+        for minute in [0, 120, 180] {
+            history.record(&sample(), at("2028-02-29", minute));
+        }
+        for minute in [90, 120] {
+            history.record(&sample(), at("2028-03-01", minute));
+        }
+        assert_eq!(history.compare(None, 1, now), None);
+        history.record(&sample(), at("2028-03-01", 1));
+        assert_eq!(history.compare(None, 1, at("2028-03-01", 59)), None);
+        assert_eq!(history.compare(None, 1, now).unwrap().map(Traffic::sum), [25, 25]);
+        let later = at("2028-03-01", 180);
+        assert_eq!(history.compare(Some("Browser"), 1, later).unwrap().map(Traffic::sum), [48, 48]);
+        assert_eq!(history.summary(1, now).total.sum(), 75);
+    }
+
+    #[test]
+    fn exported_files_are_private_and_never_replace_existing_files() {
+        let path = std::env::temp_dir().join(format!("bytewatch-export-{}.csv", std::process::id()));
+        let text = Summary::default().csv();
+        assert!(save_export(Path::new("relative.csv"), &text).is_err());
+        save_export(&path, &text).unwrap();
+        assert_eq!(save_export(&path, "different").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        }
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

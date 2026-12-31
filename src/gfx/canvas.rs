@@ -93,7 +93,7 @@ pub struct Canvas {
     pub pixels: Vec<u32>,
     scale: f32,
     clip: Rect,
-    font: Font,
+    font: Arc<Font>,
     glyphs: HashMap<GlyphKey, Coverage>,
     /// Draws text that our own renderer cannot: joined letters, text from right
     /// to left, and characters that the interface font does not have.
@@ -108,6 +108,15 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new(font: Font, draw_text: Option<DrawText>) -> Self {
+        Self::with_font(Arc::new(font), draw_text)
+    }
+
+    /// Independent frame and glyph cache for a surface with its own scale.
+    pub(crate) fn sibling(&self) -> Self {
+        Self::with_font(Arc::clone(&self.font), self.draw_text)
+    }
+
+    fn with_font(font: Arc<Font>, draw_text: Option<DrawText>) -> Self {
         Self {
             width: 0,
             height: 0,

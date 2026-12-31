@@ -59,6 +59,10 @@ fn fingerprint(value: &str) -> u64 {
 /// What the user wants to hear about.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rules {
+    /// Local clock deadlines in seconds. i64::MAX means until unmuted.
+    pub muted: BTreeMap<String, i64>,
+    pub quiet_calls: bool,
+    pub quiet_nights: bool,
     pub new_apps: bool,
     pub long_uploads: bool,
     /// Bytes within an hour.

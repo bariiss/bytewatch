@@ -8,8 +8,20 @@ use crate::quota::{Date, Moment};
 use crate::ui::{App, Response};
 use crate::units::Format;
 use std::cmp::Reverse;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE_SIZE: usize = 20;
+
+#[derive(Debug)]
+enum Export {
+    Choosing(u64, String),
+    Saved,
+    Cancelled,
+    Exists,
+    Failed,
+}
 
 #[derive(Debug, Default)]
 pub(in crate::ui) struct Report {
@@ -21,6 +33,7 @@ pub(in crate::ui) struct Report {
     today: Option<[Traffic; 2]>,
     week: Option<[Traffic; 2]>,
     now: Moment,
+    export: Option<Export>,
 }
 
 impl App {
@@ -88,22 +101,59 @@ impl App {
                 report.offset = offset;
                 return Response::Redraw;
             }
-            Action::HistoryCsv | Action::HistoryJson if report.hour.is_none() => {
-                let text = if action == Action::HistoryCsv {
-                    report.summary.csv()
+            Action::HistoryCsv | Action::HistoryJson | Action::SaveHistoryCsv | Action::SaveHistoryJson
+                if report.hour.is_none()
+                    && !report.summary.daily.is_empty()
+                    && (report.name.is_none() || !report.summary.total.is_zero()) =>
+            {
+                let save = matches!(action, Action::SaveHistoryCsv | Action::SaveHistoryJson);
+                if save && matches!(report.export, Some(Export::Choosing(..))) {
+                    return Response::Nothing;
+                }
+                let (name, text) = if matches!(action, Action::HistoryCsv | Action::SaveHistoryCsv) {
+                    ("bytewatch.csv", report.summary.csv())
                 } else {
-                    report.summary.json(days)
+                    ("bytewatch.json", report.summary.json(days))
                 };
-                return self.hand_over(text, Response::Copy);
+                if !save {
+                    return self.hand_over(text, Response::Copy);
+                }
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                report.export = Some(Export::Choosing(id, text));
+                return Response::SaveHistory(name, id);
             }
             _ => return Response::Nothing,
         }
         report.offset = 0;
         if !matches!(action, Action::HistoryUploads(_)) {
             open.scroll = 0.;
+            report.export = None;
         }
         self.refresh_history((self.host.now)());
         Response::Redraw
+    }
+
+    /// A dialog can run a nested event loop. Keep the exact snapshot from
+    /// the click, and discard late results if the report has since changed.
+    pub(crate) fn history_destination(&mut self, id: u64, path: io::Result<Option<PathBuf>>) {
+        let Some(open) = self.page.as_mut().filter(|p| p.report == Some(Action::History)) else {
+            return;
+        };
+        let state = &mut open.history.export;
+        let Some(Export::Choosing(request, text)) = &*state else { return };
+        if *request != id || self.host.remote.is_some() || self.settings.history_days == 0 {
+            return;
+        }
+        *state = Some(match path {
+            Ok(None) => Export::Cancelled,
+            Err(_) => Export::Failed,
+            Ok(Some(path)) => match crate::history::save_export(&path, text) {
+                Ok(()) => Export::Saved,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Export::Exists,
+                Err(_) => Export::Failed,
+            },
+        });
     }
 }
 
@@ -180,11 +230,25 @@ impl Builder<'_> {
         } else {
             self.row(&usage(summary.total, units), Some(texts.coverage_help), 0.);
         }
+        if report.today.is_some() || report.week.is_some() {
+            let cutoff = format!("{:02}:00", report.now.seconds.min(86_399) / 3600);
+            self.row(&crate::i18n::fill(texts.history_matched, &[&cutoff]), None, 0.);
+        }
         if let Some(amounts) = report.today {
             self.row(texts.history_today, Some(&change(amounts, units)), 0.);
         }
         if let Some(amounts) = report.week {
             self.row(texts.history_week, Some(&change(amounts, units)), 0.);
+        }
+        if let Some(result) = &report.export {
+            let status = match result {
+                Export::Choosing(..) => texts.history_saving,
+                Export::Cancelled => texts.history_cancelled,
+                Export::Saved => texts.history_saved,
+                Export::Exists => texts.history_exists,
+                Export::Failed => texts.history_failed,
+            };
+            self.row(status, None, 0.);
         }
         self.close_card();
         if summary.daily.is_empty() || (name.is_some() && summary.total.is_zero()) {
@@ -196,6 +260,8 @@ impl Builder<'_> {
         self.buttons(&[
             (&format!("{} CSV", texts.copy), Action::HistoryCsv),
             (&format!("{} JSON", texts.copy), Action::HistoryJson),
+            (&format!("{} CSV…", texts.history_save), Action::SaveHistoryCsv),
+            (&format!("{} JSON…", texts.history_save), Action::SaveHistoryJson),
         ]);
         if name.is_some() {
             let (title, values) = if days == 1 {

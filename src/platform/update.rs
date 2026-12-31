@@ -24,7 +24,7 @@ pub fn newest() -> Option<Version> {
     Version::of_release(&answer.ok()?)
 }
 
-fn system_curl() -> Command {
+pub(super) fn system_curl() -> Command {
     let mut curl = Command::new(cfg_select! {
         target_os = "macos" => "/usr/bin/curl",
         windows => super::system_program("curl.exe"),

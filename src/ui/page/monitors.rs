@@ -100,7 +100,10 @@ impl Monitors {
 
 impl App {
     pub fn stop_monitors(&mut self) {
-        if matches!(self.page.as_ref().and_then(|p| p.report), Some(Action::Fleet | Action::Workloads)) {
+        if matches!(
+            self.page.as_ref().and_then(|p| p.report),
+            Some(Action::Fleet | Action::Workloads | Action::Processes)
+        ) {
             self.page = None;
         }
     }
@@ -117,6 +120,19 @@ impl App {
         let Some(page) = &mut self.page else { return Response::Nothing };
         let state = &mut page.monitors;
         match (page.report, action) {
+            (Some(Action::Fleet), Action::FleetSave) if self.settings.can_save_alias(&state.name) => {
+                self.settings.fleet_favorites.push(state.name.clone());
+                return self.change_settings();
+            }
+            (Some(Action::Fleet), Action::FleetUse(i)) => {
+                let Some(alias) = self.settings.fleet_favorites.get(i) else { return Response::Nothing };
+                state.name.clone_from(alias);
+                page.scroll = 0.;
+            }
+            (Some(Action::Fleet), Action::FleetForget(i)) if i < self.settings.fleet_favorites.len() => {
+                self.settings.fleet_favorites.remove(i);
+                return self.change_settings();
+            }
             (Some(Action::Fleet), Action::FleetConnect) if state.ready() => {
                 let name = state.name.clone();
                 let watch = Watch::start(move |stop, send| fleet::monitor(&name, stop, send));
@@ -166,10 +182,34 @@ impl Builder<'_> {
             self.add(button, Shape::Button(t.fleet_connect.into()), None);
         }
         self.y += CONTROL + 8.;
+        if app.settings.can_save_alias(&state.name) {
+            let width = (self.canvas.text_width(t.fleet_save, 12.) + 28.).min(inner);
+            let save = if button.w + 8. + width <= inner {
+                Rect::new(button.right() + 8., button.y, width, CONTROL)
+            } else {
+                let y = self.y;
+                self.y += CONTROL + 8.;
+                Rect::new(area.x, y, width, CONTROL)
+            };
+            self.add(save, Shape::Button(t.fleet_save.into()), Some(Action::FleetSave));
+        }
         if state.failed {
             self.row(t.monitor_failed, None, 0.);
         }
         self.close_card();
+        if !app.settings.fleet_favorites.is_empty() {
+            self.open_card(t.fleet_favorites);
+            self.y += 8.;
+            for (i, name) in app.settings.fleet_favorites.iter().enumerate() {
+                let pick = Rect::new(area.x, self.y, inner - CONTROL - 8., CONTROL);
+                let label = self.canvas.elide(name, 12., pick.w - 16.);
+                self.add(pick, Shape::Button(label), Some(Action::FleetUse(i)));
+                let remove = Rect::new(area.right() - CONTROL, self.y, CONTROL, CONTROL);
+                self.add(remove, Shape::Button("×".into()), Some(Action::FleetForget(i)));
+                self.y += CONTROL + 8.;
+            }
+            self.close_card();
+        }
         if !state.hosts.is_empty() {
             self.open_card(t.traffic);
             for (i, (name, host)) in state.hosts.iter().enumerate() {
@@ -265,6 +305,36 @@ mod tests {
         app.host.remote = Some("remote".into());
         assert_eq!(app.act(Action::Fleet), Response::Nothing);
         assert_eq!(app.act(Action::Workloads), Response::Nothing);
+    }
+
+    #[test]
+    fn saved_aliases_only_fill_the_field_and_require_an_explicit_local_action() {
+        let mut app = App::new(Font::system().unwrap(), Host::default());
+        app.render(560, 460, 1., false);
+        app.act(Action::Fleet);
+        for c in "web-02".chars() {
+            app.handle(Event::Text(c));
+        }
+        assert!(app.settings.fleet_favorites.is_empty());
+        assert!(app.page().unwrap().area_of(Action::FleetSave).is_some());
+        assert_eq!(app.act(Action::FleetSave), Response::SettingsChanged);
+        assert_eq!(app.act(Action::FleetSave), Response::Nothing);
+        app.stop_monitors();
+        app.act(Action::Fleet);
+        assert!(app.page.as_ref().unwrap().monitors.name.is_empty());
+        assert!(app.page().unwrap().area_of(Action::FleetUse(0)).is_some());
+        assert_eq!(app.act(Action::FleetUse(0)), Response::Redraw);
+        let state = &app.page.as_ref().unwrap().monitors;
+        assert_eq!(state.name, "web-02");
+        assert!(state.hosts.is_empty());
+        app.settings.privacy = true;
+        assert!(app.page().unwrap().area_of(Action::FleetUse(0)).is_none());
+        assert_eq!(app.act(Action::FleetUse(0)), Response::Nothing);
+        assert_eq!(app.act(Action::FleetForget(0)), Response::Nothing);
+        app.settings.privacy = false;
+        assert_eq!(app.act(Action::FleetForget(0)), Response::SettingsChanged);
+        assert!(app.settings.fleet_favorites.is_empty());
+        assert!(!app.settings.write().contains("web-02"));
     }
 
     #[test]

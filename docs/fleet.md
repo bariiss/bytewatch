@@ -55,5 +55,19 @@ or IPv6 addresses, use an SSH configuration alias.
 
 Each row shows current rates and internet TCP latency. The same batch-mode
 SSH and automatic retries apply. Close a row to disconnect it. Leaving the
-report or closing the window stops the remaining sessions and forgets the
-list. For a full remote window, use `bytewatch --host` or the terminal dashboard.
+report or closing the window stops the remaining sessions and discards the
+active list. For a full remote window, use `bytewatch --host` or the terminal dashboard.
+
+### Favorite SSH aliases
+
+Type a bare SSH alias such as `web-1` and click **Save alias** to keep it in
+the local `settings.txt` file in plain text. You can save up to 12 aliases.
+Set the user, port and authentication details in your SSH configuration.
+Bytewatch excludes `user@host` from favorites and never asks for a password
+in this report.
+
+Click a favorite to fill the field, then click **Connect** to start SSH.
+Opening the report or selecting an alias makes no connection. Click **×**
+beside a favorite to forget it. This leaves any open connection running.
+Privacy mode hides the report and favorites. Remote windows and the terminal
+dashboard do not use this list.

@@ -158,10 +158,14 @@ pub fn run(pace: &Pace, on_update: impl Fn(Update)) {
     loop {
         let planned = pace.wait(last);
         on_update(session.sample());
-        // After the machine slept or stalled, do not fire a burst to catch up.
-        let late = planned.elapsed();
-        last = if late > Duration::from_millis(400) { Instant::now() } else { planned };
+        last = next_start(planned, Instant::now());
     }
+}
+
+/// Keep normal scheduler jitter from accumulating. After a long stall,
+/// start a fresh interval instead of firing a burst to catch up.
+fn next_start(planned: Instant, finished: Instant) -> Instant {
+    if finished.saturating_duration_since(planned) > Duration::from_millis(400) { finished } else { planned }
 }
 
 /// A name in lower case if it can be one of a site. Names come from the network,
@@ -261,6 +265,14 @@ mod tests {
         for bad in ["", "localhost", "1.2.3.4", "a b.com", "x\u{202e}.com", "4.3.2.1.in-addr.arpa"] {
             assert_eq!(clean_name(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_long_pause_does_not_queue_missed_samples() {
+        let planned = Instant::now();
+        assert_eq!(next_start(planned, planned + Duration::from_millis(30)), planned);
+        let resumed = planned + Duration::from_mins(60);
+        assert_eq!(next_start(planned, resumed), resumed);
     }
 
     #[test]

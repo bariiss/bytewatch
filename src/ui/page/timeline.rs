@@ -1,0 +1,98 @@
+//! The same filters apply to both live and retained entries.
+use super::{Action, Builder, Rect, Shape};
+use crate::ui::App;
+use crate::ui::events::Category;
+use crate::ui::timeline::Period;
+use std::cmp::Reverse;
+use std::collections::HashSet;
+
+impl Builder<'_> {
+    pub(super) fn timeline_report(&mut self, app: &App) {
+        let t = app.texts();
+        let filter = app.page.as_ref().map(|open| open.timeline).unwrap_or_default();
+        let now = (app.host.now)();
+        let mut shown: Vec<_> = app.events.rows.iter().filter(|entry| filter.includes(entry, now)).collect();
+        // Keep arrival order when several alerts share one second.
+        shown.sort_by_key(|e| Reverse((e.at.date, e.at.seconds)));
+        let title = if matches!(filter.period, Period::Marker(..)) { t.selected_range } else { t.events };
+        self.open_card(&format!("{title}  ·  {}", shown.len()));
+        self.choice(
+            t.event_period,
+            None,
+            [Period::All, Period::Today, Period::Week],
+            filter.period,
+            Action::EventPeriod,
+            |period| {
+                match period {
+                    Period::Today => t.event_today,
+                    Period::Week => t.event_week,
+                    _ => t.event_all,
+                }
+                .to_owned()
+            },
+        );
+        self.choice(
+            t.event_type,
+            None,
+            [
+                None,
+                Some(Category::Alert),
+                Some(Category::Network),
+                Some(Category::Quality),
+                Some(Category::Limit),
+            ],
+            filter.category,
+            Action::EventType,
+            |category| category.map_or(t.event_all, |c| c.name(t)).to_owned(),
+        );
+        if !app.is_remote() {
+            let save = app.settings.keep_events;
+            self.toggle(t.keep_events, Some(t.keep_events_help), save, Action::KeepEvents(!save));
+        }
+        if let Some(error) = &app.events.error {
+            self.row(t.events_error, Some(if app.settings.privacy { t.privacy_hidden } else { error }), 0.);
+        }
+        if shown.is_empty() {
+            self.row(if app.events.rows.is_empty() { t.no_events } else { t.event_empty }, None, 0.);
+        }
+        self.close_card();
+        if !app.events.rows.is_empty() || app.events.error.is_some() {
+            self.buttons(&[(t.clear_events, Action::ClearEvents)]);
+        }
+        let apps: HashSet<_> = if app.settings.privacy || !shown.iter().any(|entry| entry.app.is_some()) {
+            HashSet::new()
+        } else {
+            app.live.apps.keys().map(|id| id.name.as_str()).collect()
+        };
+        for group in shown.chunk_by(|a, b| a.at.date == b.at.date) {
+            self.open_card(&format!("{}  ·  {}", group[0].at.date, group.len()));
+            self.left += 18.;
+            self.width -= 18.;
+            for entry in group {
+                let at = entry.at.seconds;
+                let label = format!(
+                    "{:02}:{:02}:{:02}    {}",
+                    at / 3600,
+                    at / 60 % 60,
+                    at % 60,
+                    entry.category.name(t)
+                );
+                let text = if app.settings.privacy { t.privacy_hidden } else { &entry.message };
+                let start = self.y;
+                if !app.settings.privacy && entry.app.as_deref().is_some_and(|name| apps.contains(name)) {
+                    self.button(&label, Some(text), t.show_connections, Action::EventApp(entry.id));
+                } else {
+                    self.row(&label, Some(text), 0.);
+                }
+                self.add(
+                    Rect::new(self.left - 4., start, 10., self.y - start),
+                    Shape::EventDot(entry.category),
+                    None,
+                );
+            }
+            self.left -= 18.;
+            self.width += 18.;
+            self.close_card();
+        }
+    }
+}

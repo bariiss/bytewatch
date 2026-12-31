@@ -3,6 +3,9 @@
 //! Both files are plain text with one `name = value` per line. Unknown names and
 //! bad values are skipped, so files of older and newer versions work too.
 
+mod profiles;
+pub use profiles::{Profile, Profiles};
+
 use crate::alerts::Rules;
 use crate::i18n::Language;
 use crate::quota::{Limit, Renewal};
@@ -50,6 +53,12 @@ pub struct Settings {
     /// With both off the menu bar shows the logo.
     pub menu_bar_speeds: bool,
     pub menu_bar_chart: bool,
+    /// The expanded menu has independent controls from the status bar.
+    pub panel_traffic: bool,
+    pub panel_quality: bool,
+    pub panel_today: bool,
+    pub panel_apps: bool,
+    pub panel_ip: bool,
     pub small_snap: bool,
     pub small_hover: bool,
     pub small_opacity: u32,
@@ -66,6 +75,7 @@ pub struct Settings {
     pub site_names: bool,
     /// Mask network details in the window and notifications.
     pub privacy: bool,
+    pub check_ip_on_change: bool,
     /// Remember the newest local events across restarts.
     pub keep_events: bool,
     pub limit: Option<Limit>,
@@ -77,6 +87,8 @@ pub struct Settings {
     pub small_custom: bool,
     pub small_split_rates: bool,
     pub small_apps: Vec<String>,
+    pub profiles: Profiles,
+    pub fleet_favorites: Vec<String>,
     /// Whether AI assistants of this user may ask the app.
     pub assistants: bool,
     /// Whether to ask GitHub for the newest version.
@@ -95,6 +107,11 @@ impl Default for Settings {
             keep_running: true,
             menu_bar_speeds: true,
             menu_bar_chart: true,
+            panel_traffic: true,
+            panel_quality: true,
+            panel_today: true,
+            panel_apps: true,
+            panel_ip: true,
             small_snap: false,
             small_hover: false,
             small_opacity: 100,
@@ -106,6 +123,7 @@ impl Default for Settings {
             bits: false,
             site_names: false,
             privacy: false,
+            check_ip_on_change: false,
             keep_events: false,
             limit: None,
             alerts: Rules::default(),
@@ -114,6 +132,8 @@ impl Default for Settings {
             small_custom: false,
             small_split_rates: false,
             small_apps: Vec::new(),
+            profiles: Profiles::default(),
+            fleet_favorites: Vec::new(),
             assistants: false,
             new_versions: false,
         }
@@ -139,6 +159,11 @@ impl Settings {
                 "keep_running" => this.keep_running = value != "no",
                 "menu_bar_speeds" => this.menu_bar_speeds = value != "no",
                 "menu_bar_chart" => menu_chart = Some(value == "yes"),
+                "panel_traffic" => this.panel_traffic = value != "no",
+                "panel_quality" => this.panel_quality = value != "no",
+                "panel_today" => this.panel_today = value != "no",
+                "panel_apps" => this.panel_apps = value != "no",
+                "panel_ip" => this.panel_ip = value != "no",
                 "small_snap" => this.small_snap = value == "yes",
                 "small_hover" => this.small_hover = value == "yes",
                 "small_opacity" => this.small_opacity = one_of(&SMALL_OPACITIES, value, this.small_opacity),
@@ -154,12 +179,22 @@ impl Settings {
                 "alert_behavior" => this.alerts.behavior = value == "yes",
                 "bits_per_second" => this.bits = value == "yes",
                 "privacy" => this.privacy = value == "yes",
+                "check_ip_on_change" => this.check_ip_on_change = value == "yes",
                 "keep_events" => this.keep_events = value == "yes",
                 "look_up_site_names" => this.site_names = value == "yes",
                 "limit_bytes" => limit.bytes = value.parse().unwrap_or(0),
                 "limit_renews" => limit.renewal = Renewal::read(value).unwrap_or(limit.renewal),
                 "limit_metered_only" => limit.metered_only = value == "yes",
                 "alert_new_apps" => this.alerts.new_apps = value == "yes",
+                "quiet_calls" => this.alerts.quiet_calls = value == "yes",
+                "quiet_nights" => this.alerts.quiet_nights = value == "yes",
+                "mute_until"
+                    if let Some((until, app)) = value.split_once(' ')
+                        && !app.trim().is_empty()
+                        && let Ok(until @ 1..) = until.parse::<i64>() =>
+                {
+                    this.alerts.muted.insert(app.to_owned(), until);
+                }
                 "alert_long_uploads" => this.alerts.long_uploads = value == "yes",
                 "alert_heavy_use" => {
                     this.alerts.heavy_use = value.parse().ok().filter(|bytes| HEAVY_USE.contains(bytes));
@@ -184,13 +219,9 @@ impl Settings {
                 }
                 "small_custom" => this.small_custom = value == "yes",
                 "small_split_rates" => this.small_split_rates = value == "yes",
-                "small_app"
-                    if !value.is_empty()
-                        && this.small_apps.len() < usize::from(MAX_SMALL_ROWS)
-                        && !this.small_apps.iter().any(|app| app == value) =>
-                {
-                    this.small_apps.push(value.to_owned());
-                }
+                "small_app" => add_app(&mut this.small_apps, value),
+                "small_profile" | "profile_window" | "profile_app" => this.profiles.read(name, value),
+                "fleet_favorite" if this.can_save_alias(value) => this.fleet_favorites.push(value.to_owned()),
                 "answer_assistants" => this.assistants = value == "yes",
                 "look_for_new_versions" => this.new_versions = value == "yes",
                 _ => {}
@@ -198,6 +229,7 @@ impl Settings {
         }
         this.limit = (limit.bytes > 0).then_some(limit);
         this.small_custom &= !this.small_apps.is_empty();
+        this.profiles.finish();
         // Before 0.12, switching off speeds also hid the chart.
         this.menu_bar_chart = menu_chart.unwrap_or(this.menu_bar_speeds);
         this
@@ -217,6 +249,11 @@ impl Settings {
         add("keep_running", yes(self.keep_running));
         add("menu_bar_speeds", yes(self.menu_bar_speeds));
         add("menu_bar_chart", yes(self.menu_bar_chart));
+        add("panel_traffic", yes(self.panel_traffic));
+        add("panel_quality", yes(self.panel_quality));
+        add("panel_today", yes(self.panel_today));
+        add("panel_apps", yes(self.panel_apps));
+        add("panel_ip", yes(self.panel_ip));
         add("small_snap", yes(self.small_snap));
         add("small_hover", yes(self.small_hover));
         add("small_opacity", &self.small_opacity.to_string());
@@ -227,6 +264,7 @@ impl Settings {
         add("alert_behavior", yes(self.alerts.behavior));
         add("bits_per_second", yes(self.bits));
         add("privacy", yes(self.privacy));
+        add("check_ip_on_change", yes(self.check_ip_on_change));
         add("keep_events", yes(self.keep_events));
         add("look_up_site_names", yes(self.site_names));
         if let Some(limit) = self.limit {
@@ -235,16 +273,20 @@ impl Settings {
             add("limit_metered_only", yes(limit.metered_only));
         }
         add("alert_new_apps", yes(self.alerts.new_apps));
+        add("quiet_calls", yes(self.alerts.quiet_calls));
+        add("quiet_nights", yes(self.alerts.quiet_nights));
         add("alert_long_uploads", yes(self.alerts.long_uploads));
         if let Some(bytes) = self.alerts.heavy_use {
             add("alert_heavy_use", &bytes.to_string());
         }
-        let one_line = |app: &str| app.chars().filter(|c| !c.is_control()).collect::<String>();
         for app in &self.pinned {
             add("pin", &one_line(app));
         }
         for (app, bytes) in &self.alerts.app_limits {
             add("app_limit", &format!("{bytes} {}", one_line(app)));
+        }
+        for (app, until) in &self.alerts.muted {
+            add("mute_until", &format!("{until} {}", one_line(app)));
         }
         add("alert_new_ports", yes(self.alerts.new_ports));
         for app in &self.alerts.vpn_apps {
@@ -259,9 +301,28 @@ impl Settings {
         for app in &self.small_apps {
             add("small_app", &one_line(app));
         }
+        self.profiles.write(&mut add);
+        for alias in self
+            .fleet_favorites
+            .iter()
+            .filter(|name| profiles::valid_alias(name))
+            .take(profiles::MAX_FAVORITES)
+        {
+            add("fleet_favorite", alias);
+        }
         add("answer_assistants", yes(self.assistants));
         add("look_for_new_versions", yes(self.new_versions));
         out
+    }
+}
+
+fn one_line(app: &str) -> String {
+    app.chars().filter(|c| !c.is_control()).collect()
+}
+
+fn add_app(apps: &mut Vec<String>, value: &str) {
+    if !value.is_empty() && apps.len() < usize::from(MAX_SMALL_ROWS) && !apps.iter().any(|app| app == value) {
+        apps.push(value.to_owned());
     }
 }
 
@@ -363,6 +424,11 @@ mod tests {
             keep_running: false,
             menu_bar_speeds: false,
             menu_bar_chart: true,
+            panel_traffic: false,
+            panel_quality: false,
+            panel_today: false,
+            panel_apps: false,
+            panel_ip: false,
             small_snap: true,
             small_hover: true,
             small_opacity: 85,
@@ -374,9 +440,13 @@ mod tests {
             bits: true,
             site_names: true,
             privacy: true,
+            check_ip_on_change: true,
             keep_events: true,
             limit: Some(Limit { bytes: 5_000_000_000, renewal: Renewal::Monthly(31), metered_only: true }),
             alerts: Rules {
+                muted: [("Some = App".to_owned(), 3600), ("Meet".to_owned(), i64::MAX)].into(),
+                quiet_calls: true,
+                quiet_nights: true,
                 new_apps: true,
                 behavior: true,
                 long_uploads: true,
@@ -392,6 +462,8 @@ mod tests {
             small_custom: true,
             small_split_rates: true,
             small_apps: vec!["Some = App".into(), "Mail".into()],
+            profiles: Profiles::default(),
+            fleet_favorites: vec!["web-01".into()],
             assistants: true,
             new_versions: true,
         };

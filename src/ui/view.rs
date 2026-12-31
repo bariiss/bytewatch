@@ -463,7 +463,11 @@ impl Frame<'_> {
     }
 
     pub fn search(&mut self, field: &Field<'_>) {
-        let (t, area) = (self.theme, self.layout.search);
+        self.search_in(self.layout.search, field);
+    }
+
+    pub fn search_in(&mut self, area: Rect, field: &Field<'_>) {
+        let t = self.theme;
         let y = area.y + area.h / 2.0;
         if field.active {
             let ring = Rect::new(area.x - 1.5, area.y - 1.5, area.w + 3.0, area.h + 3.0);
@@ -483,7 +487,7 @@ impl Frame<'_> {
             let hint = self.canvas.elide(field.hint, 13.0, room + 20.0);
             self.label(&hint, (x, y), 13.0, t.muted, Align::Left);
         } else {
-            let clear = self.layout.search_clear();
+            let clear = Rect::new(area.right() - area.h, area.y, area.h, area.h);
             let color = if self.hovers(clear) { t.text } else { t.muted };
             self.cross((clear.x + clear.w / 2.0, clear.y + clear.h / 2.0), color);
         }

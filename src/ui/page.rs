@@ -6,13 +6,15 @@
 pub(super) mod history;
 
 pub(super) mod monitors;
+pub(super) mod processes;
+mod timeline;
 
 use super::layout::Layout;
 use super::view::{Frame, bold};
 use crate::geo::Country;
 use crate::gfx::{Align, Canvas, Rect};
 use crate::i18n::{Language, Texts, fill};
-use crate::quota::{Date, Limit, Renewal};
+use crate::quota::{Date, Limit, Meter, Moment, Renewal};
 use crate::settings::{Appearance, HEAVY_USE, INTERVALS, SPANS, Settings, TEXT_SIZES};
 use crate::units::Format;
 
@@ -29,6 +31,12 @@ pub enum Action {
     KeepRunning(bool),
     MenuBarSpeeds(bool),
     MenuBarChart(bool),
+    PanelTraffic(bool),
+    PanelQuality(bool),
+    PanelToday(bool),
+    PanelApps(bool),
+    PanelIp(bool),
+    SmallProfile(crate::settings::Profile),
     SmallSnap(bool),
     SmallHover(bool),
     SmallOpacity(u32),
@@ -44,6 +52,8 @@ pub enum Action {
     HistoryPage(usize),
     HistoryCsv,
     HistoryJson,
+    SaveHistoryCsv,
+    SaveHistoryJson,
     ActiveOnly(bool),
     Behavior(bool),
     Events,
@@ -53,15 +63,26 @@ pub enum Action {
     SmallSplitRates,
     SmallApp(usize),
     PublicIp,
+    AutoIp(bool),
     CheckIp,
     TestConnection,
+    TestSpeed,
+    CancelSpeed,
     CopyIp(std::net::IpAddr),
     Fleet,
     FleetConnect,
+    FleetSave,
+    FleetUse(usize),
+    FleetForget(usize),
     FleetDisconnect(usize),
     Workloads,
     WorkloadsStart(crate::workloads::Group),
+    Processes,
+    PauseProcesses,
     ClearEvents,
+    EventType(Option<super::events::Category>),
+    EventPeriod(super::timeline::Period),
+    EventApp(u64),
     Privacy(bool),
     KeepEvents(bool),
     Bits(bool),
@@ -71,6 +92,9 @@ pub enum Action {
     Renewal(Renewal),
     MeteredOnly(bool),
     AlertNewApps(bool),
+    QuietCalls(bool),
+    QuietNights(bool),
+    Unmute(usize),
     AlertLongUploads(bool),
     AlertHeavyUse(Option<u64>),
     /// By the place in the list.
@@ -97,6 +121,7 @@ pub enum Amount {
 
 /// Everything the page shows.
 pub struct State<'a> {
+    pub query: &'a str,
     pub settings: &'a Settings,
     pub texts: &'static Texts,
     pub units: Format,
@@ -109,8 +134,8 @@ pub struct State<'a> {
     pub open_at_login: Option<bool>,
     pub has_status_item: bool,
     pub status_item_has_text: bool,
-    pub used: u64,
-    pub renews_on: Option<Date>,
+    pub meter: Option<&'a Meter>,
+    pub now: Moment,
     /// The system does not let us tell the user about alerts.
     pub notifications_off: bool,
     /// The window shows another computer, so what belongs to this one is missing.
@@ -121,6 +146,7 @@ enum Shape {
     Shortcut(String),
     HistoryCell(Option<f32>),
     HistoryChart(Vec<Option<u64>>),
+    EventDot(super::events::Category),
     Card,
     Line,
     Title(String),
@@ -161,7 +187,7 @@ const FLAG: (f32, f32) = (22.0, 14.0);
 
 impl Page {
     pub fn report(app: &super::App, report: Action) -> Self {
-        let (canvas, layout, texts) = (&app.canvas, app.layout(), app.texts());
+        let (canvas, layout) = (&app.canvas, app.layout());
         let width =
             if report == Action::SmallOptions { layout.width - 16. } else { (layout.width - 40.).min(640.) };
         let left = (layout.width - width) / 2.;
@@ -175,25 +201,12 @@ impl Page {
             page.fleet_report(app);
         } else if report == Action::Workloads {
             page.workloads_report(app);
+        } else if report == Action::Processes {
+            page.process_report(app);
         } else if report == Action::History {
             page.history_report(app);
         } else {
-            page.open_card(texts.events);
-            if let Some(error) = &app.events.error {
-                page.row(texts.events_error, Some(error), 0.);
-            }
-            if app.events.rows.is_empty() {
-                page.row(texts.no_events, None, 0.);
-            } else {
-                for (at, text) in &app.events.rows {
-                    let text = if app.settings.privacy { texts.privacy_hidden } else { text };
-                    page.row(&super::timestamp(*at), Some(text), 0.);
-                }
-            }
-            page.close_card();
-            if !app.events.rows.is_empty() || app.events.error.is_some() {
-                page.buttons(&[(texts.clear_events, Action::ClearEvents)]);
-            }
+            page.timeline_report(app);
         }
         Self { height: page.y + 16. - layout.page().y, parts: page.parts }
     }
@@ -215,6 +228,10 @@ impl Page {
         reports.push((texts.pick_apps, Action::SmallOptions));
         page.open_card(texts.general);
         page.languages(state);
+        if !state.is_remote {
+            let on = settings.check_ip_on_change;
+            page.toggle(texts.ip_auto, Some(texts.ip_auto_help), on, Action::AutoIp(!on));
+        }
         page.toggle(
             texts.privacy,
             Some(texts.privacy_help),
@@ -269,11 +286,43 @@ impl Page {
             if cfg!(target_os = "macos") {
                 let on = settings.menu_bar_chart;
                 page.toggle(texts.menu_bar_chart, None, on, Action::MenuBarChart(!on));
+                page.close_card();
+                page.open_card(texts.quick_panel);
+                let on = settings.panel_traffic;
+                page.toggle(texts.traffic, None, on, Action::PanelTraffic(!on));
+                let on = settings.panel_quality;
+                let quality = format!("{} · {}", texts.quality, texts.vpn);
+                page.toggle(&quality, None, on, Action::PanelQuality(!on));
+                let on = settings.panel_today;
+                page.toggle(texts.panel_today, None, on, Action::PanelToday(!on));
+                let on = settings.panel_apps;
+                page.toggle(texts.show_apps, None, on, Action::PanelApps(!on));
+                let on = settings.panel_ip;
+                page.toggle(texts.my_ip, None, on, Action::PanelIp(!on));
             }
         }
         if cfg!(target_os = "macos") {
             page.close_card();
             page.open_card(texts.small_window);
+        }
+        use crate::settings::Profile;
+        page.choice(
+            texts.small_profile,
+            None,
+            Profile::ALL,
+            settings.small_profile(),
+            Action::SmallProfile,
+            |profile| {
+                match profile {
+                    Profile::Home => texts.profile_home,
+                    Profile::Work => texts.profile_work,
+                    Profile::Vpn => texts.vpn,
+                    Profile::Hotspot => texts.profile_hotspot,
+                }
+                .into()
+            },
+        );
+        if cfg!(target_os = "macos") {
             let on = settings.small_snap;
             page.toggle(texts.small_snap, None, on, Action::SmallSnap(!on));
             let on = settings.small_hover;
@@ -344,6 +393,10 @@ impl Page {
                 }
             })
             .collect();
+        if !state.query.trim().is_empty() {
+            page.results(state, top, &reports);
+        }
+        let step = ((layout.page().h - 24.) / (sections.len() + reports.len()) as f32).clamp(24., 36.);
         let mut y = top + 4.;
         for (label, action) in
             sections.into_iter().chain(reports.into_iter().map(|(name, action)| (name.to_owned(), action)))
@@ -351,11 +404,15 @@ impl Page {
             if action == Action::Events {
                 y += 18.;
             }
-            let area = Rect::new(nav_x, y, sidebar, 34.);
+            let area = Rect::new(nav_x, y, sidebar, step - 2.);
             page.add(area, Shape::Shortcut(label), Some(action));
-            y += 36.;
+            y += step;
         }
         Self { height: page.y + 16.0 - layout.page().y, parts: page.parts }
+    }
+
+    pub fn first_result(&self) -> Option<Action> {
+        self.parts.iter().find(|p| p.action.is_some() && !matches!(p.shape, Shape::Shortcut(_)))?.action
     }
 
     /// What is at a point, which must be inside the visible part of the page.
@@ -471,10 +528,16 @@ impl Builder<'_> {
         } else {
             self.add(area, Shape::Primary(label.into()), Some(Action::CheckIp));
         }
+        if app.ip_is_stale() {
+            self.row(texts.public_ip, Some(texts.ip_stale), 0.);
+        }
         self.close_card();
         for ((protocol, state), previous) in
             ["IPv4", "IPv6"].into_iter().zip(&app.ip).zip(app.previous_public)
         {
+            if app.ip_is_stale() {
+                break;
+            }
             let title = match state {
                 IpCheck::Finished(_, at) => format!("{protocol}    ·    {}", super::timestamp(*at)),
                 _ => protocol.into(),
@@ -561,6 +624,8 @@ impl Builder<'_> {
         }
         self.close_card();
 
+        self.speed_report(app);
+
         self.open_card(t.local_network);
         if let IpCheck::Finished(Some(network), at) = &app.network {
             let gateway = network.gateway.map(|ip| ip.to_string());
@@ -589,8 +654,95 @@ impl Builder<'_> {
         self.close_card();
     }
 
+    fn speed_report(&mut self, app: &super::App) {
+        let t = app.texts();
+        self.open_card(t.test_speed);
+        self.row("speed.cloudflare.com", Some(t.test_speed_help), 0.);
+        if app.page.as_ref().is_some_and(|open| open.speed_test.is_some()) {
+            self.button(t.checking, None, t.cancel, Action::CancelSpeed);
+        } else {
+            let at = app.speeds.latest.map(|(_, at)| super::timestamp(at));
+            self.button(at.as_deref().unwrap_or(t.not_checked), None, t.test_speed, Action::TestSpeed);
+            if let Some((speed, _)) = app.speeds.latest {
+                let units = app.units();
+                let time = |s: Option<f64>| s.map_or_else(|| t.no_latency.into(), |s| units.time(s));
+                let rate = |r: Option<f64>| r.map_or_else(|| t.no_latency.into(), |r| units.rate(r));
+                let rates = |s: super::Speed| format!("↓ {}    ↑ {}", rate(s.download), rate(s.upload));
+                self.row(&rates(speed), None, 0.);
+                if let Some((old, at)) = app.speeds.previous {
+                    let label = format!("{}    ·    {}", t.speed_previous, super::timestamp(at));
+                    self.row(&label, Some(&rates(old)), 0.);
+                }
+                let idle = format!("{}    ·    {} {}", time(speed.idle), t.varies_by, time(speed.jitter));
+                self.row(t.speed_idle, Some(&idle), 0.);
+                let loaded = format!("↓ {}    ↑ {}", time(speed.downloading), time(speed.uploading));
+                self.row(t.speed_loaded, Some(&loaded), 0.);
+            }
+        }
+        self.close_card();
+    }
+
     fn add(&mut self, area: Rect, shape: Shape, action: Option<Action>) {
         self.parts.push(Part { area, shape, action });
+    }
+
+    fn results(&mut self, state: &State<'_>, top: f32, reports: &[(&str, Action)]) {
+        use super::search::fold;
+        let query = fold(state.query.trim());
+        let matches = |s: &str| {
+            let text = fold(s);
+            query.split_whitespace().all(|word| text.contains(word))
+        };
+        let all = std::mem::take(&mut self.parts);
+        self.y = top;
+        let mut section = "";
+        let mut found = Vec::new();
+        for (index, part) in all.iter().enumerate() {
+            match &part.shape {
+                Shape::Title(title) => section = title,
+                Shape::Label(label) => {
+                    let mut words = format!("{section} {label}");
+                    for extra in &all[index + 1..] {
+                        match &extra.shape {
+                            Shape::Title(_) | Shape::Line | Shape::Label(_) | Shape::Card => break,
+                            Shape::Help(s) | Shape::Segment(s, _) | Shape::Picker(_, s, _) => {
+                                words.push(' ');
+                                words.push_str(s);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if matches(&words) {
+                        found.push((
+                            label.as_str(),
+                            section,
+                            Action::Jump((part.area.y - top - 36.).max(0.)),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &(label, action) in reports {
+            if matches(label) {
+                found.push((label, "", action));
+            }
+        }
+        self.open_card(state.texts.search_settings);
+        if found.is_empty() {
+            let msg = fill(state.texts.nothing_matches, &[state.query.trim()]);
+            self.row(&msg, Some(state.texts.clear_search_hint), 0.);
+        }
+        for (name, section, action) in found {
+            let start = self.parts.len();
+            self.button(name, (!section.is_empty()).then_some(section), "›", action);
+            for part in &mut self.parts[start..] {
+                if matches!(part.shape, Shape::Label(_) | Shape::Help(_)) {
+                    part.action = Some(action);
+                }
+            }
+        }
+        self.close_card();
     }
 
     fn open_card(&mut self, title: &str) {
@@ -755,14 +907,68 @@ impl Builder<'_> {
             let number = Rect::new(area.x + CONTROL, area.y, NUMBER, CONTROL);
             self.add(number, Shape::Segment(day.to_string(), false), None);
         }
-        let help = state.renews_on.map(|date| fill(texts.renews_on, &[&date.to_string()]));
-        self.amount(state, texts.used_so_far, help.as_deref(), Amount::Used, state.used);
+        let help = limit.renewal.next(state.now.date).map(|date| fill(texts.renews_on, &[&date.to_string()]));
+        let used = state.meter.map_or_default(Meter::used);
+        self.amount(state, texts.used_so_far, help.as_deref(), Amount::Used, used);
+        if let Some(meter) = state.meter {
+            let mut lines = Vec::new();
+            let forecast = meter.forecast(limit, state.now);
+            if let Some(estimate) = forecast {
+                let bytes = |amount: u64| state.units.bytes(amount as f64);
+                lines.push(fill(texts.quota_pace, &[&bytes(estimate.daily)]));
+                if let Some(projected) = estimate.projected {
+                    lines.push(fill(texts.quota_projection, &[&bytes(projected)]));
+                }
+                if let Some(seconds) = estimate.seconds_left {
+                    let time = if seconds < 3600 {
+                        fill(texts.minutes, &[&seconds.div_ceil(60).to_string()])
+                    } else if seconds < 86400 {
+                        fill(
+                            texts.quota_hours,
+                            &[&state.units.number(&format!("{:.1}", seconds as f64 / 3600.))],
+                        )
+                    } else {
+                        fill(
+                            texts.quota_days,
+                            &[&state.units.number(&format!("{:.1}", seconds as f64 / 86400.))],
+                        )
+                    };
+                    lines.push(fill(texts.quota_eta, &[&time]));
+                }
+            }
+            if used >= limit.bytes {
+                lines.push(texts.limit_reached.to_owned());
+            } else if forecast.is_none() {
+                let time = fill(texts.quota_hours, &[&limit.observation_hours().to_string()]);
+                lines.push(fill(texts.quota_wait, &[&time]));
+            }
+            if !state.settings.privacy
+                && let Some(name) = meter.top_app()
+            {
+                let name = self.canvas.elide(name, SMALL, self.width - 2.0 * PADDING);
+                lines.push(fill(texts.quota_top, &[&name]));
+            }
+            self.row(texts.quota_forecast, Some(&lines.join(" · ")), 0.);
+        }
     }
 
     fn alerts(&mut self, state: &State<'_>) {
         let (texts, alerts) = (state.texts, &state.settings.alerts);
         let on = state.settings.keep_events;
         self.toggle(texts.keep_events, Some(texts.keep_events_help), on, Action::KeepEvents(!on));
+        let on = alerts.quiet_calls;
+        self.toggle(texts.quiet_calls, None, on, Action::QuietCalls(!on));
+        let on = alerts.quiet_nights;
+        self.toggle(texts.quiet_nights, None, on, Action::QuietNights(!on));
+        self.row(texts.muted_apps, Some(texts.muted_apps_help), 0.0);
+        for (index, (app, &until)) in alerts.muted.iter().enumerate() {
+            let label = if until == i64::MAX {
+                app.clone()
+            } else {
+                format!("{app} · {:02}:{:02}", until / 3600 % 24, until / 60 % 60)
+            };
+            self.button(&label, None, texts.unmute, Action::Unmute(index));
+        }
         let (on, help) = (alerts.calls, Some(texts.alert_calls_help));
         self.toggle(texts.alert_calls, help, on, Action::AlertCalls(!on));
         let on = alerts.new_apps;
@@ -842,17 +1048,25 @@ impl Builder<'_> {
 
 impl Frame<'_> {
     /// The row above the settings, which leads back.
-    pub fn page_toolbar(&mut self, title: &str, done: &str) {
+    pub fn page_toolbar(&mut self, title: &str, done: &str, search: Option<super::Field<'_>>) {
         let (t, button) = (self.theme, self.layout.done_button(self.button_width(done)));
         let y = button.y + button.h / 2.0;
         let x = self.layout.tab(0).x + 4.0;
-        self.label(title, (x, y), bold(16.0), t.text, Align::Left);
+        let right = if let Some(field) = search {
+            let area = self.layout.settings_search(button.w);
+            self.search_in(area, &field);
+            area.x
+        } else {
+            button.x
+        };
+        let title = self.canvas.elide(title, bold(16.), (right - x - 10.).max(0.));
+        self.label(&title, (x, y), bold(16.0), t.text, Align::Left);
         let hover = if self.hovers(button) { 0.85 } else { 1.0 };
         self.canvas.rounded_rect(button, button.h / 2.0, t.accent, hover);
         self.label(done, (button.x + button.w / 2.0, y), 12.0, t.on_accent, Align::Center);
     }
 
-    pub fn page(&mut self, page: &Page, scroll: f32) {
+    pub fn page(&mut self, page: &Page, scroll: f32, searching: bool) {
         let area = self.layout.page();
         let max = (page.height - area.h).max(0.0);
         let active = page.parts.iter().rev().find_map(|part| match part.action {
@@ -862,7 +1076,7 @@ impl Frame<'_> {
         self.canvas.clip(area);
         for part in &page.parts {
             if let Shape::Shortcut(label) = &part.shape {
-                let chosen = matches!(part.action, Some(Action::Jump(y)) if Some(y) == active);
+                let chosen = !searching && matches!(part.action, Some(Action::Jump(y)) if Some(y) == active);
                 self.shortcut(part.area, label, part.action, chosen);
                 continue;
             }
@@ -920,6 +1134,11 @@ impl Frame<'_> {
                 }
             }
             Shape::HistoryChart(values) => self.history_chart(area, values),
+            Shape::EventDot(category) => {
+                self.canvas.rect(Rect::new(middle - 0.5, area.y, 1., area.h), t.grid, 0.8);
+                self.canvas.circle((middle, y), 7., t.sheet);
+                self.canvas.circle((middle, y), 4., category.color(t));
+            }
             Shape::Card => self.canvas.rounded_rect(area, 14.0, t.sheet, 1.0),
             Shape::Line => self.canvas.rect(area, t.grid, 0.6),
             Shape::Title(text) => self.label(text, (area.x, y), bold(TEXT), t.text, Align::Left),

@@ -16,6 +16,7 @@ mod autostart;
 pub mod channel;
 mod connection;
 mod origin;
+mod speed;
 pub mod terminal;
 mod update;
 
@@ -60,6 +61,7 @@ pub fn host() -> Host {
         public_ip: update::public_ip,
         network: connection::snapshot,
         test_connection: connection::test,
+        test_speed: speed::test,
         update_command: update::command(),
         install_update: update::installer(),
         remote: None,
