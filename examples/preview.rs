@@ -152,7 +152,7 @@ fn main() {
             } else {
                 Vec::new()
             };
-            let owner = Arc::new(Owner { path: program(name), app, processes, ..Owner::default() });
+            let owner = Arc::new(Owner { path: program(name), app, processes });
             for (nth, mut remote) in remotes.into_iter().enumerate() {
                 match (*name, nth) {
                     ("FaceTime", _) => (remote.port, remote.protocol) = (3478, Protocol::Udp),

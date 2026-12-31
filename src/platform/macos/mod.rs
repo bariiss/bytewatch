@@ -801,8 +801,9 @@ extern "C" fn show_about(view: Id, selector: Sel, sender: Id) {
 }
 
 extern "C" fn show_settings(view: Id, selector: Sel, sender: Id) {
-    if let Some(app) = app().as_mut() {
-        app.show_settings();
+    let response = app().as_mut().map(App::show_native_settings);
+    if response == Some(Response::SettingsChanged) {
+        apply_settings();
     }
     open_window(view, selector, sender);
 }

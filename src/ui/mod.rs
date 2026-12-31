@@ -709,9 +709,6 @@ impl App {
 
     /// Stores what is not stored yet. Call this before the program ends.
     pub fn close(&mut self) {
-        if let Some(open) = &mut self.page {
-            open.speed_test = None;
-        }
         self.stop_monitors();
         self.desk = None;
         if !self.is_remote() {
@@ -1785,6 +1782,14 @@ impl App {
 
     fn button_width(&self, label: &str) -> f32 {
         button_width(&self.canvas, label)
+    }
+
+    /// The native Settings menu can be selected while a report is open.
+    pub fn show_native_settings(&mut self) -> Response {
+        if self.page.as_ref().is_some_and(|open| open.report.is_some()) {
+            return self.close_page().max(self.show_settings());
+        }
+        self.show_settings()
     }
 
     pub fn show_settings(&mut self) -> Response {
@@ -3808,6 +3813,31 @@ mod tests {
         assert_eq!(STOPS.load(Ordering::Relaxed), 2);
         assert!(app.speeds.latest.is_none());
         assert!(matches!(app.ip, [IpCheck::Idle, IpCheck::Idle]));
+
+        app.act(Action::PublicIp);
+        app.speeds.record(Speed { download: Some(250.), ..Speed::default() }, (app.host.now)());
+        app.act(Action::TestSpeed);
+        app.stop_monitors();
+        assert_eq!(STOPS.load(Ordering::Relaxed), 3);
+        assert_eq!(app.page.as_ref().unwrap().report, Some(Action::PublicIp));
+        assert!(app.page.as_ref().unwrap().speed_test.is_none());
+        assert_eq!(app.speeds.latest.unwrap().0.download, Some(250.));
+
+        app.act(Action::TestSpeed);
+        assert_eq!(app.show_native_settings(), Response::Redraw);
+        assert_eq!(STOPS.load(Ordering::Relaxed), 4);
+        assert!(app.page.as_ref().unwrap().report.is_none());
+    }
+
+    #[test]
+    fn native_settings_resizes_the_small_options_window() {
+        let mut app = app(&[]);
+        app.show_settings();
+        app.act(Action::SmallOptions);
+        assert!(app.is_small());
+        assert_eq!(app.show_native_settings(), Response::SettingsChanged);
+        assert!(!app.is_small());
+        assert!(app.page.as_ref().unwrap().report.is_none());
     }
 
     #[test]

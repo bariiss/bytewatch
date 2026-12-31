@@ -100,10 +100,9 @@ impl Monitors {
 
 impl App {
     pub fn stop_monitors(&mut self) {
-        if matches!(
-            self.page.as_ref().and_then(|p| p.report),
-            Some(Action::Fleet | Action::Workloads | Action::Processes)
-        ) {
+        let Some(open) = &mut self.page else { return };
+        open.speed_test = None;
+        if matches!(open.report, Some(Action::Fleet | Action::Workloads | Action::Processes)) {
             self.page = None;
         }
     }
