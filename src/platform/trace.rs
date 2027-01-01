@@ -16,7 +16,7 @@ use unix::probe;
 #[cfg(windows)]
 use windows::probe;
 
-const MAX: u8 = 24;
+pub(crate) const MAX: u8 = 24;
 const WAIT: Duration = Duration::from_millis(900);
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Hop {

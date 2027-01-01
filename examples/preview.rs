@@ -3,7 +3,7 @@
 //! Usage: cargo run --example preview -- OUT.png [light|dark] [WIDTHxHEIGHT] [VIEW] [LANGUAGE]
 //!
 //! VIEW is one of: apps app app-map app-inspector quality app-quality search about settings languages limit
-//! alerts alert slow small ports vpn vpn-app countries countries-map countries-zoom paths stream cables trace networks call ways menu version remote
+//! alerts alert slow small ports vpn vpn-app countries countries-map countries-zoom paths stream pin pick groups peers peer cables trace networks call ways menu version remote
 //! version-notice version-settings
 //! zoom history health travel sharing rates events commands processes fleet ip ip-start ip-button small-options small-selected small-empty idle settings-search
 
@@ -77,7 +77,10 @@ fn main() {
         folder: Folder(Some(folder.clone())),
         languages: vec![language],
         origins: Source { stamp: |_| None, origin },
-        now: if matches!(view.as_str(), "stream" | "cables" | "trace") {
+        now: if matches!(
+            view.as_str(),
+            "stream" | "pin" | "pick" | "cables" | "trace" | "groups" | "peers" | "peer"
+        ) {
             || Moment { seconds: 45240 + SAMPLE.load(std::sync::atomic::Ordering::Relaxed), ..now() }
         } else {
             now
@@ -148,7 +151,11 @@ fn main() {
         );
     for second in 0..125 {
         SAMPLE.store(second, std::sync::atomic::Ordering::Relaxed);
-        if matches!(view.as_str(), "stream" | "cables" | "trace") && second == 119 {
+        if matches!(
+            view.as_str(),
+            "stream" | "pin" | "pick" | "cables" | "trace" | "groups" | "peers" | "peer"
+        ) && second == 119
+        {
             app.render(width, height, 1., dark);
             app.handle(Event::Key(Key::Commands));
             let label = app.texts().flow_map;
@@ -179,6 +186,9 @@ fn main() {
             };
             let owner = Arc::new(Owner { path: program(name), app, processes });
             for (nth, mut remote) in remotes.into_iter().enumerate() {
+                if matches!(view.as_str(), "groups" | "peers" | "peer") && nth == 0 {
+                    remote.address = [8, 8, 4, 4].into();
+                }
                 match (*name, nth) {
                     ("FaceTime", _) => (remote.port, remote.protocol) = (3478, Protocol::Udp),
                     (_, 2) => remote.port = 80,
@@ -365,9 +375,50 @@ fn main() {
     if view == "sharing" {
         app.handle(Event::Key(Key::ScreenSharing));
     }
+    if matches!(view.as_str(), "pin" | "pick" | "groups" | "peers" | "peer") {
+        // Synthetic origin near Istanbul. Go through the same picker as a user.
+        app.render(width, height, 1., dark);
+        let side = if app.is_rtl() { width as f32 - 76. } else { 76. };
+        app.handle(Event::Click(side, 146.));
+        app.render(width, height, 1., dark);
+        let span = (width as f32 - 44.).min((height as f32 - 134.) * bytewatch::geo::MAP_ASPECT);
+        let x = width as f32 / 2. + span * 28.98 / 360.;
+        let y = (height as f32 + 46.) / 2. - span * (41.01 - 13.) / 360.;
+        app.handle(Event::PointerMoved(x, y));
+        if view == "pick" {
+            app.handle(Event::Scroll(-200. * 4_f32.ln()));
+        } else {
+            app.handle(Event::Click(x, y));
+            app.handle(Event::Release(x));
+        }
+    }
+    if matches!(view.as_str(), "groups" | "peers" | "peer") {
+        app.render(width, height, 1., dark);
+        let country = bytewatch::geo::place([8, 8, 8, 8].into()).country.expect("sample country");
+        let unit = bytewatch::geo::world().centroid(country).expect("label");
+        let span = (height as f32 * 0.46 - 12.)
+            .clamp(144., 518.)
+            .min((width as f32 - 202.) / bytewatch::geo::MAP_ASPECT);
+        let x = width as f32 / 2. + span * bytewatch::geo::MAP_ASPECT * (unit.0 - 0.5);
+        let y = 58. + span * unit.1;
+        app.handle(Event::Click(x, y));
+        app.handle(Event::Release(x));
+        let mut row = |index: f32| {
+            app.render(width, height, 1., dark);
+            let y = 131. + span + index * 46.;
+            app.handle(Event::Click(190., y));
+            app.handle(Event::Release(190.));
+        };
+        if view != "groups" {
+            row(0.);
+        }
+        if view == "peer" {
+            row(1.);
+        }
+    }
     if matches!(view.as_str(), "cables" | "trace") {
         app.render(width, height, 1., dark);
-        app.handle(Event::Click(76., 153.));
+        app.handle(Event::Click(76., 178.));
         if view == "trace" {
             app.render(width, height, 1., dark);
             let y =

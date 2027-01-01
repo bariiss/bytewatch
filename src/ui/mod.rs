@@ -274,6 +274,7 @@ enum Link {
     MapDirection(map_zoom::Direction),
     Paths,
     OpenStream,
+    PickOrigin,
     StreamButton(stream::Control),
     CountrySwitchBackground,
     Alert,
@@ -437,6 +438,8 @@ pub struct App {
     /// Whether the countries view shows the map instead of the chart.
     country_map: bool,
     paths: bool,
+    // Manual map coordinates are local to this session and never saved.
+    map_pin: Option<(f32, f32)>,
     stream: Option<stream::Stream>,
     map_zoom: map_zoom::Zoom,
     navigation: map_zoom::Navigation,
@@ -585,6 +588,7 @@ impl App {
             exact_connections: None,
             country_map: false,
             paths: false,
+            map_pin: None,
             stream: None,
             map_zoom: map_zoom::Zoom::default(),
             navigation: map_zoom::Navigation::default(),
@@ -971,6 +975,7 @@ impl App {
         if self.settings.privacy || self.is_remote() {
             self.stream = None;
             self.paths = false;
+            self.map_pin = None;
         }
         self.poll_profile_network();
         if self.settings.privacy || !self.settings.monitor_outages || self.is_remote() {
@@ -1074,6 +1079,7 @@ impl App {
     pub fn handle(&mut self, event: Event) -> Response {
         if event == Event::Key(Key::ScreenSharing) {
             self.sharing = !self.sharing;
+            self.map_pin = None;
             self.stream = None;
             self.menu = None;
             self.pointer = None;
@@ -1718,6 +1724,13 @@ impl App {
             Link::Group(group) if group == self.group => self.sort_by(SortBy::Name),
             Link::Group(group) => self.group(group),
             Link::OpenStream => return self.open_stream(),
+            Link::PickOrigin => {
+                let response = self.open_stream();
+                if let Some(s) = &mut self.stream {
+                    s.picking = true;
+                }
+                return response;
+            }
             Link::Paths => {
                 if !self.settings.privacy && !self.is_remote() {
                     self.paths = !self.paths;
@@ -5027,9 +5040,9 @@ mod tests {
         tap(&mut app, Control::Fiber);
         assert!(app.stream.as_ref().unwrap().fiber);
         let peer = [8, 8, 8, 8].into();
-        let row = link(&mut app, &Link::StreamButton(Control::Inspect(peer)));
+        let row = link(&mut app, &Link::StreamButton(Control::Inspect("Browser".into(), peer)));
         assert_eq!(
-            app.links.iter().filter(|(_, l)| matches!(l, Link::StreamButton(Control::Inspect(_)))).count(),
+            app.links.iter().filter(|(_, l)| matches!(l, Link::StreamButton(Control::Inspect(..)))).count(),
             1
         );
         click(&mut app, row);
@@ -5064,6 +5077,154 @@ mod tests {
     }
 
     #[test]
+    fn country_drilldown_combines_ports_by_app_and_keeps_a_shared_ip_separate() {
+        use stream::{Control, LogRow};
+        let mut app = app(&[]);
+        app.open_stream();
+        let now = (app.host.now)();
+        let mut second = usage("Browser", 20, 3);
+        second.remote.as_mut().unwrap().port = 80;
+        let mut other = usage("Browser", 15, 7);
+        other.remote.as_mut().unwrap().address = [8, 8, 4, 4].into();
+        let mut abroad = usage("Browser", 200, 100);
+        abroad.remote.as_mut().unwrap().address = [193, 140, 0, 1].into();
+        let sample = Reading {
+            apps: vec![usage("Mail", 99, 11), usage("Browser", 10, 2), second, other, abroad],
+            complete: true,
+            ..Reading::default()
+        };
+        app.record_stream(now, &sample, 1.);
+        let ip = [8, 8, 8, 8].into();
+        let country = geo::place(ip).country.unwrap();
+        let area = link(&mut app, &Link::Destination(Destination::Country(country)));
+        click(&mut app, area);
+        app.handle(Event::Release(center(area).0));
+        let log = app.stream.as_ref().unwrap();
+        assert_eq!(log.country, Some(country));
+        let (entries, flows) = log.filtered(app.language);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(flows[0].1.total, Traffic { rx: 144, tx: 23 });
+        let rows = log.rows(&entries);
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(rows[1], LogRow::App { ips: 2, traffic: Traffic { rx: 45, tx: 12 }, .. }));
+        let toggle = link(&mut app, &Link::StreamButton(Control::Expand("Browser".to_owned())));
+        click(&mut app, toggle);
+        let log = app.stream.as_ref().unwrap();
+        let rows = log.rows(&log.filtered(app.language).0);
+        assert_eq!(rows.len(), 4);
+        assert!(matches!(rows[0], LogRow::App { expanded: true, .. }));
+        let LogRow::Peer(peer) = &rows[1] else { panic!("Expected the busiest peer first") };
+        assert_eq!(peer.ip, ip);
+        assert_eq!(peer.traffic, Traffic { rx: 30, tx: 5 });
+        assert_eq!(peer.ports.len(), 2);
+        let area = link(&mut app, &Link::StreamButton(Control::Inspect("Browser".to_owned(), ip)));
+        click(&mut app, area);
+        app.render(560, 460, 1., true);
+        assert!(app.stream.as_ref().unwrap().inspecting());
+        assert!(app.links.iter().any(|(_, l)| matches!(l, Link::StreamButton(Control::Probe))));
+        assert!(!app.links.iter().any(|(_, l)| matches!(l, Link::MapZoom(_))));
+        assert!(app.map_delay().is_none());
+        key(&mut app, Key::Escape);
+        assert_eq!(app.stream.as_ref().unwrap().expanded.as_deref(), Some("Browser"));
+        key(&mut app, Key::Escape);
+        assert!(app.stream.as_ref().unwrap().expanded.is_none());
+        key(&mut app, Key::Escape);
+        assert!(app.stream.as_ref().unwrap().country.is_none());
+        assert!(app.stream.as_ref().unwrap().records.len() == 5);
+    }
+
+    #[test]
+    fn observed_asns_preserve_gaps_and_do_not_add_an_unseen_destination() {
+        let mut hops = Vec::new();
+        for address in
+            [Some([8, 8, 8, 8]), Some([8, 8, 4, 4]), None, Some([192, 168, 1, 1]), Some([1, 1, 1, 1])]
+        {
+            hops.push(crate::platform::trace::Hop {
+                number: hops.len() as u8 + 1,
+                address: address.map(Into::into),
+                ms: None,
+                unreachable: false,
+            });
+        }
+        assert_eq!(stream::asn_path(&hops), "AS15169 → … → AS13335");
+        assert_eq!(stream::asn_path(&hops[..3]), "AS15169 → …");
+        assert!(stream::asn_path(&[]).is_empty());
+    }
+
+    #[test]
+    fn picking_an_origin_uses_world_coordinates_without_a_lookup_or_a_drag_click() {
+        use stream::Control;
+        for lang in [Language::Turkish, Language::Arabic] {
+            let mut app = app(&["Mail"]);
+            app.language = lang;
+            app.open_stream();
+            assert!(app.stream_layer().unwrap().origin().is_none());
+            let tap = |app: &mut App, c| {
+                let button = link(app, &Link::StreamButton(c));
+                let (x, y) = center(button);
+                let x = if app.is_rtl() { app.size.0 - x } else { x };
+                app.handle(Event::Click(x, y));
+                app.handle(Event::Release(x));
+            };
+            tap(&mut app, Control::Pick);
+            app.render(860, 640, 1., true);
+            let mut layout = app.layout();
+            layout.plot = stream::plot(layout, true);
+            let (x, y) = center(layout.plot);
+            app.handle(Event::Click(x, y));
+            app.handle(Event::PointerMoved(x + 15., y - 15.));
+            app.handle(Event::Release(x + 15.));
+            assert!(app.map_pin.is_none());
+            assert!(app.stream.as_ref().unwrap().picking);
+            app.handle(Event::Text('+'));
+            let map = app.stream.as_ref().unwrap().zoom.bounds(layout);
+            let unit = (
+                (180. + 28.98) / 360.,
+                (geo::TOP_LATITUDE - 41.01) / (geo::TOP_LATITUDE - geo::BOTTOM_LATITUDE),
+            );
+            let (x, y) = (map.x + unit.0 * map.w, map.y + unit.1 * map.h);
+            app.handle(Event::PointerMoved(x, y));
+            app.render(860, 640, 1., true);
+            app.handle(Event::Click(x, y));
+            app.handle(Event::Release(x));
+            let pin = app.stream_layer().unwrap().origin().unwrap();
+            assert!((pin.0 - unit.0).abs() < 0.00001 && (pin.1 - unit.1).abs() < 0.00001);
+            assert!(!app.stream.as_ref().unwrap().picking);
+            assert!(app.ip.iter().all(|v| matches!(v, IpCheck::Idle)));
+            tap(&mut app, Control::Pick);
+            key(&mut app, Key::Escape);
+            assert_eq!(app.map_pin, Some(pin));
+            let info = IpInfo { public: [8, 8, 8, 8].into(), local: [192, 168, 1, 1].into() };
+            app.ip[0] = IpCheck::Finished(Some(info), (app.host.now)());
+            assert_eq!(app.stream_layer().unwrap().origin(), Some(pin));
+            tap(&mut app, Control::Unpin);
+            let country = geo::place(info.public).country.unwrap();
+            assert_eq!(app.stream_layer().unwrap().origin(), geo::world().centroid(country));
+            app.map_pin = Some(pin);
+            key(&mut app, Key::ScreenSharing);
+            assert!(app.map_pin.is_none());
+        }
+    }
+
+    #[test]
+    fn unknown_exit_offers_an_origin_instead_of_showing_paths() {
+        let mut app = app(&["Mail"]);
+        app.group(Group::Countries);
+        app.show_country_map(true);
+        let button = link(&mut app, &Link::PickOrigin);
+        assert!(!app.links.iter().any(|(_, l)| matches!(l, Link::Paths)));
+        click(&mut app, button);
+        assert!(app.stream.as_ref().unwrap().picking);
+        assert!(app.stream_layer().unwrap().origin().is_none());
+        key(&mut app, Key::Escape);
+        assert!(app.map_pin.is_none());
+        app.map_pin = Some((0.4, 0.5));
+        app.settings.privacy = true;
+        app.apply_settings();
+        assert!(app.map_pin.is_none());
+    }
+
+    #[test]
     fn traffic_map_respects_privacy_and_never_chooses_between_conflicting_exits() {
         use stream::Control;
         let mut app = app(&[]);
@@ -5075,6 +5236,7 @@ mod tests {
         assert!(app.stream_layer().unwrap().exit.is_some());
         app.ip[1] = info([193, 140, 0, 1]);
         assert!(app.stream_layer().unwrap().exit.is_none());
+        assert!(app.stream_layer().unwrap().origin().is_none());
         app.ip = [IpCheck::Idle, IpCheck::Idle];
         app.open_stream();
         let area = link(&mut app, &Link::StreamButton(Control::Locate));

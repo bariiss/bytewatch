@@ -2,13 +2,102 @@
 use super::{
     Align, Color, Destination, Field, Frame, Link, MapView, Rect, bold, destination_name, route_name,
 };
-use crate::ui::stream::{self, Control, Entry, LINE, Layer, Stream};
+use crate::ui::stream::{self, Control, Entry, LINE, Layer, LogRow, Stream};
+mod peers;
 use crate::{
     geo,
     platform::trace::{self, State},
 };
 
+fn coordinates((x, y): (f32, f32)) -> String {
+    let lat = geo::TOP_LATITUDE - y * (geo::TOP_LATITUDE - geo::BOTTOM_LATITUDE);
+    let lon = x * 360. - 180.;
+    format!("{lat:.2}°, {lon:.2}°")
+}
+
 impl Frame<'_> {
+    fn pick_origin_screen(&mut self, s: &Stream) {
+        let (t, theme, plot) = (self.texts, self.theme, self.layout.plot);
+        self.page_toolbar(t.pick_origin, t.cancel, None);
+        self.links.push((
+            self.layout.done_button(self.button_width(t.cancel)),
+            Link::StreamButton(Control::Cancel),
+        ));
+        let help = self.canvas.elide(t.pick_origin_help, 13., plot.w - 36.);
+        self.label(&help, (plot.w / 2., plot.y - 16.), 13., theme.muted, Align::Center);
+        let view = MapView { zoom: s.zoom, layer: None, direction: s.direction, sum: 0 };
+        let controls = self.zoom_track(self.country_switch_areas().0);
+        self.cursor = None;
+        self.canvas.rounded_rect(Rect::new(10., plot.y, plot.w - 20., plot.h), 16., theme.sheet, 1.);
+        self.destination_map(&[], view, None, controls, None);
+        let mirror = self.canvas.mirror;
+        let map = s.zoom.bounds(self.layout);
+        self.canvas.mirror = false;
+        self.canvas.clip(plot);
+        let mut used = vec![if mirror { self.canvas.flip(controls) } else { controls }];
+        for shape in geo::world().shapes() {
+            for ring in &shape.rings {
+                let mut line = super::map::project_ring(map, plot, ring);
+                if let Some(&start) = line.first() {
+                    line.push(start);
+                    self.canvas.polyline(&line, 0.65, theme.muted);
+                }
+            }
+        }
+        if s.zoom.factor >= 2. {
+            for c in geo::world().shapes().iter().filter_map(|shape| shape.code) {
+                let Some(unit) = geo::world().centroid(c) else { continue };
+                let (x, y) = super::map::on_map(map, unit);
+                if !plot.contains((x, y)) {
+                    continue;
+                }
+                let name = c.name(self.language);
+                let w = self.canvas.text_width(name, 11.5);
+                let r = Rect::new(x - w / 2., y - 8., w, 16.);
+                if r.x >= plot.x + 10.
+                    && r.right() <= plot.right() - 10.
+                    && r.y >= plot.y
+                    && r.bottom() <= plot.bottom()
+                    && !used.iter().any(|&old| super::map::overlaps(old, r, 5.))
+                {
+                    self.canvas.rounded_rect(r, 5., theme.sheet, 0.8);
+                    self.label(name, (x, y), 11.5, theme.text, Align::Center);
+                    used.push(r);
+                }
+            }
+        }
+        self.canvas.clip_none();
+        self.canvas.mirror = mirror;
+        self.zoom_controls(s.zoom.factor);
+        let pointer = self
+            .pointer
+            .filter(|&p| !controls.contains(p))
+            .map(|(x, y)| if mirror { (plot.w - x, y) } else { (x, y) });
+        if let Some(p) = pointer
+            && let Some(unit) = s.map_unit(self.layout, p)
+        {
+            let name = geo::world().country_at(unit).map(|c| c.name(self.language)).unwrap_or(t.map_pin);
+            let label = format!("{} · {}", name, coordinates(unit));
+            self.label(
+                &label,
+                (plot.w / 2., self.layout.footer.y + 18.),
+                bold(13.),
+                theme.text,
+                Align::Center,
+            );
+            self.canvas.mirror = false;
+            self.canvas.clip(plot);
+            if let Some(c) = geo::world().country_at(unit) {
+                let outline = super::map::outlines_of(s.zoom.bounds(self.layout), plot, c);
+                self.canvas.polygons(outline, theme.accent, 0.60);
+            }
+            self.canvas.circle(p, 6., theme.surface);
+            self.canvas.circle(p, 4., 0xf58b28);
+            self.canvas.clip_none();
+            self.canvas.mirror = mirror;
+        }
+    }
+
     fn chip(&mut self, area: Rect, text: &str, selected: bool, link: Link) {
         let t = self.theme;
         let fill = if selected {
@@ -45,21 +134,33 @@ impl Frame<'_> {
         } else {
             Rect { y: toggle.bottom() + 6., ..toggle }
         };
-        self.chip(toggle, t.paths, layer.enabled, Link::Paths);
+        if layer.origin().is_some() {
+            self.chip(toggle, t.paths, layer.enabled, Link::Paths);
+        } else {
+            self.chip(toggle, t.pick_origin, false, Link::PickOrigin);
+        }
         self.chip(open, t.flow_map, false, Link::OpenStream);
-        if layer.enabled && plot.h >= 102. {
-            let caption = layer.exit.map_or(t.this_computer, |c| c.name(self.language));
-            let caption = self.canvas.elide(caption, 11., 94.);
-            self.label(&caption, (109., plot.bottom() - 17.), 11., self.theme.text, Align::Right);
+        if layer.enabled && plot.h >= 102. && layer.origin().is_some() {
+            let caption = if layer.pin.is_some() {
+                t.map_pin
+            } else {
+                layer.exit.map_or(t.flow_exit, |c| c.name(self.language))
+            };
+            let caption = self.canvas.elide(caption, 11., 112.);
+            self.label(&caption, (22., toggle.bottom() + 52.), 11., self.theme.muted, Align::Left);
         }
     }
 
     pub(in crate::ui) fn stream_screen(&mut self, s: &mut Stream, layer: Layer, checking: bool) {
         let (t, theme) = (self.texts, self.theme);
         let width = self.layout.width;
-        let plot = stream::plot(self.layout);
+        let plot = stream::plot(self.layout, s.picking);
         self.layout.plot = plot;
-        if s.trace.is_some() {
+        if s.picking {
+            self.pick_origin_screen(s);
+            return;
+        }
+        if s.trace.is_some() && !s.inspecting() {
             self.trace_screen(s);
             return;
         }
@@ -85,6 +186,7 @@ impl Frame<'_> {
         }
 
         let (entries, flows) = s.filtered(self.language);
+        let rows = s.rows(&entries);
         let direction = s.direction;
         let sum = flows.iter().map(|(_, f)| direction.bytes(*f)).sum::<u64>();
         let view = MapView { zoom: s.zoom, direction, sum, layer: Some(layer) };
@@ -97,6 +199,7 @@ impl Frame<'_> {
         let hover = self
             .pointer
             .filter(|p| p.1 >= plot.bottom() + 44. && p.1 < self.layout.footer.y)
+            .filter(|_| s.country.is_none())
             .and_then(|p| entries.get(((p.1 - plot.bottom() - 44. + s.scroll) / LINE) as usize))
             .and_then(|e| flows.iter().position(|(d, _)| *d == e.destination));
         let map = self.destination_map(&flows, view, hover, avoid, s.cables());
@@ -105,37 +208,49 @@ impl Frame<'_> {
         self.direction_controls(direction);
         let sum = self.units.bytes(sum as f64);
         self.label(&sum, (switch.x + switch.w / 2., switch.y + 15.), bold(14.), theme.text, Align::Center);
-        let src = layer
-            .exit
-            .map_or(if layer.missing { t.unknown_value } else { t.this_computer }, |c| c.name(self.language));
-        self.label(t.flow_exit, (25., plot.y + 21.), 11., theme.muted, Align::Left);
-        let src = self.canvas.elide(src, bold(13.), 120.);
-        self.label(&src, (25., plot.y + 41.), bold(13.), theme.text, Align::Left);
-        let action = if checking {
-            t.checking
-        } else if layer.exit.is_some() {
-            t.refresh_ip
+        let (kind, src) = if let Some(unit) = layer.pin {
+            (t.map_pin, coordinates(unit))
         } else {
-            t.check_ip
+            (
+                t.flow_exit,
+                layer
+                    .exit
+                    .map_or(if checking { t.checking } else { t.unknown_value }, |c| c.name(self.language))
+                    .to_owned(),
+            )
         };
+        let kind = self.canvas.elide(kind, 11., 122.);
+        self.label(&kind, (25., plot.y + 16.), 11., theme.muted, Align::Left);
+        let src = self.canvas.elide(&src, bold(13.), 122.);
+        self.label(&src, (25., plot.y + 34.), bold(13.), theme.text, Align::Left);
+        let (action, control) = if layer.pin.is_some() {
+            (t.remove_pin, Control::Unpin)
+        } else if checking {
+            (t.checking, Control::Locate)
+        } else if layer.exit.is_some() {
+            (t.refresh_ip, Control::Locate)
+        } else {
+            (t.check_ip, Control::Locate)
+        };
+        self.chip(Rect::new(20., plot.y + 50., 126., 27.), action, false, Link::StreamButton(control));
         self.chip(
-            Rect::new(20., plot.y + 56., 126., 27.),
-            action,
+            Rect::new(20., plot.y + 82., 126., 27.),
+            t.pick_origin,
             false,
-            Link::StreamButton(Control::Locate),
+            Link::StreamButton(Control::Pick),
         );
-        if layer.exit.is_none() {
-            let device = self.canvas.elide(t.this_computer, 11., 94.);
-            self.label(&device, (109., plot.bottom() - 17.), 11., theme.text, Align::Right);
-        }
         let y = plot.bottom() + 22.;
         self.canvas.circle((24., y), 4., if s.paused { theme.upload } else { theme.good });
-        let live = if s.paused { t.pause_processes } else { t.flow_live };
+        let live = if s.paused || s.inspecting() { t.paused_sample } else { t.flow_live };
         let status = format!(
             "{} · {}{}",
             live,
-            entries.len(),
-            if s.limited && s.query.is_empty() && s.country.is_none() { "+" } else { "" }
+            if s.country.is_some() {
+                rows.iter().filter(|r| matches!(r, LogRow::App { .. })).count()
+            } else {
+                entries.len()
+            },
+            if s.limited { "+" } else { "" }
         );
         let status = self.canvas.elide(&status, bold(13.), 120.);
         self.label(&status, (35., y), bold(13.), theme.text, Align::Left);
@@ -162,7 +277,7 @@ impl Frame<'_> {
         let top = y + 22.;
         let list = Rect::new(10., top, width - 20., (self.layout.footer.y - top).max(0.));
         self.canvas.rounded_rect(list, 14., theme.sheet, 1.);
-        let maximum = (entries.len() as f32 * LINE - list.h).max(0.);
+        let maximum = (rows.len() as f32 * LINE - list.h).max(0.);
         let scroll = s.scroll.clamp(0., maximum);
         if entries.is_empty() {
             let message = if s.query.is_empty() {
@@ -176,24 +291,44 @@ impl Frame<'_> {
         self.canvas.clip(list);
         let first = (scroll / LINE) as usize;
         let hovered = map.hovered.and_then(|i| flows.get(i)).map(|(d, _)| *d);
-        for (index, e) in entries.iter().enumerate().skip(first).take((list.h / LINE).ceil() as usize + 1) {
+        for (index, row) in rows.iter().enumerate().skip(first).take((list.h / LINE).ceil() as usize + 1) {
             let line = Rect::new(list.x, top + index as f32 * LINE - scroll, list.w, LINE);
-            let ip = e.remote.map(|p| p.address).filter(|&ip| trace::allowed(ip));
-            self.stream_row(line, e, hovered == Some(e.destination), ip.is_some());
-            if let Some(ip) = ip {
+            let action = match row {
+                LogRow::Sample(e) => {
+                    let ip = e.remote.map(|p| p.address).filter(|&ip| trace::allowed(ip));
+                    self.stream_row(line, e, hovered == Some(e.destination), ip.is_some());
+                    ip.map(|ip| Control::Inspect(e.app.clone(), ip))
+                }
+                _ => self.group_row(line, row),
+            };
+            if let Some(button) = action {
                 let y = line.y.max(top);
                 let h = line.bottom().min(list.bottom()) - y;
                 if h > 0. {
-                    self.links
-                        .push((Rect::new(list.x, y, list.w, h), Link::StreamButton(Control::Inspect(ip))));
+                    self.links.push((Rect::new(list.x, y, list.w, h), Link::StreamButton(button)));
                 }
             }
         }
         self.canvas.clip_none();
         self.scrollbar(list, maximum, scroll);
-        s.scroll = scroll;
-        let hint = self.canvas.elide(if s.fiber { Self::credit(s) } else { t.flow_help }, 11.5, width - 28.);
+        let help = if s.fiber {
+            Self::credit(s)
+        } else if s.country.is_some() {
+            t.group_help
+        } else {
+            t.flow_help
+        };
+        let hint = self.canvas.elide(help, 11.5, width - 28.);
         self.label(&hint, (width / 2., self.layout.footer.y + 18.), 11.5, theme.muted, Align::Center);
+        if s.inspecting()
+            && let Some(trace) = &s.trace
+            && let Some(peer) = stream::peers(&entries, &s.inspected_app)
+                .into_iter()
+                .find(|p| p.ip.to_canonical() == trace.target)
+        {
+            self.peer_card(&peer);
+        }
+        s.scroll = scroll;
         if s.confirm {
             self.links.clear();
             self.canvas.rect(Rect::new(0., 0., width, self.layout.footer.bottom()), theme.surface, 0.82);
@@ -289,7 +424,7 @@ impl Frame<'_> {
     }
 
     fn cable_controls(&mut self, s: &Stream) {
-        let y = self.layout.plot.y + if s.trace.is_some() { 12. } else { 89. };
+        let y = self.layout.plot.y + if s.trace.is_some() && !s.inspecting() { 12. } else { 114. };
         self.chip(
             Rect::new(20., y, 126., 27.),
             self.texts.flow_fiber,
@@ -358,15 +493,7 @@ impl Frame<'_> {
             State::Incomplete => t.trace_partial,
             State::Unavailable => t.trace_blocked,
         };
-        let status = if tr.state == State::Ready {
-            let place = geo::place(tr.target);
-            let country = place.country.map_or(t.unknown_value, |c| c.name(self.language));
-            place
-                .network
-                .map_or_else(|| country.to_owned(), |n| format!("{country} · AS{} · {}", n.number, n.name))
-        } else {
-            format!("{status} · {}", tr.hops.len())
-        };
+        let status = format!("{status} · {} / {}", tr.hops.len(), trace::MAX);
         let status = self.canvas.elide(&status, bold(14.), width - 215.);
         self.label(&status, (24., y), bold(14.), theme.text, Align::Left);
         let running = tr.state == State::Running;
@@ -376,21 +503,29 @@ impl Frame<'_> {
             !running,
             Link::StreamButton(if running { Control::Back } else { Control::Probe }),
         );
-        let top = y + 22.;
+        let path = stream::asn_path(&tr.hops);
+        let path = if path.is_empty() { status.as_str() } else { path.as_str() };
+        let path = self.canvas.elide(&format!("ASN    {path}"), bold(12.5), width - 48.);
+        self.label(&path, (24., y + 30.), bold(12.5), theme.text, Align::Left);
+        let top = y + 48.;
         let list = Rect::new(10., top, width - 20., (self.layout.footer.y - top).max(0.));
         self.canvas.rounded_rect(list, 14., theme.sheet, 1.);
         self.canvas.clip(list);
         if tr.hops.is_empty() {
-            let lines = self.canvas.wrap(t.trace_help, 13., list.w - 64.);
-            for (i, line) in lines.iter().enumerate() {
-                self.label(
-                    line,
-                    (width / 2., top + list.h / 2. + (i as f32 - (lines.len() as f32 - 1.) * 0.5) * 19.),
-                    13.,
-                    theme.muted,
-                    Align::Center,
-                );
-            }
+            let place = geo::place(tr.target);
+            let country = place.country.map_or(t.unknown_value, |c| c.name(self.language));
+            let data = place
+                .network
+                .map_or_else(|| country.to_owned(), |n| format!("{country} · AS{} · {}", n.number, n.name));
+            let data = self.canvas.elide(&data, 13., list.w - 30.);
+            self.label(
+                &tr.target.to_string(),
+                (width / 2., top + list.h / 2. - 12.),
+                bold(14.),
+                theme.text,
+                Align::Center,
+            );
+            self.label(&data, (width / 2., top + list.h / 2. + 12.), 13., theme.muted, Align::Center);
         }
         let maximum = (tr.hops.len() as f32 * LINE - list.h).max(0.);
         let scroll = tr.scroll.min(maximum);

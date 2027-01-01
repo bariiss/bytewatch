@@ -467,12 +467,23 @@ traffic for which the system did not tell the address, or whose address is in no
 
 ### Traffic map and route checks
 
-In the local **Countries → Map** view, turn on **Paths** for a single origin
-and one line per destination country. Line width reflects the selected
-direction's share. A separate device marker stands in for an unknown exit.
-**Check my IP** is optional and uses the [My IP](#my-ip) service only with
-your consent. A stale result or conflicting exit countries leave the origin
-at the device marker. An exit may belong to a proxy or VPN.
+In **Countries → Map** and **Traffic map**, destination circles show the
+share of traffic attributed to each country. When the origin is unknown,
+only the destinations appear. There are two ways to draw lines from a
+single origin.
+
+- Choose **Pick origin**, zoom in and click the map. The pin marks your
+  chosen starting point. It stays in memory on this device for this session
+  and takes precedence over IP estimates. **Remove pin** restores the IP
+  estimate if one is available. Privacy mode and screen sharing clear the pin.
+- Choose **Check my IP** to use the [My IP](#my-ip) service with your consent.
+  The marker represents the estimated exit country, which may belong to a
+  VPN or proxy. The lookup provides no city coordinates. Stale or conflicting
+  country estimates leave the origin blank.
+
+Use **Paths** on the country map to toggle the lines. Their width reflects
+the selected direction's share. The destination percentages describe the
+remote endpoints regardless of the chosen origin.
 
 Open **Traffic map** from the map or the commands menu. A new log starts
 when you open it. Each row is a sample of transferred bytes, with a time,
@@ -483,15 +494,24 @@ A plus sign indicates limited coverage. Pausing or inspecting a peer freezes
 that snapshot. Closing the view discards it. Privacy mode, screen sharing
 and remote windows disable the log.
 
-Select a public peer marked with a chevron. Review the numeric address and
-choose **Trace route** to send up to 24 ICMP echo requests, one per hop
+Selecting a country groups the retained samples by app. Expand an app to
+see traffic per IP, combining repeated samples and different ports for the
+same address. The totals cover only the current filters and retained log.
+Clear the country filter to return to individual samples.
+
+Select a public IP to review its network, ports, first and last sample times
+and byte counts in a card. This uses local data. Choose **Trace route** to
+send up to 24 ICMP echo requests, one per hop
 limit, with a 900 ms reply timeout each. Cancel or leave the page to stop
 after the current request. Bytewatch uses datagram sockets on macOS and Linux
 and IP Helper on Windows. No external command, DNS lookup, additional
 package or privilege prompt is involved. OS policy may block ICMP.
 
 The blue ring marks the estimated destination. Orange segments connect
-consecutive responses with known countries. Missing replies leave gaps.
+consecutive responses with known countries. The ASN summary lists networks
+associated with responding hops and combines consecutive repeats. An
+ellipsis marks missing replies or an unknown ASN. This is a sample of
+observed routers and cannot establish a complete BGP path.
 Times measure a round trip from this computer. One missing reply cannot
 establish packet loss. VPNs, load balancing and anycast can change the
 path or the apparent country. The app's existing connection may use a

@@ -5,9 +5,9 @@ use super::{
     map_zoom::{self, Direction, Zoom},
 };
 use crate::geo::{self, Country};
-use crate::model::{Reading, Remote, Route, Traffic};
+use crate::model::{Protocol, Reading, Remote, Route, Traffic};
 use crate::platform::trace::{self, Trace};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::IpAddr;
 
 const LIMIT: usize = 400;
@@ -17,14 +17,40 @@ pub(super) const LINE: f32 = 46.;
 pub(super) struct Layer {
     pub enabled: bool,
     pub exit: Option<Country>,
-    pub missing: bool,
+    pub pin: Option<(f32, f32)>,
     pub expanded: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+impl Layer {
+    pub fn origin(self) -> Option<(f32, f32)> {
+        self.pin.or_else(|| self.exit.and_then(|c| geo::world().centroid(c)))
+    }
+}
+
+/// Collapse consecutive replies inside one network. Keep gaps where the
+/// router did not answer or the local address database has no ASN.
+pub(super) fn asn_path(hops: &[trace::Hop]) -> String {
+    let mut path: Vec<_> =
+        hops.iter().map(|h| h.address.and_then(|ip| geo::place(ip).network).map(|n| n.number)).collect();
+    path.dedup();
+    path.into_iter()
+        .map(|n| n.map_or_else(|| "…".to_owned(), |n| format!("AS{n}")))
+        .collect::<Vec<_>>()
+        .join(" → ")
+}
+
+enum MapClick {
+    Filter(Country),
+    Pin((f32, f32)),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Control {
+    Pick,
+    Unpin,
     Fiber,
-    Inspect(IpAddr),
+    Expand(String),
+    Inspect(String, IpAddr),
     Probe,
     Back,
     Done,
@@ -41,6 +67,7 @@ pub(super) enum Control {
 pub(super) struct Entry {
     pub at: Moment,
     pub app: String,
+    pub path: String,
     pub remote: Option<Remote>,
     pub destination: Destination,
     pub route: Option<Route>,
@@ -48,9 +75,50 @@ pub(super) struct Entry {
     pub seconds: f64,
 }
 
+pub(super) enum LogRow<'a> {
+    Sample(&'a Entry),
+    App { entry: &'a Entry, traffic: Traffic, ips: usize, expanded: bool },
+    Peer(Peer<'a>),
+}
+
+pub(super) struct Peer<'a> {
+    pub latest: &'a Entry,
+    pub first: Moment,
+    pub ip: IpAddr,
+    pub traffic: Traffic,
+    pub ports: BTreeSet<(Protocol, u16)>,
+}
+
+impl Peer<'_> {
+    pub fn services(&self) -> String {
+        self.ports.iter().map(|(proto, port)| format!("{port} {proto}")).collect::<Vec<_>>().join(" · ")
+    }
+}
+
+pub(super) fn peers<'a>(entries: &[&'a Entry], name: &str) -> Vec<Peer<'a>> {
+    let mut peers = HashMap::new();
+    for &e in entries.iter().filter(|e| e.app == name) {
+        let Some(remote) = e.remote else { continue };
+        let ip = remote.address;
+        let peer = peers.entry(ip).or_insert_with(|| Peer {
+            latest: e,
+            first: e.at,
+            ip,
+            traffic: Traffic::default(),
+            ports: BTreeSet::new(),
+        });
+        peer.traffic += e.traffic;
+        peer.first = e.at;
+        peer.ports.insert((remote.protocol, remote.port));
+    }
+    peers.into_values().collect()
+}
+
 #[derive(Default)]
 pub(super) struct Stream {
     pub trace: Option<Trace>,
+    pub expanded: Option<String>,
+    pub inspected_app: String,
     pub fiber: bool,
     pub extra: IpCheck<Vec<geo::fiber::Edge>>,
     pub records: VecDeque<Entry>,
@@ -64,11 +132,16 @@ pub(super) struct Stream {
     pub query: String,
     pub editing: bool,
     pub confirm: bool,
+    pub picking: bool,
     pub scroll: f32,
-    drag: Option<((f32, f32), Option<Country>)>,
+    drag: Option<((f32, f32), Option<MapClick>)>,
 }
 
-pub(super) fn plot(layout: Layout) -> Rect {
+pub(super) fn plot(layout: Layout, picking: bool) -> Rect {
+    if picking {
+        let top = layout.title_bar().bottom() + 32.;
+        return Rect::new(0., top, layout.width, (layout.footer.y - top).max(1.));
+    }
     Rect::new(
         0.,
         layout.title_bar().bottom(),
@@ -80,6 +153,49 @@ pub(super) fn plot(layout: Layout) -> Rect {
 }
 
 impl Stream {
+    // Expand a single application, retaining a stable top row as new samples arrive.
+    pub fn rows<'a>(&self, entries: &[&'a Entry]) -> Vec<LogRow<'a>> {
+        if self.country.is_none() {
+            return entries.iter().copied().map(LogRow::Sample).collect();
+        }
+        let mut apps = HashMap::new();
+        for &entry in entries {
+            let group = apps
+                .entry(entry.app.as_str())
+                .or_insert_with(|| (entry, Traffic::default(), BTreeSet::new()));
+            group.1 += entry.traffic;
+            if let Some(r) = entry.remote {
+                group.2.insert(r.address);
+            }
+        }
+        let expanded = |e: &Entry| self.expanded.as_ref() == Some(&e.app);
+        let rank =
+            |traffic| std::cmp::Reverse(self.direction.bytes(Flow { total: traffic, ..Flow::default() }));
+        let mut apps = apps.into_values().collect::<Vec<_>>();
+        apps.sort_by_key(|(e, t, _)| (!expanded(e), rank(*t), e.app.as_str()));
+        let mut rows = Vec::new();
+        for (entry, traffic, ips) in apps {
+            let expanded = expanded(entry);
+            rows.push(LogRow::App { entry, traffic, ips: ips.len(), expanded });
+            if expanded {
+                let mut targets = peers(entries, &entry.app);
+                targets.sort_by_key(|p| (rank(p.traffic), p.ip));
+                rows.extend(targets.into_iter().map(LogRow::Peer));
+            }
+        }
+        rows
+    }
+
+    pub fn inspecting(&self) -> bool {
+        self.trace.as_ref().is_some_and(|t| t.state == trace::State::Ready)
+    }
+
+    pub fn map_unit(&self, layout: Layout, point: (f32, f32)) -> Option<(f32, f32)> {
+        let map = self.zoom.bounds(layout);
+        (layout.plot.contains(point) && map.contains(point))
+            .then_some(((point.0 - map.x) / map.w, (point.1 - map.y) / map.h))
+    }
+
     pub fn cables(&self) -> Option<&[geo::fiber::Edge]> {
         self.fiber.then_some(match &self.extra {
             IpCheck::Finished(Some(lines), _) => lines.as_slice(),
@@ -119,6 +235,7 @@ impl Stream {
             self.records.push_front(Entry {
                 at: now,
                 app: usage.owner.app.name.clone(),
+                path: usage.owner.path.clone(),
                 remote: usage.remote,
                 route: usage.route,
                 traffic: usage.traffic,
@@ -191,9 +308,8 @@ impl App {
                 }
             }
         }
-        let missing = exit.is_none() && self.ip.iter().any(|v| matches!(v, IpCheck::Finished(..)));
         Some(Layer {
-            missing,
+            pin: self.map_pin,
             enabled: self.paths || self.stream.is_some(),
             exit,
             expanded: self.stream.is_some(),
@@ -232,13 +348,13 @@ impl App {
 
     pub(super) fn stream_zoom(&mut self, at: (f32, f32), ratio: f32) -> bool {
         let mut layout = self.layout();
-        layout.plot = plot(layout);
+        layout.plot = plot(layout, self.stream.as_ref().is_some_and(|s| s.picking));
         if !layout.plot.contains(at) {
             return false;
         }
         let anchor = self.map_point(at);
         let Some(stream) = &mut self.stream else { return false };
-        if stream.confirm {
+        if stream.confirm || stream.inspecting() {
             return false;
         }
         stream.zoom.scale(layout, anchor, ratio);
@@ -247,7 +363,7 @@ impl App {
 
     pub(super) fn handle_stream(&mut self, event: Event) -> Response {
         let mut layout = self.layout();
-        layout.plot = plot(layout);
+        layout.plot = plot(layout, self.stream.as_ref().is_some_and(|s| s.picking));
         let rtl = self.is_rtl();
         let point = |x, y| if rtl { (layout.width - x, y) } else { (x, y) };
         let Some(s) = &mut self.stream else { return Response::Nothing };
@@ -258,7 +374,8 @@ impl App {
                 s.editing = false;
                 s.drag = None;
                 match hit {
-                    Some(Link::StreamButton(c)) => control = Some(*c),
+                    Some(Link::StreamButton(c)) => control = Some(c.clone()),
+                    _ if s.inspecting() => control = Some(Control::Back),
                     _ if s.confirm => control = Some(Control::Cancel),
                     Some(Link::MapDirection(direction)) => {
                         s.direction = *direction;
@@ -266,11 +383,15 @@ impl App {
                     }
                     Some(Link::MapZoom(action)) => s.zoom.step(layout, *action),
                     _ if layout.plot.contains((x, y)) => {
-                        let country = match hit {
-                            Some(Link::Destination(Destination::Country(c))) => Some(*c),
-                            _ => None,
+                        let at = point(x, y);
+                        let action = if s.picking {
+                            s.map_unit(layout, at).map(MapClick::Pin)
+                        } else if let Some(Link::Destination(Destination::Country(c))) = hit {
+                            Some(MapClick::Filter(*c))
+                        } else {
+                            None
                         };
-                        s.drag = Some((point(x, y), country));
+                        s.drag = Some((at, action));
                     }
                     None if layout.title_bar().contains((x, y)) => return Response::MoveWindow,
                     _ => {}
@@ -279,7 +400,7 @@ impl App {
             Event::PointerMoved(x, y) => {
                 self.pointer = Some((x, y));
                 let to = point(x, y);
-                if let Some((last, _)) = s.drag {
+                if let Some((last, _)) = &s.drag {
                     let delta = (to.0 - last.0, to.1 - last.1);
                     if delta.0.hypot(delta.1) > 3. {
                         s.zoom.pan(layout, delta);
@@ -291,42 +412,58 @@ impl App {
                 self.pointer = None;
                 s.drag = None;
             }
-            Event::Release(_) => {
-                if let Some((_, Some(c))) = s.drag.take() {
+            Event::Release(_) => match s.drag.take() {
+                Some((_, Some(MapClick::Filter(c)))) => {
                     s.country = (s.country != Some(c)).then_some(c);
+                    s.expanded = None;
+                    self.links.clear();
                     s.scroll = 0.;
                 }
-            }
+                Some((_, Some(MapClick::Pin(unit)))) if s.picking => {
+                    self.map_pin = Some(unit);
+                    self.paths = true;
+                    s.picking = false;
+                    s.zoom = Zoom::default();
+                    self.map_zoom = Zoom::default();
+                    self.links.clear();
+                }
+                _ => {}
+            },
             Event::Key(Key::Escape) => {
-                control = Some(if s.confirm {
+                control = Some(if s.confirm || s.picking {
                     Control::Cancel
                 } else if s.trace.is_some() {
                     Control::Back
                 } else if s.editing || !s.query.is_empty() {
                     Control::Erase
+                } else if let Some(app) = &s.expanded {
+                    Control::Expand(app.clone())
                 } else if s.country.is_some() {
                     Control::Unfilter
                 } else {
                     Control::Done
                 })
             }
-            _ if s.confirm => return Response::Nothing,
+            _ if s.confirm || s.inspecting() => return Response::Nothing,
             Event::Scroll(by) => {
                 if let Some(at) = self.pointer.filter(|p| layout.plot.contains(*p)) {
                     self.stream_zoom(at, (-by / 200.).exp());
-                } else {
+                } else if !s.picking {
                     if let Some(trace) = &mut s.trace {
                         trace.scroll = (trace.scroll + by).max(0.);
                         return Response::Redraw;
                     }
                     s.scroll = (s.scroll + by).max(0.);
                     if s.scroll > 0.
-                        && s.filtered(self.language).0.len() as f32 * LINE
+                        && s.rows(&s.filtered(self.language).0).len() as f32 * LINE
                             > layout.footer.y - layout.plot.bottom() - 44.
                     {
                         s.paused = true;
                     }
                 }
+            }
+            _ if s.picking && !matches!(event, Event::Text('+' | '=' | '-' | '0')) => {
+                return Response::Nothing;
             }
             Event::Key(Key::Space) if s.trace.is_none() && !s.editing => control = Some(Control::Pause),
             Event::Key(Key::Find) if s.trace.is_none() => control = Some(Control::Search),
@@ -358,6 +495,14 @@ impl App {
         if let Some(c) = control {
             let Some(s) = self.stream.as_mut() else { return Response::Nothing };
             match c {
+                Control::Pick => {
+                    s.picking = true;
+                    self.links.clear();
+                }
+                Control::Unpin => {
+                    self.map_pin = None;
+                    self.links.clear();
+                }
                 Control::Fiber => {
                     s.fiber = !s.fiber;
                     if s.fiber
@@ -367,10 +512,19 @@ impl App {
                         s.extra = IpCheck::start(self.host.now, move || geo::fiber::load(&folder));
                     }
                 }
-                Control::Inspect(ip)
+                Control::Expand(name) if s.country.is_some() => {
+                    s.expanded = (s.expanded.as_ref() != Some(&name)).then_some(name);
+                    s.scroll = 0.;
+                    self.links.clear();
+                }
+                Control::Inspect(name, ip)
                     if trace::allowed(ip)
-                        && s.records.iter().any(|r| r.remote.is_some_and(|p| p.address == ip)) =>
+                        && s.filtered(self.language)
+                            .0
+                            .iter()
+                            .any(|r| r.app == name && r.remote.is_some_and(|p| p.address == ip)) =>
                 {
+                    s.inspected_app = name;
                     s.trace = Some(Trace::new(ip));
                     self.links.clear();
                 }
@@ -382,6 +536,7 @@ impl App {
                 }
                 Control::Back => {
                     s.trace = None;
+                    s.inspected_app.clear();
                     self.links.clear();
                 }
                 Control::Done => {
@@ -397,6 +552,7 @@ impl App {
                 }
                 Control::Clear => {
                     s.records.clear();
+                    s.expanded = None;
                     s.country = None;
                     s.scroll = 0.;
                     s.limited = false;
@@ -408,6 +564,7 @@ impl App {
                     s.scroll = 0.;
                 }
                 Control::Unfilter => {
+                    s.expanded = None;
                     s.country = None;
                     s.scroll = 0.;
                 }
@@ -416,6 +573,8 @@ impl App {
                     self.links.clear();
                 }
                 Control::Cancel => {
+                    s.picking = false;
+                    s.drag = None;
                     s.confirm = false;
                     self.links.clear();
                 }
@@ -426,6 +585,7 @@ impl App {
                         && !self.is_remote()
                         && !self.ip.iter().any(|v| matches!(v, IpCheck::Waiting(_)))
                     {
+                        self.paths = true;
                         self.refresh_network();
                         self.lookup_ip();
                     }

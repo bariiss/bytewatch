@@ -84,7 +84,7 @@ fn zoomed_lines_are_bounded_before_rasterization() {
 
 // Clip before rasterizing. At 8× a bitmap of the entire world would use
 // 64 times as much memory. Keep the clipping edges outside the visible stroke.
-fn project_ring(map: Rect, plot: Rect, ring: &[(f32, f32)]) -> Vec<(f32, f32)> {
+pub(super) fn project_ring(map: Rect, plot: Rect, ring: &[(f32, f32)]) -> Vec<(f32, f32)> {
     let mut points: Vec<_> = ring.iter().map(|&unit| on_map(map, unit)).collect();
     if map.w <= plot.w
         && map.h <= plot.h
@@ -140,7 +140,7 @@ fn clipped_ring_preserves_land_even_when_all_corners_are_offscreen() {
     }
 }
 
-fn outlines_of(map: Rect, plot: Rect, country: Country) -> Vec<Vec<(f32, f32)>> {
+pub(super) fn outlines_of(map: Rect, plot: Rect, country: Country) -> Vec<Vec<(f32, f32)>> {
     geo::world()
         .shapes_of(country)
         .flat_map(|shape| shape.rings.iter())
@@ -162,7 +162,7 @@ fn ring(canvas: &mut Canvas, center: (f32, f32), radius: f32, width: f32, color:
     canvas.polyline(&points, width, color);
 }
 
-fn overlaps(a: Rect, b: Rect, margin: f32) -> bool {
+pub(super) fn overlaps(a: Rect, b: Rect, margin: f32) -> bool {
     a.x < b.right() + margin
         && a.right() + margin > b.x
         && a.y < b.bottom() + margin
@@ -279,13 +279,7 @@ impl Frame<'_> {
         let (world, layout, plot) = (geo::world(), self.layout, self.layout.plot);
         let (map, direction) = (view.zoom.bounds(layout), view.direction);
         let (theme, mirrored) = (self.theme, self.canvas.mirror);
-        let origin = view.layer.filter(|l| l.enabled).map(|layer| {
-            layer
-                .exit
-                .and_then(|c| world.centroid(c))
-                .map(|p| on_map(map, p))
-                .unwrap_or_else(|| device_anchor(plot, mirrored))
-        });
+        let origin = view.layer.filter(|l| l.enabled).and_then(|l| l.origin()).map(|p| on_map(map, p));
         let ink = match direction {
             Direction::Download => theme.download,
             _ => 0xf58b28,
@@ -401,7 +395,7 @@ impl Frame<'_> {
             placed.push(Rect::new(x - 18., y - 18., 36., 36.));
         }
         if let Some(layer) = view.layer {
-            let side = Rect::new(8., plot.y, 142., if layer.expanded { 89. } else { 78. });
+            let side = Rect::new(8., plot.y, 142., if layer.expanded { 151. } else { 78. });
             placed.push(if mirrored { self.canvas.flip(side) } else { side });
         }
         placed.push(Rect::new(avoid.x - 6., avoid.y - 6., avoid.w + 12., avoid.h + 12.));
@@ -713,11 +707,6 @@ impl Frame<'_> {
             x += self.canvas.text_width(value, value_style);
         }
     }
-}
-
-fn device_anchor(plot: Rect, mirrored: bool) -> (f32, f32) {
-    let x = if plot.h < 102. { 148. } else { 123. };
-    (if mirrored { plot.right() - x } else { x }, plot.bottom() - 17.)
 }
 
 /// Single origin, one tapered band per country. Aggregated endpoints in

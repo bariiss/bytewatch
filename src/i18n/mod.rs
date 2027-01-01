@@ -493,6 +493,7 @@ texts! {
     flow_live,
     flow_clear,
     flow_resume,
+    group_help,
     flow_help,
     flow_fiber,
     flow_trace,
@@ -501,6 +502,10 @@ texts! {
     trace_partial,
     trace_blocked,
 
+    pick_origin,
+    map_pin,
+    remove_pin,
+    pick_origin_help,
     flow_exit,
     alert_new_ports,
     alert_new_ports_help,
