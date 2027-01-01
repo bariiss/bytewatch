@@ -4258,9 +4258,9 @@ mod tests {
         assert!(app.small_options());
         let (x, y) = center(small::grip(app.size.1));
         app.handle(Event::Press(x, y));
-        assert!(app.resizing_small());
+        assert!(app.small_drag.is_some());
         app.handle(Event::Lift(x, y));
-        assert!(!app.resizing_small());
+        assert!(app.small_drag.is_none());
     }
 
     #[test]
