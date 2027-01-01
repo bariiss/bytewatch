@@ -78,24 +78,29 @@ pub(in crate::ui) struct OverviewHour {
 }
 
 impl Bucket {
-    fn overview(&self, date: Date) -> OverviewHour {
+    fn overview(&self, hour: Hour, through: i64) -> OverviewHour {
         let mut rows = Vec::with_capacity(self.rows.len() + self.summaries.len());
         let mut vpn = 0_u64;
+        // The clock may have moved back since this hour was recorded.
+        let last_minute = (through - start(hour)) / 60;
         for ((minute, (_, peer, route)), amount) in &self.rows {
+            if i64::from(*minute) > last_minute {
+                break;
+            }
             if *route == Some(Route::Vpn) && *minute < 60 && !amount.traffic.is_zero() {
                 vpn |= 1_u64 << *minute;
             }
             rows.push((peer.map(|r| r.address), *route, amount.traffic));
         }
-        for &traffic in self.summaries.values() {
+        let mut limited = self.limited;
+        for ((minute, _), &traffic) in &self.summaries {
+            if i64::from(*minute) > last_minute {
+                break;
+            }
+            limited = true;
             rows.push((None, None, traffic));
         }
-        OverviewHour {
-            date,
-            vpn_minutes: vpn.count_ones(),
-            limited: self.limited || !self.summaries.is_empty(),
-            rows,
-        }
+        OverviewHour { date: hour.0, vpn_minutes: vpn.count_ones(), limited, rows }
     }
 
     fn summarize(&mut self, minute: u32, app: String, traffic: Traffic) {
@@ -279,12 +284,12 @@ impl Store {
             self.hours.iter().copied().filter(|&h| (from..=through).contains(&start(h))).collect();
         let folder = self.folder.clone();
         let current = self.current;
-        let mut active = current.filter(|h| hours.contains(h)).map(|h| self.active.overview(h.0));
+        let mut active = current.filter(|h| hours.contains(h)).map(|h| self.active.overview(h, through));
         hours.into_iter().map(move |hour| {
             if current == Some(hour) {
                 return active.take();
             }
-            Some(Bucket::read(folder.0.as_ref()?, hour).ok()?.overview(hour.0))
+            Some(Bucket::read(folder.0.as_ref()?, hour).ok()?.overview(hour, through))
         })
     }
 

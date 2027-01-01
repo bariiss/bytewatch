@@ -123,7 +123,25 @@ impl App {
                     picker.drag = None;
                     self.pointer = None;
                 }
-                Event::Scroll(_) | Event::PointerMoved(..) => return None,
+                Event::PointerMoved(x, y) => {
+                    let list = layout.page();
+                    let last = self.pointer.replace((x, y)).map_or(y, |at| at.1);
+                    // Only scroll on entry. Mouse-up repeats the last position.
+                    if list.contains((x, y)) {
+                        let top = list.y + 6.;
+                        let bottom = list.bottom() - 6.;
+                        if last >= top && y < top {
+                            self.scroll_page(-ROW);
+                        } else if last <= bottom && y > bottom {
+                            self.scroll_page(ROW);
+                        }
+                    }
+                    self.preview_reorder();
+                }
+                Event::Scroll(by) => {
+                    self.scroll_page(by);
+                    self.preview_reorder();
+                }
                 _ => return Some(Response::Nothing),
             }
             return Some(Response::Redraw);
@@ -167,27 +185,24 @@ impl App {
         Some(Response::Redraw)
     }
 
-    pub(super) fn start_reorder(&mut self, index: usize) -> Option<Response> {
+    pub(super) fn start_reorder(&mut self, index: usize, at: (f32, f32)) -> Option<Response> {
         let open = self.page.as_mut()?;
         let name = open.small_choices.get(index)?;
         let from = self.settings.small_apps.iter().position(|app| app == name)?;
         open.picker.drag = Some((from, from));
+        self.pointer = Some(at);
         Some(Response::Redraw)
     }
 
-    pub(super) fn preview_reorder(&mut self, y: f32) {
+    fn preview_reorder(&mut self) {
         let list = self.layout().page();
-        // Moving near an edge also brings off-screen destinations into reach.
-        if y < list.y + 6. {
-            self.scroll_page(-ROW);
-        } else if y > list.bottom() - 6. {
-            self.scroll_page(ROW);
-        }
         let Some(page) = self.page() else { return };
         let Some(open) = &mut self.page else { return };
-        let y = y.clamp(list.y, (list.bottom() - 1.).max(list.y));
-        if let Some(Action::SmallApp(index)) = page.action_at((list.w / 2., y), open.scroll)
-            && let Some((_, to)) = &mut open.picker.drag
+        let Some((from, to)) = &mut open.picker.drag else { return };
+        // Moving off a selected row cancels the previous drop target.
+        *to = *from;
+        if let Some(at) = self.pointer.filter(|&at| list.contains(at))
+            && let Some(Action::SmallApp(index)) = page.action_at(at, open.scroll)
             && let Some(order) =
                 self.settings.small_apps.iter().position(|name| name == &open.small_choices[index])
         {

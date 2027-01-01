@@ -288,8 +288,8 @@ enum Link {
     PickOrigin,
     StreamButton(stream::Control),
     CountrySwitchBackground,
-    Alert,
-    CloseAlert,
+    Alert(Option<u64>),
+    CloseAlert(Option<u64>),
     CheckVersions,
     CopyCommand,
     InstallUpdate(Version),
@@ -675,6 +675,10 @@ impl App {
 
     /// Adds a measurement. Returns what the user should be told right away.
     pub fn update(&mut self, update: Update) -> Vec<String> {
+        self.update_with_events(update).into_iter().map(|(text, _)| text).collect()
+    }
+
+    pub(crate) fn update_with_events(&mut self, update: Update) -> Vec<(String, Option<u64>)> {
         self.transition.dirty = true;
         self.update_power(false);
         self.poll_network(true);
@@ -691,7 +695,7 @@ impl App {
             self.remember_network(now, notice.text(self.texts()));
         }
         if self.notice == Some(Notice::ConnectionLost) {
-            return messages; // The last numbers stay.
+            return Vec::new(); // The last numbers stay.
         }
         if previous == Some(Notice::ConnectionLost) {
             if let Some((_, then)) = self.last_sample {
@@ -766,8 +770,7 @@ impl App {
             messages.push(notes::alert_text(&alert, self.language, &self.units(), self.settings.privacy));
             alerts.push(alert);
         }
-        self.timeline_alerts(now, &alerts, &messages);
-        self.deliver_alerts(now, alerts, &mut messages);
+        let events = self.deliver_alerts(now, alerts, &mut messages);
         self.look_for_new_version(now.number());
         if let Some(lookup) = &self.lookup {
             let found = lookup.found();
@@ -780,9 +783,10 @@ impl App {
             desk.answer(|| self.facts());
         }
         if self.sharing {
-            messages.clear();
+            return Vec::new();
         }
-        messages
+        debug_assert_eq!(messages.len(), events.len());
+        messages.into_iter().zip(events).collect()
     }
 
     /// What assistants can ask about.
@@ -1158,6 +1162,11 @@ impl App {
 
     pub(crate) fn window_hidden(&mut self) {
         self.press = None;
+        self.pointer = None;
+        self.small_drag = None;
+        if let Some(open) = &mut self.page {
+            open.picker.drag = None;
+        }
         self.small_list = small::List::default();
         self.cancel_transition();
     }
@@ -1170,10 +1179,9 @@ impl App {
 
     fn handle_event(&mut self, event: Event) -> Response {
         if event == Event::Key(Key::ScreenSharing) {
-            self.cancel_transition();
+            self.window_hidden();
             self.sharing = !self.sharing;
             self.smart = smart::Watch::default();
-            self.small_list = small::List::default();
             self.map_buffer = None;
             self.insights = insights::Insights::default();
             self.map_pin = None;
@@ -1181,10 +1189,8 @@ impl App {
             self.resume_map = None;
             self.browsing.forget_private();
             self.menu = None;
-            self.pointer = None;
             self.navigation.cancel_click();
             self.map_drag = None;
-            self.small_drag = None;
             if self.drag.take().is_some() {
                 self.frozen = None;
             }
@@ -1716,9 +1722,7 @@ impl App {
         match event {
             Event::PointerMoved(x, y) => {
                 self.pointer = Some((x, y));
-                if self.page.as_ref().is_some_and(|open| open.picker.drag.is_some()) {
-                    self.preview_reorder(y);
-                } else if let Some((offset, visible)) = &mut self.small_drag {
+                if let Some((offset, visible)) = &mut self.small_drag {
                     let rows = small::rows(y + *offset);
                     if rows != *visible {
                         *visible = rows;
@@ -1856,10 +1860,15 @@ impl App {
                 }
                 self.switch_map(map);
             }
-            Link::CloseAlert => {
+            Link::Alert(id) | Link::CloseAlert(id)
+                if self.alerts.last().is_none_or(|card| card.event != id) =>
+            {
+                return Response::Redraw;
+            }
+            Link::CloseAlert(_) => {
                 self.alerts.pop();
             }
-            Link::Alert
+            Link::Alert(_)
                 if self.alerts.last().is_some_and(|card| {
                     (self.settings.travel_days > 0 && card.event.is_some())
                         || matches!(card.alert.kind, Kind::RepeatedOutages(_) | Kind::VpnChange(_))
@@ -1868,7 +1877,7 @@ impl App {
                 let id = self.alerts.pop().and_then(|card| card.event);
                 return self.open_notification(id);
             }
-            Link::Alert
+            Link::Alert(_)
                 if matches!(
                     self.alerts.last().map(|card| &card.alert),
                     Some(Alert { kind: Kind::NewPort(_) | Kind::WiderPort(_), .. })
@@ -1878,7 +1887,7 @@ impl App {
                 self.app_query = self.alerts.pop().map(|card| card.alert.app).unwrap_or_default();
                 self.exact_apps = None;
             }
-            Link::Alert
+            Link::Alert(_)
                 if self.alerts.last().is_some_and(|card| matches!(card.alert.kind, Kind::Call(_))) =>
             {
                 self.alerts.pop();
@@ -1886,7 +1895,7 @@ impl App {
                 self.select(None);
                 self.clear_search();
             }
-            Link::Alert => {
+            Link::Alert(_) => {
                 self.leave_range();
                 let name = self.alerts.pop().map(|card| card.alert.app).unwrap_or_default();
                 let app = Choice::Program(name);
@@ -2246,15 +2255,11 @@ impl App {
     }
 
     fn handle_page(&mut self, event: Event) -> Response {
-        if !self.is_small() && self.small_options() {
-            if let Some(response) = self.picker_input(event) {
-                return response;
-            }
-            if let Event::PointerMoved(_, y) = event
-                && self.page.as_ref().is_some_and(|p| p.picker.drag.is_some())
-            {
-                self.preview_reorder(y);
-            }
+        if !self.is_small()
+            && self.small_options()
+            && let Some(response) = self.picker_input(event)
+        {
+            return response;
         }
         if let Some(open) = &mut self.page
             && open.report.is_none()
@@ -2408,7 +2413,7 @@ impl App {
         let action = page.and_then(|page| page.action_at(at, scroll));
         if let Some(Action::SmallApp(index)) = action
             && at.0 < small::list_left(layout.width, self.is_small()) + small::HANDLE
-            && let Some(response) = self.start_reorder(index)
+            && let Some(response) = self.start_reorder(index, at)
         {
             return response;
         }
@@ -5311,7 +5316,7 @@ mod tests {
         };
         assert!(open(&mut app, Vec::new()).is_empty());
         assert_eq!(open(&mut app, vec![listener]), ["node opened port 3000 to your network"]);
-        let card = link(&mut app, &Link::Alert);
+        let card = alert_link(&mut app, false);
         click(&mut app, card);
         assert_eq!((app.view, app.query()), (View::Ports, "node"));
     }
@@ -5993,6 +5998,66 @@ mod tests {
     }
 
     #[test]
+    fn patch_201_route_change_during_ip_lookup_refreshes_once_only_with_consent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+        for opt_out in [true, false] {
+            let mut app = app_on(
+                Host {
+                    public_ip: |family| {
+                        REQUESTS.fetch_add(1, Ordering::Relaxed);
+                        (family == Family::V4)
+                            .then_some(IpInfo { public: [192, 0, 2, 3].into(), local: [10, 0, 0, 3].into() })
+                    },
+                    ..Host::default()
+                },
+                &[],
+            );
+            let snapshot = |app: &mut App, name: &str| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                tx.send((
+                    Some(Network { interface: Some(name.to_owned()), ..Network::default() }),
+                    Moment::default(),
+                ))
+                .unwrap();
+                app.network = IpCheck::Waiting(rx);
+                app.poll_network(false);
+            };
+            app.act(Action::AutoIp(true));
+            snapshot(&mut app, "en0");
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.ip[0] = IpCheck::Waiting(rx);
+            app.previous_public[0] = Some([192, 0, 2, 1].into());
+            snapshot(&mut app, "utun1");
+            snapshot(&mut app, "en1");
+            assert!(app.ip_is_stale());
+            assert_eq!(REQUESTS.load(Ordering::Relaxed), 0);
+            if opt_out {
+                app.act(Action::AutoIp(false));
+            }
+            tx.send((
+                Some(IpInfo { public: [192, 0, 2, 2].into(), local: [10, 0, 0, 2].into() }),
+                Moment::default(),
+            ))
+            .unwrap();
+            for _ in 0..100 {
+                app.poll_network(false);
+                if !app.ip.iter().any(|s| matches!(s, IpCheck::Waiting(_))) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(REQUESTS.load(Ordering::Relaxed), if opt_out { 0 } else { 2 });
+            assert_eq!(app.ip_is_stale(), opt_out);
+            assert_eq!(app.previous_public[0], Some([192, 0, 2, 1].into()));
+            assert_eq!(
+                app.events.rows.iter().filter(|e| e.message == app.texts().ip_changed).count(),
+                usize::from(!opt_out)
+            );
+        }
+    }
+
+    #[test]
     fn ip_refresh_compares_successful_checks_of_the_same_family() {
         let mut app = app(&[]);
         app.act(Action::PublicIp);
@@ -6456,6 +6521,23 @@ mod tests {
     }
 
     #[test]
+    fn patch_201_grouped_alert_opens_latest_event_after_muting_and_quota() {
+        let mut app = app(&["Mail", "Sync"]);
+        app.settings.alerts.muted.insert("Sync".into(), 3600);
+        let port = |name: &str, p| Alert { app: name.into(), path: String::new(), kind: Kind::NewPort(p) };
+        let alerts = vec![port("Mail", 80), port("Sync", 23), port("Mail", 443)];
+        let mut messages = vec!["quota".into(), "same".into(), "same".into(), "same".into()];
+        let ids = app.deliver_alerts(Moment::default(), alerts, &mut messages);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], Some(app.events.rows.back().unwrap().id));
+        assert_eq!(ids[1], Some(app.events.rows.front().unwrap().id));
+        assert_eq!(app.alerts.last().unwrap().event, ids[1]);
+        assert!(messages[1].starts_with("×2"));
+        app.open_notification(ids[1]);
+        assert_eq!(app.selected, Some("Mail".into()));
+    }
+
+    #[test]
     fn one_card_per_app_and_kind_within_one_minute() {
         let mut app = app(&[]);
         let port =
@@ -6527,7 +6609,7 @@ mod tests {
         let mut app = app(&["a"]);
         app.settings.alerts.app_limits.insert("a".into(), 1);
         measure(&mut app, "a", 100);
-        let close = link(&mut app, &Link::CloseAlert);
+        let close = alert_link(&mut app, true);
         click(&mut app, close);
         assert!(app.alerts.is_empty());
         assert_eq!(app.events.rows.len(), 1);
@@ -6768,6 +6850,12 @@ mod tests {
         assert!(app.page.is_some());
     }
 
+    fn alert_link(app: &mut App, close: bool) -> Rect {
+        let id = app.alerts.last().unwrap().event;
+        let target = if close { Link::CloseAlert(id) } else { Link::Alert(id) };
+        link(app, &target)
+    }
+
     fn link(app: &mut App, wanted: &Link) -> Rect {
         app.render(860, 640, 1.0, true);
         let found = app.links.iter().find(|(_, link)| link == wanted);
@@ -6796,7 +6884,7 @@ mod tests {
         assert_eq!(measure(&mut app, "game", 4000), ["game reached its daily limit of 5 KB"]);
         assert!(measure(&mut app, "game", 4000).is_empty());
         app.select(None);
-        let card = link(&mut app, &Link::Alert);
+        let card = alert_link(&mut app, false);
         click(&mut app, card);
         assert_eq!((app.selected.as_ref(), app.alerts.len()), (Some(&"game".into()), 0));
 
@@ -6818,12 +6906,28 @@ mod tests {
     }
 
     #[test]
+    fn patch_201_mouse_release_does_not_act_on_a_replacement_alert() {
+        for close in [false, true] {
+            let mut app = app(&["a"]);
+            app.settings.alerts.app_limits = [("a".to_owned(), 1), ("b".to_owned(), 1)].into();
+            measure(&mut app, "a", 10);
+            let (x, y) = center(alert_link(&mut app, close));
+            app.handle(Event::Press(x, y));
+            measure(&mut app, "b", 10);
+            app.render(860, 640, 1., true);
+            app.handle(Event::Lift(x, y));
+            assert!(app.selected.is_none());
+            assert_eq!(app.alerts.len(), 2);
+        }
+    }
+
+    #[test]
     fn alerts_can_be_closed_one_by_one() {
         let mut app = app(&["a"]);
         app.settings.alerts.app_limits = [("a".to_owned(), 1), ("b".to_owned(), 1)].into();
         assert_eq!(measure(&mut app, "a", 10).len() + measure(&mut app, "b", 10).len(), 2);
         for left in [1, 0] {
-            let close = link(&mut app, &Link::CloseAlert);
+            let close = alert_link(&mut app, true);
             click(&mut app, close);
             assert_eq!(app.alerts.len(), left);
         }
@@ -7490,7 +7594,7 @@ mod tests {
         let start = "Your call in Teams may stutter. sync fills your upload.";
         assert!(text.starts_with(start) && messages.len() == 1 && messages[0].starts_with(start), "{text}");
         app.show(View::Traffic);
-        let card = link(&mut app, &Link::Alert);
+        let card = alert_link(&mut app, false);
         click(&mut app, card);
         assert!(app.view == View::Quality && app.alerts.is_empty());
     }

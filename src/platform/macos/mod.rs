@@ -330,15 +330,7 @@ pub fn run(mut state: App, hidden: bool) -> Result<(), String> {
         send!(activity, c"retain"; Id);
 
         source.spawn(|update| {
-            let messages = app().as_mut().map(|app| {
-                app.update(update)
-                    .into_iter()
-                    .map(|message| {
-                        let id = app.notification_event(&message);
-                        (message, id)
-                    })
-                    .collect::<Vec<_>>()
-            });
+            let messages = app().as_mut().map(|app| app.update_with_events(update));
             for (message, id) in messages.iter().flatten() {
                 notifications::show(message, *id);
             }

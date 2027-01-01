@@ -1521,7 +1521,7 @@ impl Frame<'_> {
         }
         if let Some((button, link)) = self.links.iter().rev().find(|(area, _)| area.contains(pointer)) {
             let name = match link {
-                Link::CloseAlert | Link::DismissUpdate => self.texts.close,
+                Link::CloseAlert(_) | Link::DismissUpdate => self.texts.close,
                 Link::Ways(app) if open.contains(app) => self.texts.collapse_app,
                 Link::Ways(_) => self.texts.expand_app,
                 _ => return,

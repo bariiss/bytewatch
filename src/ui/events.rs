@@ -140,11 +140,11 @@ impl Events {
         mut message: String,
         app: Option<&str>,
         sample: Option<f64>,
-    ) {
+    ) -> Option<u64> {
         message.retain(|c| !c.is_control());
         message.truncate(message.floor_char_boundary(MAX_MESSAGE));
         if message.trim().is_empty() {
-            return;
+            return None;
         }
         self.next_id += 1;
         let app = app.filter(|name| name.len() <= MAX_MESSAGE).map(str::to_owned);
@@ -153,6 +153,7 @@ impl Events {
         if self.enabled {
             self.retained = (self.retained + 1).min(LIMIT);
         }
+        Some(self.next_id)
     }
 
     pub fn save(&mut self) {

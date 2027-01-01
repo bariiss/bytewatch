@@ -53,6 +53,8 @@ impl App {
         let Some(open) = self.page.as_mut().filter(|p| p.report == Some(Action::History)) else {
             return;
         };
+        // A leap second is recorded in the last minute of this date.
+        let now = Moment { seconds: now.seconds.min(86_399), ..now };
         let report = &mut open.history;
         let days = open.days.unwrap_or(self.settings.history_days).min(self.settings.history_days);
         let name = report.name.as_deref();
