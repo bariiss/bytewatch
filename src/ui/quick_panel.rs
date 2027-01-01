@@ -381,6 +381,7 @@ mod tests {
             let traffic = Traffic { rx, tx: 50 };
             let remote = Remote { address: [8, 8, 8, 8].into(), port: 443, protocol: Protocol::Tcp };
             Usage {
+                udp_without_peer: crate::model::Traffic::default(),
                 traffic,
                 quality: Quality::new(0.04, 0.002, 0, traffic),
                 owner: Owner::from(name).into(),
@@ -432,6 +433,7 @@ mod tests {
             let apps = data
                 .iter()
                 .map(|&(name, rx)| Usage {
+                    udp_without_peer: crate::model::Traffic::default(),
                     owner: Owner::from(name).into(),
                     traffic: Traffic { rx, tx: rx / 10 },
                     remote: None,
@@ -499,6 +501,7 @@ mod tests {
     fn sample(app: &mut App, name: &str, rx: u64, tx: u64) {
         let total = Traffic { rx, tx };
         let usage = Usage {
+            udp_without_peer: crate::model::Traffic::default(),
             owner: Owner::from(name).into(),
             traffic: total,
             remote: None,

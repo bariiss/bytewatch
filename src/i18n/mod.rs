@@ -264,6 +264,9 @@ texts! {
     /// Protocol and number.
     port,
     unknown_address,
+    peer_unavailable,
+    peer_help,
+    udp_peer_help,
     local_network,
     unattributed,
     /// Follows the name of an app that was found through a connection.

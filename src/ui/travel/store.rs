@@ -430,6 +430,7 @@ mod tests {
     fn sample(name: &str, port: u16) -> Usage {
         let traffic = Traffic { rx: 921, tx: 2_000_000 };
         Usage {
+            udp_without_peer: crate::model::Traffic::default(),
             owner: Arc::new(Owner { app: name.into(), processes: vec![77777], path: "/secret/bin".into() }),
             remote: Some(Remote { address: "2001:db8::1".parse().unwrap(), port, protocol: Protocol::Tcp }),
             traffic,

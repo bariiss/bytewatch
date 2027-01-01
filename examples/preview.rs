@@ -213,7 +213,14 @@ fn main() {
                     Route::WiFi
                 };
                 let (owner, route) = (Arc::clone(&owner), Some(route));
-                apps.push(Usage { owner, remote: Some(remote), route, traffic, quality });
+                apps.push(Usage {
+                    udp_without_peer: Traffic::default(),
+                    owner,
+                    remote: Some(remote),
+                    route,
+                    traffic,
+                    quality,
+                });
             }
         }
         let notice = (width < 700).then_some(Notice::WindowsNeedsAdmin);

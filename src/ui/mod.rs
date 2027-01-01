@@ -3377,7 +3377,14 @@ mod tests {
         let owner = Arc::new(Owner::from(name));
         let traffic = Traffic { rx, tx };
         let quality = Quality::new(rx as f64 / 1e6, 0.001, 0, traffic);
-        Usage { owner, remote: Some(remote), route: None, traffic, quality }
+        Usage {
+            udp_without_peer: crate::model::Traffic::default(),
+            owner,
+            remote: Some(remote),
+            route: None,
+            traffic,
+            quality,
+        }
     }
 
     fn app(names: &[&str]) -> App {
@@ -4496,6 +4503,7 @@ mod tests {
                 };
                 let traffic = Traffic { rx: *rx, tx: *tx };
                 Usage {
+                    udp_without_peer: crate::model::Traffic::default(),
                     owner: Arc::new(Owner::from(*name)),
                     remote: Some(remote),
                     route: None,

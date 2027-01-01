@@ -601,7 +601,7 @@ fn connections(facts: &Facts<'_>, name: &str, limit: usize) -> Result<Value, Str
                 ("app", clean(&id.to_string()).into()),
                 ("site", connection.site.as_deref().map(clean).into()),
                 ("address", of(|remote| remote.address.to_string().into())),
-                ("port", of(|remote| u64::from(remote.port).into())),
+                ("port", of(|remote| (remote.port != 0).then_some(u64::from(remote.port)).into())),
                 ("protocol", of(|remote| remote.protocol.to_string().into())),
                 ("country", place.country.map(|country| country.name(Language::English)).into()),
                 ("network", network.into()),
@@ -785,6 +785,7 @@ pub mod tests {
 
     fn use_of(owner: Owner, address: [u8; 4], rx: u64) -> Usage {
         Usage {
+            udp_without_peer: crate::model::Traffic::default(),
             owner: Arc::new(owner),
             remote: Some(Remote { address: address.into(), port: 443, protocol: Protocol::Tcp }),
             route: Some(Route::WiFi),

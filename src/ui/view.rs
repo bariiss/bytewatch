@@ -1266,8 +1266,12 @@ impl Frame<'_> {
                 let route = connection.route.map(|route| route_name(route, texts));
                 match addresses {
                     Some(column) => {
-                        let (protocol, port) = (remote.protocol.to_string(), remote.port.to_string());
-                        let port = fill(texts.port, &[&protocol, &port]);
+                        let protocol = remote.protocol.to_string();
+                        let port = if remote.port == 0 {
+                            fill(texts.port, &[&protocol, texts.unknown_value])
+                        } else {
+                            fill(texts.port, &[&protocol, &remote.port.to_string()])
+                        };
                         let port = route.map_or_else(|| port.clone(), |route| format!("{port}, {route}"));
                         let port = if readable { format!("{}, {port}", texts.not_encrypted) } else { port };
                         lines.push((column.x, column.w, remote.address.to_string(), port, readable));
@@ -1323,7 +1327,15 @@ impl Frame<'_> {
         if self.privacy {
             return named(self.texts.privacy_hidden);
         }
-        let Some(remote) = remote else { return named(self.texts.unknown_address) };
+        let Some(remote) = remote else {
+            let mut row = named(self.texts.unknown_address);
+            row.detail = self.texts.peer_unavailable.to_owned();
+            if !connection.udp_without_peer.is_zero() {
+                let bytes = self.units.bytes(connection.udp_without_peer.sum() as f64);
+                row.detail = format!("UDP · {bytes} · {}", row.detail);
+            }
+            return row;
+        };
         if geo::is_local(remote.address) {
             let local = self.texts.local_network;
             let detail = if site.is_some() { local.to_owned() } else { String::new() };

@@ -46,7 +46,9 @@ impl Builder<'_> {
         } else {
             if let Some(endpoint) = remote {
                 self.detail(t.address, &endpoint.address.to_string());
-                self.detail(t.port_number, &format!("{} · {}", endpoint.port, endpoint.protocol));
+                let port =
+                    if endpoint.port == 0 { t.unknown_value.to_owned() } else { endpoint.port.to_string() };
+                self.detail(t.port_number, &format!("{port} · {}", endpoint.protocol));
                 self.detail(
                     t.site_name,
                     connection.site.as_deref().filter(|s| !s.is_empty()).unwrap_or(t.unknown_value),
@@ -63,7 +65,11 @@ impl Builder<'_> {
                 self.detail(t.country_name, place.country.map_or(t.unknown_value, |c| c.name(app.language)));
             } else {
                 self.detail(t.address, t.unknown_address);
-                self.detail(t.site_name, t.unknown_value);
+                self.row(t.peer_unavailable, Some(t.peer_help), 0.);
+                if !connection.udp_without_peer.is_zero() {
+                    let bytes = app.units().bytes(connection.udp_without_peer.sum() as f64);
+                    self.row(&format!("UDP · {bytes}"), Some(t.udp_peer_help), 0.);
+                }
             }
             self.detail(t.last_route, connection.route.map_or(t.unknown_value, |r| route_name(r, t)));
         }
@@ -283,6 +289,35 @@ mod tests {
     }
 
     #[test]
+    fn missing_udp_is_a_subset_of_the_total_and_stays_private() {
+        let mut app = App::new(Font::system().unwrap(), Host::default());
+        let udp = Usage { remote: None, udp_without_peer: sample().traffic, ..sample() };
+        let other = Usage { remote: None, ..sample() };
+        app.update(Update {
+            reading: reading(vec![udp.clone(), other, sample()]),
+            seconds: 1.,
+            notice: None,
+        });
+        app.update(Update { reading: reading(vec![udp]), seconds: 1., notice: None });
+        app.select(Some("mail".into()));
+        let (_, traffic) = app.selected.as_ref().unwrap().find(app.model()).unwrap();
+        let row = &traffic.connections[&None];
+        assert_eq!(row.total, Traffic { rx: 600, tx: 126 });
+        assert_eq!(row.udp_without_peer, Traffic { rx: 400, tx: 84 });
+        assert_eq!(traffic.connections[&sample().remote].total, sample().traffic);
+        app.open(Target::Connection(None));
+        for language in Language::ALL {
+            app.language = language;
+            app.render(560, 460, 1., false);
+            let rows = report(&app);
+            assert!(rows.iter().any(|s| s == language.texts().peer_unavailable));
+            assert!(rows.iter().any(|s| s == &format!("UDP · {}", app.units().bytes(484.))));
+        }
+        app.settings.privacy = true;
+        assert!(!report(&app).join(" ").contains("UDP"));
+    }
+
+    #[test]
     fn local_ipv6_and_unknown_endpoints_render_in_all_languages() {
         let mut app = App::new(Font::system().unwrap(), Host::default());
         let remote = Remote {
@@ -296,6 +331,8 @@ mod tests {
         app.select(Some("mail".into()));
         app.open(Target::Connection(None));
         assert!(report(&app).iter().any(|s| s == ENGLISH.unknown_address));
+        assert!(report(&app).iter().any(|s| s == ENGLISH.peer_unavailable));
+        assert!(!report(&app).join(" ").contains("UDP"));
         app.handle(Event::Key(Key::Escape));
         app.open(Target::Connection(Some(remote)));
         let site = format!("{}example.com", "long-label.".repeat(18));

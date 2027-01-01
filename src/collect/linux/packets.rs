@@ -114,7 +114,17 @@ impl State {
                 return;
             }
             let (owner, remote) = (Arc::clone(owner), Some(remote));
-            found.push((port, Usage { owner, remote, route, traffic, quality: Quality::default() }));
+            found.push((
+                port,
+                Usage {
+                    udp_without_peer: Traffic::default(),
+                    owner,
+                    remote,
+                    route,
+                    traffic,
+                    quality: Quality::default(),
+                },
+            ));
         };
         let mut counted = HashSet::new();
         for ((socket, remote), traffic) in inside {

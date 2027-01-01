@@ -252,6 +252,7 @@ impl Screen {
             let row = |(remote, connection): (Option<Remote>, &crate::model::Connection)| Row {
                 subject: Subject::Connection(remote),
                 name: match (&connection.site, remote) {
+                    (Some(site), Some(remote)) if remote.port == 0 => format!("{site} {}", remote.protocol),
                     (Some(site), Some(remote)) => format!("{site}:{}", remote.port),
                     (_, Some(remote)) => remote.to_string(),
                     (_, None) => ENGLISH.unknown_address.into(),
@@ -583,6 +584,7 @@ mod tests {
     fn screen() -> Screen {
         let mut screen = Screen::default();
         let usage = |name: &str, address: [u8; 4], rx, tx| Usage {
+            udp_without_peer: crate::model::Traffic::default(),
             owner: Arc::new(Owner::from(name)),
             remote: Some(Remote { address: address.into(), port: 443, protocol: Protocol::Tcp }),
             route: None,

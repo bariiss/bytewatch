@@ -232,6 +232,7 @@ impl fmt::Display for Protocol {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Remote {
     pub address: IpAddr,
+    /// Zero when the system supplied an IP without a service port.
     pub port: u16,
     pub protocol: Protocol,
 }
@@ -249,6 +250,9 @@ impl Remote {
 
 impl fmt::Display for Remote {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.port == 0 {
+            return write!(f, "{} {}", self.address, self.protocol);
+        }
         write!(f, "{} {}", SocketAddr::new(self.address, self.port), self.protocol)
     }
 }
@@ -325,6 +329,8 @@ pub struct Usage {
     pub owner: Arc<Owner>,
     /// `None` when the system does not tell.
     pub remote: Option<Remote>,
+    /// Subset of traffic explicitly identified as UDP with no reported endpoint.
+    pub udp_without_peer: Traffic,
     /// `None` when that is not clear.
     pub route: Option<Route>,
     pub traffic: Traffic,
@@ -335,6 +341,7 @@ pub struct Usage {
 #[derive(Clone, Copy, Debug, Default)]
 struct Delta {
     traffic: Traffic,
+    udp_without_peer: Traffic,
     quality: Quality,
     route: Option<Route>,
 }
@@ -342,6 +349,7 @@ struct Delta {
 impl AddAssign for Delta {
     fn add_assign(&mut self, other: Self) {
         self.traffic += other.traffic;
+        self.udp_without_peer += other.udp_without_peer;
         self.quality += other.quality;
         self.route = other.route.or(self.route);
     }
@@ -589,6 +597,8 @@ impl Sites {
 /// Traffic with one remote address.
 #[derive(Clone, Debug, Default)]
 pub struct Connection {
+    /// Included in total. A missing endpoint can also have other causes.
+    pub udp_without_peer: Traffic,
     /// One bit for each of the last 60 seconds, newest at the right.
     pub activity: u64,
     pub rate: Rate,
@@ -616,6 +626,7 @@ impl Connection {
     /// Adds the traffic of another program with the same address.
     fn absorb(&mut self, other: &Self) {
         self.activity |= other.activity;
+        self.udp_without_peer += other.udp_without_peer;
         self.rate += other.rate;
         self.total += other.total;
         self.quality += other.quality;
@@ -679,6 +690,7 @@ impl AppTraffic {
                 connection.activity |= 1;
                 connection.rate = delta.traffic.per(seconds);
                 connection.total += delta.traffic;
+                connection.udp_without_peer += delta.udp_without_peer;
                 connection.quality.advance(delta.quality);
                 connection.idle = 0;
                 connection.route = delta.route.or(connection.route);
@@ -931,7 +943,8 @@ impl Model {
             if !traffic.is_zero() {
                 *ends.entry(End::of(usage.remote)).or_default() += traffic;
             }
-            *app.entry(usage.remote).or_default() += Delta { traffic, quality: measured, route };
+            *app.entry(usage.remote).or_default() +=
+                Delta { traffic, quality: measured, route, udp_without_peer: usage.udp_without_peer };
             // Devices at home answer at once and would hide a slow internet connection.
             if usage.remote.is_some_and(|remote| !geo::is_local(remote.address)) {
                 quality += usage.quality;
@@ -952,7 +965,7 @@ impl Model {
             flow.total += traffic;
         }
 
-        self.overall.push(Delta { traffic: reading.total, quality, route: None }, seconds);
+        self.overall.push(Delta { traffic: reading.total, quality, ..Delta::default() }, seconds);
         let mut strain = Strain::new(quality.sent, quality.resent);
         for (id, app) in &mut self.apps {
             app.add_paths(paths.remove(id).unwrap_or_default());

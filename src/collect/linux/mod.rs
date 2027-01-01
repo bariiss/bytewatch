@@ -18,7 +18,7 @@ use super::metered::Metered;
 use super::owners::Owners;
 use super::routes::Routes;
 use super::{Counters, Notice};
-use crate::model::{Owner, Reading, Route, Usage};
+use crate::model::{Owner, Reading, Route, Traffic, Usage};
 use crate::workloads::Group;
 use listeners::Listeners;
 use lookups::Lookups;
@@ -155,6 +155,7 @@ impl Collector {
                         route: routes.find(socket.local),
                         traffic: socket.traffic,
                         quality: socket.quality(),
+                        udp_without_peer: Traffic::default(),
                     })
                 };
                 (active.into_iter().filter_map(usage).collect(), counters)

@@ -463,8 +463,17 @@ that program. Pick a country to see just its connections, or choose **Chart**
 to restore your previous search. Clicking a country or network filters by
 its identity. Typing in the search box switches back to word matching.
 
-Your local network has a row of its own. **Unknown address** is
-traffic for which the system did not tell the address, or whose address is in no database.
+Your local network has a row of its own. In **Countries**, **Unknown address**
+also includes IPs missing from the country database. Open the app's connections
+to see any known IPs.
+
+In an app's connections, **Unknown address** groups bytes for which the system
+did not report a usable peer. If only the port is missing, macOS still shows
+the IP. Open the unknown row to see how much of the
+total macOS identified as UDP. A UDP socket can exchange data with several
+addresses without a fixed peer. Bytewatch keeps those bytes in the app total
+without guessing a destination. It can reuse a TCP peer reported earlier for
+the same socket. This requires no packet capture or administrator access.
 
 ### Traffic map and route checks
 

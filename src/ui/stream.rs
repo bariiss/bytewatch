@@ -91,7 +91,11 @@ pub(super) struct Peer<'a> {
 
 impl Peer<'_> {
     pub fn services(&self) -> String {
-        self.ports.iter().map(|(proto, port)| format!("{port} {proto}")).collect::<Vec<_>>().join(" · ")
+        self.ports
+            .iter()
+            .map(|(proto, port)| if *port == 0 { proto.to_string() } else { format!("{port} {proto}") })
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
 }
 

@@ -92,7 +92,10 @@ impl Search {
 
     fn connection_text(&self, remote: Option<Remote>, connection: &Connection) -> String {
         let texts = self.language.texts();
-        let Some(remote) = remote else { return fold(texts.unknown_address) };
+        let Some(remote) = remote else {
+            let protocol = if connection.udp_without_peer.is_zero() { "" } else { "UDP" };
+            return fold(&format!("{} {} {protocol}", texts.unknown_address, texts.peer_unavailable));
+        };
         let country = geo::place(remote.address).country;
         let code = country.map_or_default(|country| country.code());
         let local = if geo::is_local(remote.address) { texts.local_network } else { "" };

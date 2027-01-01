@@ -90,7 +90,12 @@ impl Writer {
             });
             Value::List(vec![
                 self.program(&usage.owner, &mut new),
-                remote.into(),
+                // Older readers treat non-list endpoints as missing.
+                if remote.is_none() && !usage.udp_without_peer.is_zero() {
+                    object([("udp_without_peer", traffic(usage.udp_without_peer))])
+                } else {
+                    remote.into()
+                },
                 usage.route.and_then(|route| name_of(&ROUTES, &route)).into(),
                 traffic(usage.traffic),
                 usage.quality.numbers().map(|numbers| numbers.to_vec()).into(),
@@ -188,6 +193,12 @@ impl Reader {
 
     fn usage(&self, usage: &Value) -> Option<Usage> {
         let [program, remote, route, traffic, quality] = usage.list() else { return None };
+        let traffic = read_traffic(traffic)?;
+        let udp_without_peer = remote
+            .get("udp_without_peer")
+            .and_then(read_traffic)
+            .filter(|part| part.rx <= traffic.rx && part.tx <= traffic.tx)
+            .unwrap_or_default();
         let remote = match remote.list() {
             [address, port, protocol] => Some(Remote {
                 address: address.text()?.parse().ok()?,
@@ -202,10 +213,11 @@ impl Reader {
         };
         let numbers: Vec<f64> = quality.list().iter().filter_map(Value::number).collect();
         Some(Usage {
+            udp_without_peer,
             owner: Arc::clone(self.program(program)?),
             remote,
             route: route.text().and_then(|name| by_name(&ROUTES, name)),
-            traffic: read_traffic(traffic)?,
+            traffic,
             quality: numbers.try_into().ok().and_then(Quality::from_numbers).unwrap_or_default(),
         })
     }
@@ -264,6 +276,7 @@ mod tests {
         let remote = Remote { address: [1, 1, 1, 1].into(), port: 443, protocol: Protocol::Tcp };
         let traffic = Traffic { rx: 3000, tx: 200 };
         let usage = |name: &&str| Usage {
+            udp_without_peer: crate::model::Traffic::default(),
             owner: owner(name),
             remote: Some(remote),
             route: Some(Route::Cable),
@@ -281,6 +294,24 @@ mod tests {
             ..Reading::default()
         };
         Update { reading, seconds: 1.5, notice: Some(Notice::LinuxLimited) }
+    }
+
+    #[test]
+    fn missing_peer_detail_is_optional_and_bounded_by_the_reported_bytes() {
+        let (mut writer, mut reader) = (Writer::default(), Reader::default());
+        let mut sent = update(&["call"]);
+        sent.reading.apps[0].remote = None;
+        for part in [Traffic::default(), Traffic { rx: 321, tx: 15 }, Traffic { rx: 9999, tx: 0 }] {
+            sent.reading.apps[0].udp_without_peer = part;
+            let got = reader.update(&writer.line(&sent)).unwrap();
+            let row = &got.reading.apps[0];
+            assert!(row.remote.is_none());
+            assert_eq!(row.traffic, sent.reading.apps[0].traffic);
+            assert_eq!(
+                row.udp_without_peer,
+                if part.rx > row.traffic.rx { Traffic::default() } else { part }
+            );
+        }
     }
 
     #[test]

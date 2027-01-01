@@ -220,6 +220,7 @@ mod tests {
                 total += traffic;
                 let address = [8, 8, 8, *address].into();
                 apps.push(Usage {
+                    udp_without_peer: crate::model::Traffic::default(),
                     owner: Arc::new(Owner::from(*name)),
                     remote: Some(Remote { address, port: 443, protocol: Protocol::Tcp }),
                     route: None,

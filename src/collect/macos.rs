@@ -199,6 +199,9 @@ struct Source {
     /// The socket existed before we started, so its first value is a baseline.
     needs_baseline: bool,
     owner: Option<Arc<Owner>>,
+    protocol: Option<Protocol>,
+    /// Valid only within this NetworkStatistics source, never shared by PID or port.
+    tcp_peer: Option<Remote>,
     /// Where it waits for others to connect.
     listening: Option<(IpAddr, u16)>,
 }
@@ -269,8 +272,11 @@ extern "C" fn on_description(block: *const Block, properties: Ref) {
     let id = id_of(block);
     let mut state = state();
     let owner = state.owners.find(owner_id(api, properties), process, arguments, |_| None);
-    if let Some(source) = state.sources.get_mut(&id).filter(|source| source.owner.is_none()) {
-        source.owner = owner;
+    if let Some(source) = state.sources.get_mut(&id) {
+        source.update_peer(api, properties);
+        if source.owner.is_none() {
+            source.owner = owner;
+        }
     }
 }
 
@@ -305,7 +311,13 @@ extern "C" fn on_counts(block: *const Block, properties: Ref) {
     let quality = Quality::new(latency, variation, resent.saturating_sub(source.resent), delta);
     source.last = now;
     source.resent = resent;
-    if std::mem::take(&mut source.needs_baseline) || delta.is_zero() {
+    let baseline = std::mem::take(&mut source.needs_baseline);
+    if !baseline && delta.is_zero() {
+        return;
+    }
+    let remote = source.update_peer(api, properties);
+    let missing_udp = remote.is_none() && source.protocol == Some(Protocol::Udp);
+    if baseline {
         return;
     }
     if number(properties, api.key_loopback).is_some_and(|v| v != 0) {
@@ -326,7 +338,6 @@ extern "C" fn on_counts(block: *const Block, properties: Ref) {
             owner
         }
     };
-    let remote = remote(api, properties);
     let interface = api.key_interface.and_then(|key| u32::try_from(number(properties, key)?).ok());
     let route = interface.and_then(|index| *state.routes.entry(index).or_insert_with(|| route(index)));
     let usage = state.pending.entry((Arc::as_ptr(&owner).addr(), remote)).or_insert_with(|| Usage {
@@ -336,6 +347,9 @@ extern "C" fn on_counts(block: *const Block, properties: Ref) {
     });
     usage.route = route.or(usage.route);
     usage.traffic += delta;
+    if missing_udp {
+        usage.udp_without_peer += delta;
+    }
     usage.quality += quality;
 }
 
@@ -421,12 +435,40 @@ fn data<'a>(properties: Ref, key: Ref) -> Option<&'a [u8]> {
     }
 }
 
-/// The other end of a socket. Unconnected UDP sockets have none.
-fn remote(api: &Api, properties: Ref) -> Option<Remote> {
-    let (address, port) = parse_address(data(properties, api.key_remote)?)?;
-    let tcp = string(properties, api.key_provider).is_some_and(|provider| provider.starts_with("TCP"));
-    let protocol = if tcp { Protocol::Tcp } else { Protocol::Udp };
-    (port != 0 && !address.is_unspecified()).then_some(Remote { address, port, protocol })
+impl Source {
+    fn update_peer(&mut self, api: &Api, properties: Ref) -> Option<Remote> {
+        let protocol = self.protocol.or_else(|| {
+            let provider = string(properties, api.key_provider)?;
+            if provider.starts_with("TCP") {
+                Some(Protocol::Tcp)
+            } else if provider.starts_with("UDP") {
+                Some(Protocol::Udp)
+            } else {
+                None
+            }
+        });
+        self.peer(protocol, data(properties, api.key_remote).and_then(parse_address))
+    }
+
+    /// A TCP source has one peer for its lifetime. UDP can change peers between
+    /// any two samples, including after a description with a valid address.
+    fn peer(&mut self, protocol: Option<Protocol>, endpoint: Option<(IpAddr, u16)>) -> Option<Remote> {
+        self.protocol = protocol;
+        let protocol = protocol?;
+        let current = endpoint.and_then(|(address, port)| {
+            (!address.is_unspecified()).then_some(Remote { address, port, protocol })
+        });
+        if protocol == Protocol::Udp {
+            return current;
+        }
+        if let Some(peer) = current {
+            // A less detailed update must not erase an already observed port.
+            if peer.port != 0 || !self.tcp_peer.is_some_and(|old| old.address == peer.address) {
+                self.tcp_peer = Some(peer);
+            }
+        }
+        self.tcp_peer
+    }
 }
 
 /// Reads a `sockaddr_in` or `sockaddr_in6`.
@@ -772,6 +814,27 @@ mod tests {
         assert_eq!(parse_address(&v6[..9]), None);
         v6[1] = 1; // Not an internet address.
         assert_eq!(parse_address(&v6), None);
+    }
+
+    #[test]
+    fn only_the_same_tcp_source_keeps_its_peer_across_incomplete_samples() {
+        let ip = IpAddr::from([192, 0, 2, 1]);
+        let endpoint = Some((ip, 443));
+        let empty = Some((IpAddr::from([0; 4]), 0));
+        let mut tcp = Source::default();
+        let peer = Some(Remote { address: ip, port: 443, protocol: Protocol::Tcp });
+        assert_eq!(tcp.peer(Some(Protocol::Tcp), endpoint), peer);
+        assert_eq!(tcp.peer(Some(Protocol::Tcp), None), peer);
+        assert_eq!(tcp.peer(Some(Protocol::Tcp), empty), peer);
+        assert_eq!(tcp.peer(Some(Protocol::Tcp), Some((ip, 0))), peer);
+        assert_eq!(Source::default().peer(Some(Protocol::Tcp), None), None);
+        let mut udp = Source::default();
+        assert_eq!(udp.peer(Some(Protocol::Udp), endpoint).unwrap().address, ip);
+        let partial = udp.peer(Some(Protocol::Udp), Some((ip, 0))).unwrap();
+        assert_eq!(partial.to_string(), "192.0.2.1 UDP");
+        assert_eq!(udp.peer(Some(Protocol::Udp), empty), None);
+        assert_eq!(udp.peer(Some(Protocol::Udp), None), None);
+        assert_eq!(udp.peer(None, endpoint), None);
     }
 
     #[test]

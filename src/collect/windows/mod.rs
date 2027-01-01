@@ -168,7 +168,14 @@ impl Collector {
                 let quality = paths.get(&(pid, remote)).map_or_else(Quality::default, |path| {
                     Quality::new(path.latency, path.variation, path.resent, traffic)
                 });
-                Usage { owner, remote: Some(remote), route: self.routes.find(local), traffic, quality }
+                Usage {
+                    udp_without_peer: Traffic::default(),
+                    owner,
+                    remote: Some(remote),
+                    route: self.routes.find(local),
+                    traffic,
+                    quality,
+                }
             })
             .collect();
         // Processes stay for one more sample, for events that arrive late.
