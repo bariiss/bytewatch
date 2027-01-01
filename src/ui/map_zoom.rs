@@ -199,6 +199,10 @@ impl App {
         self.animate_map(to);
     }
 
+    pub(super) fn map_moving(&self) -> bool {
+        self.navigation.motion.is_some()
+    }
+
     /// Native windows request one more paint only while the map needs it.
     pub(crate) fn map_delay(&self) -> Option<Duration> {
         if self.stream_visible()
@@ -252,6 +256,7 @@ impl App {
 
     #[cfg(target_os = "macos")]
     pub(crate) fn magnify_map(&mut self, x: f32, y: f32, ratio: f32) -> bool {
+        self.transition.dirty = true;
         if self.map_drag.is_some() {
             return false;
         }

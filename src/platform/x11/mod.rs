@@ -390,7 +390,7 @@ impl Window {
         });
 
         loop {
-            let first = if let Some(delay) = self.app.map_delay().filter(|_| self.visible) {
+            let first = if let Some(delay) = self.app.paint_delay().filter(|_| self.visible) {
                 match inputs.recv_timeout(delay) {
                     Ok(input) => input,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -536,6 +536,11 @@ impl Window {
                 return Ok(Next::Wait);
             }
             (12, _) => return Ok(Next::Redraw),
+            (18 | 19, _) => {
+                // Forget the previous screen across UnmapNotify/MapNotify.
+                self.app.cancel_transition();
+                return Ok(Next::Wait);
+            }
             (22, _) => {
                 let size = (u16_at(&head, 20), u16_at(&head, 22));
                 let changed = size != self.size;
@@ -640,7 +645,7 @@ impl Window {
 
     fn draw(&mut self) -> io::Result<()> {
         let (width, height) = (usize::from(self.size.0), usize::from(self.size.1));
-        let pixels = self.app.render(width, height, self.scale, self.dark);
+        let pixels = self.app.render_window(width, height, self.scale, self.dark, self.visible);
         self.x.put_image(self.window, self.gc, width, pixels)
     }
 }

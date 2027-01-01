@@ -31,6 +31,7 @@ mod speed;
 mod stream;
 mod theme;
 mod timeline;
+mod transition;
 mod travel;
 mod updates;
 mod view;
@@ -370,6 +371,7 @@ struct SavedRange {
 
 pub struct App {
     canvas: Canvas,
+    transition: transition::Transition,
     // The menu bar draws at 2x even on a 1x display. Sharing the window's
     // canvas would evict its glyphs and consume its frame buffer on every tick.
     status_canvas: Canvas,
@@ -538,6 +540,7 @@ impl App {
         };
         let mut this = Self {
             status_canvas: canvas.sibling(),
+            transition: Default::default(),
             canvas,
             origins: Origins::new(host.origins),
             icons: Icons { load: host.icon, known: HashMap::new() },
@@ -656,6 +659,7 @@ impl App {
 
     /// Adds a measurement. Returns what the user should be told right away.
     pub fn update(&mut self, update: Update) -> Vec<String> {
+        self.transition.dirty = true;
         self.update_power(false);
         self.poll_network(true);
         self.poll_outages();
@@ -986,6 +990,7 @@ impl App {
     }
 
     fn apply_settings(&mut self) {
+        self.cancel_transition();
         if self.settings.privacy || self.is_remote() {
             self.stream = None;
             self.resume_map = None;
@@ -1101,7 +1106,14 @@ impl App {
     }
 
     pub fn handle(&mut self, event: Event) -> Response {
+        let response = self.handle_event(event);
+        self.transition.dirty |= response != Response::Nothing;
+        response
+    }
+
+    fn handle_event(&mut self, event: Event) -> Response {
         if event == Event::Key(Key::ScreenSharing) {
+            self.cancel_transition();
             self.sharing = !self.sharing;
             self.map_pin = None;
             self.stream = None;
@@ -1441,6 +1453,7 @@ impl App {
 
     /// Called once the platform has tried to put the subject on the clipboard.
     pub fn copy_finished(&mut self, success: bool) {
+        self.transition.dirty = true;
         self.copy_result = Some((std::time::Instant::now(), success));
     }
 
@@ -2816,6 +2829,7 @@ impl App {
 
     /// The logo, `size` pixels wide and high.
     pub fn icon(&mut self, size: usize) -> Image {
+        self.cancel_transition();
         icon::image(&mut self.canvas, size)
     }
 
@@ -2852,8 +2866,10 @@ impl App {
     /// Draws a frame and returns its pixels (0x00RRGGBB, top row first).
     /// `system_dark` says which colors the system uses.
     pub fn render(&mut self, width: usize, height: usize, scale: f32, system_dark: bool) -> &[u32] {
-        self.resume_map_if_visible();
-        self.advance_map(std::time::Instant::now());
+        self.render_window(width, height, scale, system_dark, false)
+    }
+
+    fn draw_frame(&mut self, width: usize, height: usize, scale: f32, system_dark: bool) {
         self.poll_install();
         if self.copy_result.is_some_and(|(at, _)| at.elapsed() >= Duration::from_secs(2)) {
             self.copy_result = None;
@@ -2890,7 +2906,7 @@ impl App {
         self.canvas.mirror = self.is_rtl();
         if self.sharing {
             self.draw_shield(theme);
-            return &self.canvas.pixels;
+            return;
         }
         let targets = self.targets();
         let end = self.layout().max_scroll(targets.len(), self.row_height());
@@ -2948,7 +2964,7 @@ impl App {
             }
             frame.stream_screen(stream, layer, self.ip.iter().any(|v| matches!(v, IpCheck::Waiting(_))));
             self.links = frame.links;
-            return &self.canvas.pixels;
+            return;
         }
         if let (Some(page), Some(open)) = (&page, &self.page)
             && open.report == Some(Action::SmallOptions)
@@ -2965,7 +2981,7 @@ impl App {
                 frame.feedback(feedback);
             }
             self.links = frame.links;
-            return &self.canvas.pixels;
+            return;
         }
         if self.settings.small_window {
             if !self.settings.small_rates_only {
@@ -2979,7 +2995,7 @@ impl App {
             }
             frame.feedback(feedback);
             self.links.clear();
-            return &self.canvas.pixels;
+            return;
         }
         if let (Some(page), Some(open)) = (&page, &self.page) {
             let title = match open.report {
@@ -3012,7 +3028,7 @@ impl App {
                 frame.about(news);
             }
             self.links = frame.links;
-            return &self.canvas.pixels;
+            return;
         }
         let selected = self.selected.as_ref().and_then(|app| app.find(model));
         let series = selected.as_ref().map_or(&model.overall, |(_, app)| &app.series);
@@ -3254,7 +3270,6 @@ impl App {
             frame.feedback(feedback);
         }
         self.links = frame.links;
-        &self.canvas.pixels
     }
 }
 

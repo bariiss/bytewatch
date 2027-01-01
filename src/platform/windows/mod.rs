@@ -21,6 +21,7 @@ type Handle = *mut c_void;
 
 const WM_NULL: u32 = 0x0000;
 const WM_DESTROY: u32 = 0x0002;
+const WM_SIZE: u32 = 0x0005;
 const WM_PAINT: u32 = 0x000f;
 const WM_CLOSE: u32 = 0x0010;
 const WM_ENDSESSION: u32 = 0x0016;
@@ -213,6 +214,9 @@ unsafe extern "system" {
     fn GetWindowLongW(window: Handle, index: i32) -> u32;
     fn SetWindowLongW(window: Handle, index: i32, value: u32) -> u32;
     fn IsZoomed(window: Handle) -> i32;
+    fn IsIconic(window: Handle) -> i32;
+    fn IsWindowVisible(window: Handle) -> i32;
+    fn SystemParametersInfoW(action: u32, param: u32, value: *mut c_void, flags: u32) -> i32;
     fn ReleaseCapture() -> i32;
     fn SetCapture(window: Handle) -> Handle;
     fn GetCapture() -> Handle;
@@ -1351,6 +1355,17 @@ unsafe extern "system" fn window_procedure(
         (f32::from(lparam as i16) / scale, f32::from((lparam >> 16) as i16) / scale)
     };
     match message {
+        WM_SIZE if wparam == 1 => {
+            // SIZE_MINIMIZED. A restored window starts with fresh pixels.
+            if let Some(app) = app().as_mut() {
+                app.cancel_transition();
+            }
+            // SAFETY: cancel our own timer and forward the unmodified arguments.
+            return unsafe {
+                KillTimer(window, MAP_TIMER);
+                DefWindowProcW(window, message, wparam, lparam)
+            };
+        }
         WM_PAINT => paint(window),
         WM_TIMER if wparam == MAP_TIMER => {
             // SAFETY: only our own timer on the live window. Each paint re-arms it if needed.
@@ -1374,7 +1389,10 @@ unsafe extern "system" fn window_procedure(
                 app.stop_monitors();
             }
             // SAFETY: `window` is valid; it only disappears from the screen.
-            unsafe { ShowWindow(window, HIDE) };
+            unsafe {
+                KillTimer(window, MAP_TIMER);
+                ShowWindow(window, HIDE);
+            }
         }
         WM_ENDSESSION if wparam != 0 => close_app(),
         WM_SETTINGCHANGE => {
@@ -1510,14 +1528,27 @@ fn paint(window: Handle) {
         && height > 0
         && let Some(app) = app().as_mut()
     {
-        let pixels = app.render(width as usize, height as usize, scale(window), prefers_dark());
+        const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+        let mut enabled = 0i32;
+        // SAFETY: window is live and this query writes one BOOL to enabled.
+        let animate = unsafe {
+            IsWindowVisible(window) != 0
+                && IsIconic(window) == 0
+                && SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0) != 0
+                && enabled != 0
+        };
+        let pixels =
+            app.render_window(width as usize, height as usize, scale(window), prefers_dark(), animate);
         let info = bitmap_header(width, height);
         let (w, h) = (width as u32, height as u32);
         // SAFETY: `pixels` holds width * height 32-bit values as described by `info`.
         unsafe { SetDIBitsToDevice(context, 0, 0, w, h, 0, 0, 0, h, pixels.as_ptr().cast(), &info, 0) };
-        if let Some(delay) = app.map_delay() {
+        if let Some(delay) = app.paint_delay() {
             // SAFETY: a null callback posts WM_TIMER to this window.
             unsafe { SetTimer(window, MAP_TIMER, delay.as_millis() as u32, null()) };
+        } else {
+            // SAFETY: cancel any pending timer left by an interrupted fade.
+            unsafe { KillTimer(window, MAP_TIMER) };
         }
     }
     // SAFETY: matches the BeginPaint above.

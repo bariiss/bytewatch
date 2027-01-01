@@ -685,6 +685,10 @@ fn view_class() -> Id {
         add(c"hideAtEdge:", compact::edge::hide as *const c_void, c"v@:@");
         add(c"finishCompactMove:", compact::after_move as *const c_void, c"v@:@");
         add(c"applicationDidChangeScreenParameters:", compact::displays_changed as *const c_void, c"v@:@");
+        add(c"applicationWillHide:", hiding as *const c_void, c"v@:@");
+        add(c"windowWillMiniaturize:", hiding as *const c_void, c"v@:@");
+        add(c"applicationDidUnhide:", paint_map as *const c_void, c"v@:@");
+        add(c"windowDidDeminiaturize:", paint_map as *const c_void, c"v@:@");
         add(c"windowWillClose:", window_closes as *const c_void, c"v@:@");
         add(c"applicationWillTerminate:", terminates as *const c_void, c"v@:@");
         add(c"menuNeedsUpdate:", fill_status_menu as *const c_void, c"v@:@");
@@ -785,7 +789,15 @@ extern "C" fn open_window(_: Id, _: Sel, _: Id) {
     redraw(objects.view);
 }
 
-extern "C" fn window_closes(_: Id, _: Sel, _: Id) {
+extern "C" fn hiding(view: Id, _: Sel, _: Id) {
+    schedule_paint(view, None);
+    if let Some(app) = app().as_mut() {
+        app.cancel_transition();
+    }
+}
+
+extern "C" fn window_closes(view: Id, _: Sel, _: Id) {
+    schedule_paint(view, None);
     compact::edge::reveal();
     if let Some(objects) = OBJECTS.get() {
         compact::collapse(objects.window);
@@ -1240,13 +1252,17 @@ extern "C" fn draw(view: Id, _: Sel, _: RectF) {
     // SAFETY: `bounds` returns a CGRect.
     let area = unsafe { rect_of(view, c"bounds") };
     // SAFETY: inside drawRect: the view has a window and a current context.
-    let (scale, context, full_screen) = unsafe {
+    let (scale, context, full_screen, animate) = unsafe {
         let window = send!(view, c"window"; Id);
         let current = send!(class(c"NSGraphicsContext"), c"currentContext"; Id);
+        let workspace = send!(class(c"NSWorkspace"), c"sharedWorkspace"; Id);
         (
             send!(window, c"backingScaleFactor"; f64),
             send!(current, c"CGContext"; Id),
             send!(window, c"styleMask"; usize) & FULL_SCREEN != 0,
+            send!(window, c"isVisible"; i8) != 0
+                && send!(window, c"isMiniaturized"; i8) == 0
+                && send!(workspace, c"accessibilityDisplayShouldReduceMotion"; i8) == 0,
         )
     };
     let width = (area.size.x * scale).round() as usize;
@@ -1261,7 +1277,7 @@ extern "C" fn draw(view: Id, _: Sel, _: RectF) {
     let pixels = if compact::edge::hidden() {
         app.edge_handle(width, height, scale as f32, dark)
     } else {
-        app.render(width, height, scale as f32, dark)
+        app.render_window(width, height, scale as f32, dark, animate)
     };
 
     // Little-endian 32-bit pixels whose top byte is unused.
@@ -1281,12 +1297,17 @@ extern "C" fn draw(view: Id, _: Sel, _: RectF) {
         CGDataProviderRelease(provider);
         CGColorSpaceRelease(space);
     }
-    if let Some(delay) = app.map_delay() {
-        // SAFETY: the live view implements paintMap: on this main run loop.
-        unsafe {
-            let action = sel_registerName(c"paintMap:".as_ptr());
-            send!(class(c"NSObject"), c"cancelPreviousPerformRequestsWithTarget:selector:object:",
-                view => Id, action => Sel, null_mut() => Id; ());
+    schedule_paint(view, app.paint_delay());
+}
+
+// Replace any outstanding wakeup, even when input finishes a fade early.
+fn schedule_paint(view: Id, delay: Option<std::time::Duration>) {
+    // SAFETY: the live view implements paintMap: on this main run loop.
+    unsafe {
+        let action = sel_registerName(c"paintMap:".as_ptr());
+        send!(class(c"NSObject"), c"cancelPreviousPerformRequestsWithTarget:selector:object:",
+            view => Id, action => Sel, null_mut() => Id; ());
+        if let Some(delay) = delay {
             send!(view, c"performSelector:withObject:afterDelay:",
                 action => Sel, null_mut() => Id, delay.as_secs_f64() => f64; ());
         }

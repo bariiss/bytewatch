@@ -487,6 +487,9 @@ the selected direction's share. The destination percentages describe the
 remote endpoints regardless of the chosen origin.
 
 Switching tabs keeps each view’s search, ordering and position for this session.
+A brief fade softens screen changes. It stops when the new screen is in place
+and skips the small window, privacy mode, screen sharing and very large windows.
+Bytewatch respects reduced motion on macOS and Windows.
 Select a country on the map, then an app. Use the back button or Esc to return
 one level at a time, including the map’s zoom and traffic direction.
 

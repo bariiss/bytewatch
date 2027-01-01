@@ -100,6 +100,7 @@ impl Monitors {
 
 impl App {
     pub fn stop_monitors(&mut self) {
+        self.cancel_transition();
         self.suspend_map();
         self.cover_map();
         let Some(open) = &mut self.page else { return };
