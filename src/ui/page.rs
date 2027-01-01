@@ -3,11 +3,14 @@
 //! `Page::new` places every control once. Drawing and clicking both use the
 //! result, so what is seen is what can be clicked.
 
+mod health;
 pub(super) mod history;
 mod inspector;
 pub(super) mod monitors;
 pub(super) mod processes;
 mod timeline;
+pub(super) mod transfer;
+mod travel;
 
 use super::layout::Layout;
 use super::view::{Frame, bold};
@@ -42,11 +45,22 @@ pub enum Action {
     PanelIp(bool),
     SmallProfile(crate::settings::Profile),
     AutoProfile(bool),
+    NetworkProfile(u64, Option<crate::settings::Profile>),
     SmallSnap(bool),
+    SmallAutoHide(bool),
     SmallHover(bool),
     SmallOpacity(u32),
     Interval(u32),
+    BatterySaver(bool),
     Span(u32),
+    Travel,
+    TravelDays(u8),
+    TravelHour(Date, u32),
+    TravelMinute(u32),
+    TravelApp(Option<usize>),
+    TravelPage(usize),
+    TravelClear,
+    TravelRefresh,
     HistoryDays(u8),
     ReportDays(u8),
     HistoryHour(Date, u32),
@@ -66,8 +80,13 @@ pub enum Action {
     SmallOptions,
     SmallCustom(bool),
     SmallSplitRates,
+    SmallPinSelected(bool),
+    SmallPing(bool),
+    SmallRatesOnly(bool),
     SmallApp(usize),
     PublicIp,
+    Health,
+    CopyHealth,
     AutoIp(bool),
     CheckIp,
     TestConnection,
@@ -104,6 +123,9 @@ pub enum Action {
     Unmute(usize),
     AlertLongUploads(bool),
     AlertHeavyUse(Option<u64>),
+    /// None opens the editor from the app menu, Some from the active rules list.
+    Transfer(Option<usize>),
+    TransferDirection(Option<crate::alerts::Direction>),
     /// By the place in the list.
     RemoveAppLimit(usize),
     AlertNewPorts(bool),
@@ -124,10 +146,13 @@ pub enum Amount {
     Used,
     /// Daily limit of an app, by the place in the list.
     App(usize),
+    Transfer,
+    TransferMinutes,
 }
 
 /// Everything the page shows.
 pub struct State<'a> {
+    pub profile_network: Result<u64, &'static str>,
     pub query: &'a str,
     pub settings: &'a Settings,
     pub texts: &'static Texts,
@@ -153,6 +178,7 @@ enum Shape {
     Shortcut(String),
     HistoryCell(Option<f32>),
     HistoryChart(Vec<Option<u64>>),
+    HealthScore(Option<u8>),
     EventDot(super::events::Category),
     Card,
     Line,
@@ -202,8 +228,12 @@ impl Page {
         if report == Action::SmallOptions {
             page.small_options(app);
             return Self { height: page.y + 2. - layout.page().y, parts: page.parts };
+        } else if matches!(report, Action::Transfer(_)) {
+            page.transfer_editor(app);
         } else if report == Action::PublicIp {
             page.ip_report(app);
+        } else if report == Action::Health {
+            page.health_report(app);
         } else if report == Action::Fleet {
             page.fleet_report(app);
         } else if report == Action::Workloads {
@@ -212,6 +242,8 @@ impl Page {
             page.process_report(app);
         } else if let Action::Inspect(remote) = report {
             page.inspector(app, remote);
+        } else if report == Action::Travel {
+            page.travel_report(app);
         } else if report == Action::History {
             page.history_report(app);
         } else {
@@ -232,7 +264,13 @@ impl Page {
         let mut reports = vec![(texts.events, Action::Events)];
         if !state.is_remote {
             reports.push((texts.history, Action::History));
+            if !settings.privacy {
+                reports.push((texts.travel, Action::Travel));
+            }
             reports.push((texts.my_ip, Action::PublicIp));
+            if !settings.privacy {
+                reports.push((texts.health, Action::Health));
+            }
         }
         reports.push((texts.pick_apps, Action::SmallOptions));
         page.open_card(texts.general);
@@ -300,34 +338,72 @@ impl Page {
                 page.panel_sections(state);
             }
         }
-        if cfg!(target_os = "macos") {
-            page.close_card();
-            page.open_card(texts.small_window);
-        }
+        page.close_card();
+        page.open_card(texts.small_window);
+        let on = settings.small_rates_only;
+        page.toggle(texts.small_rates_only, None, on, Action::SmallRatesOnly(!on));
         if !state.is_remote {
             let on = settings.profiles.automatic;
             page.toggle(texts.auto_profile, Some(texts.auto_profile_help), on, Action::AutoProfile(!on));
         }
         use crate::settings::Profile;
+        let profile_name = |profile| match profile {
+            Profile::Home => texts.profile_home,
+            Profile::Work => texts.profile_work,
+            Profile::Vpn => texts.vpn,
+            Profile::Hotspot => texts.profile_hotspot,
+        };
+        if !state.is_remote && settings.profiles.automatic {
+            // Reserve the same space while the local lookup is running.
+            let area = page.row(texts.profile_network, Some(texts.profile_network_help), page.width);
+            match state.profile_network {
+                Ok(id) => {
+                    let choices = [
+                        None,
+                        Some(Profile::Home),
+                        Some(Profile::Work),
+                        Some(Profile::Vpn),
+                        Some(Profile::Hotspot),
+                    ];
+                    let names = choices.map(|p| p.map_or(texts.off, profile_name).to_owned());
+                    let widths = page.segment_widths(&names);
+                    page.segments(
+                        area,
+                        choices,
+                        settings.profiles.assigned(id),
+                        |p| Action::NetworkProfile(id, p),
+                        names,
+                        widths,
+                    );
+                }
+                Err(status) => page.add(area, Shape::Help(status.to_owned()), None),
+            }
+        }
         page.choice(
             texts.small_profile,
             None,
             Profile::ALL,
             settings.small_profile(),
             Action::SmallProfile,
-            |profile| {
-                match profile {
-                    Profile::Home => texts.profile_home,
-                    Profile::Work => texts.profile_work,
-                    Profile::Vpn => texts.vpn,
-                    Profile::Hotspot => texts.profile_hotspot,
-                }
-                .into()
-            },
+            |profile| profile_name(profile).into(),
         );
+        let on = settings.small_pin_selected;
+        page.toggle(texts.small_pin_selected, Some(texts.pick_apps), on, Action::SmallPinSelected(!on));
+        if !state.is_remote {
+            let on = settings.small_ping;
+            let help = format!("{} → {}", texts.my_ip, texts.test_connection);
+            page.toggle(texts.small_ping, Some(&help), on, Action::SmallPing(!on));
+        }
         if cfg!(target_os = "macos") {
             let on = settings.small_snap;
             page.toggle(texts.small_snap, None, on, Action::SmallSnap(!on));
+            let on = settings.small_auto_hide;
+            page.toggle(
+                texts.small_auto_hide,
+                Some(texts.small_auto_hide_help),
+                on,
+                Action::SmallAutoHide(!on),
+            );
             let on = settings.small_hover;
             page.toggle(texts.small_hover, None, on, Action::SmallHover(!on));
             page.choice(
@@ -349,6 +425,12 @@ impl Page {
                 let seconds = (f64::from(every) / 1000.0).to_string();
                 fill(texts.seconds, &[&state.units.number(&seconds)])
             });
+            page.toggle(
+                texts.battery_interval,
+                None,
+                settings.battery_saver,
+                Action::BatterySaver(!settings.battery_saver),
+            );
         }
         page.choice(texts.chart_shows, None, SPANS, settings.span, Action::Span, |minutes| {
             fill(texts.minutes, &[&minutes.to_string()])
@@ -836,9 +918,25 @@ impl Builder<'_> {
         name: impl Fn(T) -> String,
     ) {
         let names = choices.map(name);
-        let widths = names.each_ref().map(|name| (self.canvas.text_width(name, 12.0) + 24.0).max(44.0));
+        let widths = self.segment_widths(&names);
+        let area = self.row(label, help, widths.iter().sum());
+        self.segments(area, choices, chosen, action, names, widths);
+    }
+
+    fn segment_widths<const N: usize>(&self, names: &[String; N]) -> [f32; N] {
+        names.each_ref().map(|name| (self.canvas.text_width(name, 12.) + 24.).max(44.))
+    }
+
+    fn segments<T: Copy + PartialEq, const N: usize>(
+        &mut self,
+        area: Rect,
+        choices: [T; N],
+        chosen: T,
+        action: impl Fn(T) -> Action,
+        names: [String; N],
+        widths: [f32; N],
+    ) {
         let total = widths.iter().sum::<f32>();
-        let area = self.row(label, help, total);
         self.add(area, Shape::Track, None);
         let mut x = area.x;
         for ((choice, name), width) in choices.into_iter().zip(names).zip(widths) {
@@ -1024,6 +1122,7 @@ impl Builder<'_> {
             let area = self.row(&app, None, CONTROL);
             self.add(area, Shape::Button("×".into()), Some(Action::RemoveVpnApp(index)));
         }
+        self.transfer_list(state);
         self.row(texts.app_limits, Some(texts.app_limits_help), 0.0);
         for (index, (app, bytes)) in alerts.app_limits.iter().enumerate() {
             const FIELD: f32 = 110.0;
@@ -1163,6 +1262,24 @@ impl Frame<'_> {
                 }
             }
             Shape::HistoryChart(values) => self.history_chart(area, values),
+            Shape::HealthScore(score) => {
+                let color = match score {
+                    Some(80..) => t.good,
+                    Some(55..) => t.fair,
+                    Some(_) => t.poor,
+                    None => t.muted,
+                };
+                let label = score.map_or_else(|| "—".to_owned(), |n| format!("{n} / 100"));
+                self.label(&label, (area.x, y), bold(22.), color, Align::Left);
+                let track = Rect::new(area.x + 126., y - 4., (area.w - 126.).max(0.), 8.);
+                self.canvas.rounded_rect(track, 4., t.raised, 1.);
+                if let Some(n) = score {
+                    let w = track.w * f32::from(*n) / 100.;
+                    if w > 0. {
+                        self.canvas.rounded_rect(Rect { w, ..track }, 4f32.min(w / 2.), color, 1.);
+                    }
+                }
+            }
             Shape::EventDot(category) => {
                 self.canvas.rect(Rect::new(middle - 0.5, area.y, 1., area.h), t.grid, 0.8);
                 self.canvas.circle((middle, y), 7., t.sheet);

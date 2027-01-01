@@ -150,9 +150,10 @@ ranks programs by combined download and upload speed over the point shown.
 Samples may be averaged to fit the chart. Drag in either direction to
 freeze that interval. Speeds become interval averages, and the totals
 column shows bytes in the selection. Partial samples are proportional.
-Background measurement continues. Open an app to see live connections and
-session totals. Back or Esc restores the selected interval and your place
-in the list. Choose **Return to live** to end the selection.
+Background measurement continues. With [Time Travel](#time-travel) enabled,
+opening an app here shows its saved connections for the selected minutes.
+Otherwise the app view shows live connections and session totals.
+Back or Esc restores the selected interval and your place in the list. Choose **Return to live** to end the selection.
 
 Point at the large speeds to compare the interface totals with the usage
 attributed to apps. The card also shows unattributed bytes when available.
@@ -168,9 +169,10 @@ Filter by day or type, or click a dot on the live traffic chart to see
 what happened there. App links require a live app in the current session.
 The log stays in memory by default. Under **Timeline** you can save up to
 200 new local events between sessions. These messages may include app names.
-Clearing the log also dismisses pending alerts. Turning off event storage
-clears the log after confirmation. This version can read older logs.
-After it saves categories, version 0.12 can no longer read that file.
+Clearing the log also dismisses pending alerts and resets outage totals.
+Turning off event storage clears the log and totals after confirmation.
+This version can read older logs. After it saves categories, version 0.12
+can no longer read that file.
 
 Under **Settings → History**, choose 1, 7 or 30 days to start keeping
 usage summaries locally. The report shows hourly activity for each day
@@ -179,6 +181,46 @@ choose History for that program. Select an hour to see its apps, sort by
 upload, save a new file or copy CSV and JSON to the clipboard. Comparisons
 cover the same hours in each period and appear when
 there is enough recorded history. See [storage and export](docs/history.md).
+
+The summary shows up to three leading apps for today and the last seven
+days when the selected period covers multiple days. Comparisons use
+matching recorded hours. The current partial hour is excluded from comparisons.
+
+### Time Travel
+
+Open **Settings → Time Travel** or the commands menu. Detailed recording
+starts off. Choose **1**, **7** or **30** days of local storage independently
+of summary history. Select a date, hour, minute and app to review the observed
+addresses, ports, protocols, country estimates, routes, byte totals and
+available TCP measurements. Refresh to include new readings. Graph selections
+round outwards to whole local minutes and combine launchers with the same
+app name. A missing interval stays empty.
+
+These records are sensitive. They include application names and IP addresses
+in private, unencrypted local files named `travel-YYYY-MM-DD-HH.tsv`.
+Bytewatch omits DNS names and program paths. It keeps up to 2,048 aggregate
+rows per hour and drops older minutes when full. The report marks incomplete
+coverage. A crash can lose the current minute. Privacy mode pauses recording
+and hides the report. Remote windows do not record these details.
+Reducing retention, clearing records and turning recording off require
+confirmation. Turning it off deletes its files. Clearing leaves recording on.
+
+### Network health
+
+Open **Settings → Network health** or use the commands menu. An estimated
+score uses the last minute of observed external TCP traffic. Without recent
+latency data the score is blank. The report shows deductions for high latency,
+variation, retransmissions and available diagnostics. Missing measurements
+are omitted, so even a full score covers only the observed traffic.
+The 24-hour chart groups this session's readings into 30-minute bars.
+Compare observed VPN, direct, Wi-Fi, mobile and wired paths. These can
+carry different applications and destinations.
+
+**Test connection** explicitly measures gateway response and DNS resolution.
+[Outage monitoring](#outage-monitoring) is optional. Opening the page does
+not run either test. **Copy anonymous report** puts a short set of numeric
+measurements and check results on the clipboard. It omits addresses, names,
+identifiers and timestamps. Privacy mode clears the session chart.
 
 ### My IP
 
@@ -230,14 +272,18 @@ any recent signs of congestion or packet loss. The next success shows the
 approximate duration. Filtering, a captive portal or IPv6-only access can
 mislead these tests. Brief interruptions between checks can go unnoticed.
 A slow DNS lookup (at least 500 ms) or failed lookup has a separate entry.
+The next lookup under 500 ms shows how long the DNS problem lasted.
 About once a minute the default IPv4 interface name can suggest a switch
 to or from a VPN. This can miss split tunnels and custom interface names.
 
-Daily uptime and total downtime cover the last seven measured local days
-in this window. Each check describes the interval until the following check.
+Daily uptime and total downtime cover the last seven measured local days.
+Each check describes the interval until the following check.
 Gaps over 45 seconds, clock jumps and pauses are excluded. Durations use
-hours, minutes and seconds. Clearing the timeline resets the totals.
-Only event messages can survive a restart, with **Save events locally** enabled.
+hours, minutes and seconds. With **Save events locally** enabled, Bytewatch
+also saves the date and total observed and offline seconds for each day
+in `outages.txt`. Only intervals measured after opt-in are saved. After a
+restart, timing begins with the first new check. Clearing the timeline or
+turning off event storage deletes the saved totals.
 
 ### In the terminal
 
@@ -315,15 +361,17 @@ order and split rates. Switching is manual by default. In a local window,
 turn on **Switch profiles automatically** to use the first matching rule.
 
 1. **VPN** when an app recently sent or received traffic over a VPN.
-2. **Hotspot** on a metered connection or with recent mobile traffic.
-3. **Work** when the system reports an active external display.
-4. **Home** for traffic on any unmetered Wi-Fi network. Bytewatch does
-   not read Wi-Fi names or distinguish your home network from other Wi-Fi.
+2. An explicit **Profile for this network** assignment.
+3. **Hotspot** on a metered connection or with recent mobile traffic.
+4. **Work** when the system reports an active external display.
 
-These rules use existing traffic labels and local display information.
-They make no network requests. Detection depends on what the system exposes.
-If nothing matches, the current profile stays selected. Choosing any profile
-manually turns automatic switching off.
+An unrecognized Wi-Fi network keeps the current profile. Assign a profile
+in the automatic switching settings or choose **Off** there to remove it.
+Manual profile selection turns off automatic switching. Network matching
+uses a local fingerprint of the IPv4 gateway address and its cached hardware
+address. No Wi-Fi names are read. A shared gateway can match more than one
+network. Missing neighbor information prevents a match. A change may take
+about 15 seconds to detect. Privacy mode pauses matching.
 
 Switching waits while you choose apps or drag the resize grip. An open
 small window keeps its height until you resize it or switch back to the
@@ -352,8 +400,15 @@ From the traffic display, the expand button, `Enter` or `Cmd+T` (`Ctrl+T`)
 lead back to the full window.
 Bytewatch remembers the height and selection.
 
-On macOS, **Settings → Small window** offers opacity, edge snapping and
-temporary expansion on hover. The window remembers its position by display.
+**Pin selected apps in Busiest** keeps your selection first, then fills
+the remaining rows with active apps. Hover over a row for both rates and its
+session total. **Show speeds only** reduces the window to 290 × 38 points
+at normal text size. The gear still opens the full picker. The optional
+gateway indicator uses the last manual connection test and its time.
+
+On macOS, choose 50, 60, 70, 85 or 100 percent opacity and optionally snap,
+expand on hover or auto-hide at a screen edge. Point at the remaining handle
+to reveal the window. Positions are remembered per display.
 Menu bar speeds and the chart can be switched on and off independently.
 
 ### Search
@@ -405,7 +460,9 @@ selected address, port and protocol as rows move. It combines traffic to that
 endpoint within the selected app or startup path. Speeds are for the last
 sample. Totals cover the time Bytewatch has retained the connection.
 
-First and last seen are the times this window received samples with traffic,
+If the open connection is evicted, the inspector keeps its last measured
+totals until you leave the page. It marks the record as no longer tracked
+and hides its rates. First and last seen are the times this window received samples with traffic,
 including when watching another computer. They do not indicate when a socket
 opened or closed. Resetting totals or dropping an idle entry clears its times.
 
@@ -447,11 +504,9 @@ where the program comes from. Point at the row to read the reason at the bottom.
 
 ### Connections without encryption
 
-A dot and **Not encrypted** mark connections to a port of an old service that sends
-everything as plain text, such as HTTP on port 80. Anybody on the way, for example in the
-same Wi-Fi, can read them. Search for *not encrypted* to find all apps that have one.
-Bytewatch goes by the port and never looks at the content, so an app can still have
-encrypted what it sends there.
+**Likely unencrypted** marks external TCP connections to ports 23, 80
+and 1883. Search for that phrase to find matching apps. This is an estimate
+based on the port. Bytewatch does not inspect payloads or verify encryption.
 
 ### VPN, Wi-Fi or cable
 
@@ -517,6 +572,13 @@ which network that was.
 
 ### Alerts
 
+Right-click an app and choose **Transfer alert** to watch downloads, uploads
+or both over a rolling window of 1–60 minutes. For example, set uploads to
+100 MB in 5 minutes. The alert fires when usage rises above the threshold,
+at most once per window. Edit or disable the rule under **Settings → Alerts**.
+Each app has one saved rule. Its rolling counters restart with the app monitor
+or when the rule changes.
+
 Right-click an app to mute its alerts. Optional quiet hours run from
 22:00 to 07:00 local time. You can also silence alerts during detected
 calls. Repeated messages for the same app and rule share a notification
@@ -562,6 +624,16 @@ Enter opens the first match. Escape clears the search.
 Use the sidebar to jump to a section. Report shortcuts stay visible while
 you scroll. Shortening or disabling history asks for confirmation before
 discarding records. If a setting cannot be saved, retry from the warning.
+
+Press **Cmd+P** (**Ctrl+P** on Windows and Linux) to cover the focused
+Bytewatch window during screen sharing. It shows aggregate rates and hides
+app names in the status menu. The same shortcut restores the view. Use it
+on each window you share. New notifications from that window are silenced.
+Measurement, saved preferences and enabled recording continue.
+
+Under **Measurement**, enable **Use 5 s updates on battery** to temporarily
+use five-second measurements on battery power. The selected interval
+returns on external power. Power status is checked about every 30 seconds.
 
 Privacy mode hides addresses and network details on screen and in new
 notifications. It leaves measurement and previously saved data intact.

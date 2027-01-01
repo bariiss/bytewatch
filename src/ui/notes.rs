@@ -33,6 +33,7 @@ pub fn alert_text(alert: &Alert, language: Language, units: &Format, privacy: bo
         Kind::WiderPort(port) => fill(texts.wider_port, &[app, &detail(&port.to_string())]),
         Kind::LongUpload(bytes) => fill(texts.long_upload, &[app, &amount(*bytes)]),
         Kind::HeavyUse(bytes) => fill(texts.heavy_use, &[app, &amount(*bytes)]),
+        Kind::Transfer(rule) => format!("{app} · {}", super::page::transfer::summary(*rule, texts, units)),
         Kind::AppLimit(bytes) => fill(texts.app_limit_reached, &[app, &units.round_bytes(*bytes as f64)]),
         Kind::NewPort(port) => fill(texts.new_port, &[app, &detail(&port.to_string())]),
         Kind::OutsideVpn(route) => fill(texts.outside_vpn, &[app, &detail(route_name(*route, texts))]),

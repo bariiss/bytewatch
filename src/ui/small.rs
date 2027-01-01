@@ -1,15 +1,19 @@
 //! The small window, which stays on top of all others.
 
+mod content;
+
 use super::rows::program_rates;
 use super::view::{Field, Frame, bold};
-use super::{Action, App, Event, Key, OpenPage, Response};
+use super::{Action, App, Diagnostics, Event, IpCheck, Key, OpenPage, Response};
 use crate::gfx::{Align, Rect};
 use crate::model::{Model, Rate};
 use crate::settings::{MAX_SMALL_ROWS, Settings};
+pub(super) use content::List;
 
 /// In logical points, before the text size of the user.
 pub const WIDTH: f32 = 290.;
 pub const ROW: f32 = 22.;
+pub const RATES_HEIGHT: f32 = 38.;
 const BASE: f32 = 88.;
 
 pub fn height(rows: u8) -> f32 {
@@ -24,8 +28,12 @@ pub fn grip(height: f32) -> Rect {
     Rect::new(0., height - 10., WIDTH, 10.)
 }
 
+fn list_area(height: f32) -> Rect {
+    Rect::new(0., 80., WIDTH, (grip(height).y - 80.).max(0.))
+}
+
 pub fn max_scroll(settings: &Settings, height: f32) -> f32 {
-    if !settings.small_custom {
+    if !settings.small_custom && !settings.small_pin_selected {
         return 0.;
     }
     settings.small_apps.len().saturating_sub(usize::from(rows(height))) as f32 * ROW
@@ -62,6 +70,12 @@ pub(super) struct Picker {
 }
 
 impl App {
+    pub(super) fn hovering_small_app(&self) -> bool {
+        self.settings.small_window
+            && !self.settings.small_rates_only
+            && self.pointer.is_some_and(|at| self.small_list.contains(at, self.size.1, self.small_scroll))
+    }
+
     pub(super) fn picker_input(&mut self, event: Event) -> Option<Response> {
         let open = self.page.as_mut()?;
         let picker = &mut open.picker;
@@ -230,7 +244,15 @@ impl Frame<'_> {
         self.label("↓↑", (area.x + area.w / 2., 51.), bold(14.), ink, Align::Center);
     }
 
-    pub fn small(&mut self, model: &Model, settings: &Settings, height: f32, scroll: f32) {
+    pub(super) fn small(
+        &mut self,
+        model: &Model,
+        settings: &Settings,
+        height: f32,
+        scroll: f32,
+        list: &mut List,
+        ping: Option<&IpCheck<Diagnostics>>,
+    ) {
         let (t, texts, units) = (self.theme, self.texts, self.units);
         if !cfg!(target_os = "macos") {
             // Elsewhere the window has no edge of its own.
@@ -276,36 +298,44 @@ impl Frame<'_> {
             self.canvas.polyline(&ends, 1.5, t.muted);
         }
 
+        if settings.small_rates_only {
+            return;
+        }
         let chart = Rect::new(PADDING, 36.0, WIDTH - 2.0 * PADDING, 40.0);
-        self.left_to_right(chart, |frame, area| frame.small_chart(area, &model.overall));
+        let area = list_area(height);
+        let hover = self.pointer.and_then(|at| List::index(at, height, scroll));
 
-        let mut apps = program_rates(model, |app| {
+        let live = program_rates(model, |app| {
             let (moved, _) = app.series.moved(CALM);
             Rate { rx: per_second(moved.rx), tx: per_second(moved.tx) }
         });
-        if settings.small_custom && !settings.small_apps.is_empty() {
-            apps = settings
-                .small_apps
-                .iter()
-                .map(|name| {
-                    apps.iter().find(|(_, app, _)| *app == name).copied().unwrap_or((
-                        Rate::default(),
-                        name,
-                        "",
-                    ))
-                })
-                .collect();
+        let apps = list.refresh(settings, &live, rows(height), hover);
+        if let Some(&(speed, name, _)) = hover.and_then(|i| apps.get(i)) {
+            self.small_detail(chart, model, name, speed);
+        } else {
+            let h = if let Some(test) = ping {
+                self.small_ping(chart, test);
+                chart.h - 19.
+            } else {
+                chart.h
+            };
+            self.left_to_right(Rect { h, ..chart }, |frame, area| frame.small_chart(area, &model.overall));
         }
         if apps.is_empty() {
             let text = self.canvas.elide(texts.nothing_uses_network, 12.0, chart.w);
             self.label(&text, (WIDTH / 2.0, (height + 70.) / 2.), 12.0, t.muted, Align::Center);
         }
-        let list = Rect::new(0., 80., WIDTH, (grip(height).y - 80.).max(0.));
-        self.canvas.clip(list);
+        self.canvas.clip(area);
         let first = (scroll / ROW).floor() as usize;
         let count = usize::from(rows(height)) + 1;
         for (index, (speed, name, path)) in apps.into_iter().enumerate().skip(first).take(count) {
-            let y = 91.0 + index as f32 * ROW - scroll;
+            let y = area.y + ROW / 2. + index as f32 * ROW - scroll;
+            if hover == Some(index) {
+                self.canvas.rounded_rect(Rect::new(6., y - ROW / 2., WIDTH - 12., ROW), 5., t.raised, 1.);
+            }
+            if !settings.small_custom && settings.small_pin_selected && index < settings.small_apps.len() {
+                self.canvas.circle((8., y), 2., t.accent);
+            }
             self.app_icon(Rect::new(PADDING, y - 8.0, 16.0, 16.0), name, path);
             let end = WIDTH - PADDING;
             let width = if settings.small_split_rates {
@@ -328,7 +358,7 @@ impl Frame<'_> {
             self.label(&name, (PADDING + 24.0, y), 12.5, t.text, Align::Left);
         }
         self.canvas.clip_none();
-        self.scrollbar(Rect { w: WIDTH - 9., ..list }, max_scroll(settings, height), scroll);
+        self.scrollbar(Rect { w: WIDTH - 9., ..area }, max_scroll(settings, height), scroll);
     }
 
     pub fn small_grip(&mut self, height: f32, resizing: bool) {

@@ -121,7 +121,7 @@ fn trim(number: String) -> String {
 }
 
 /// Turns the digits of other scripts into the ones that Rust reads.
-fn plain_digit(c: char) -> char {
+pub(crate) fn plain_digit(c: char) -> char {
     // Arabic, Persian, Devanagari, Bengali and full-width digits.
     const ZEROS: [u32; 5] = [0x660, 0x6f0, 0x966, 0x9e6, 0xff10];
     let digit = ZEROS.iter().find_map(|zero| (c as u32).checked_sub(*zero).filter(|digit| *digit < 10));

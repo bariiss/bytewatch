@@ -1243,23 +1243,31 @@ fn dispatch(window: Handle, event: Event) {
         Response::ResizeSmall => {
             const NO_MOVE: u32 = 0x0002;
             const NO_ACTIVATE: u32 = 0x0010;
-            let Some((width, height)) = app().as_ref().map(App::small_size) else { return };
+            let Some(((width, height), dragging)) =
+                app().as_ref().map(|app| (app.small_size(), app.resizing_small()))
+            else {
+                return;
+            };
             let pixels = |points: f32| (points * scale(window)).round() as i32;
             // SAFETY: live popup window, owned by this thread. Capture keeps
             // delivering motion and button-up outside its old lower edge.
             unsafe {
-                if GetCapture() != window {
+                if dragging && GetCapture() != window {
                     SetCapture(window);
                 }
-                SetWindowPos(
-                    window,
-                    null_mut(),
-                    0,
-                    0,
-                    pixels(width),
-                    pixels(height),
-                    NO_MOVE | NO_ACTIVATE | SWP_NOZORDER,
-                );
+                let mut work =
+                    MonitorInfo { size: size_of::<MonitorInfo>() as u32, ..MonitorInfo::default() };
+                let mut place = Rect::default();
+                let mut flags = NO_MOVE | NO_ACTIVATE | SWP_NOZORDER;
+                if !dragging
+                    && GetWindowRect(window, &mut place) != 0
+                    && GetMonitorInfoW(MonitorFromWindow(window, 2), &mut work) != 0
+                    && place.top + pixels(height) > work.work.bottom
+                {
+                    place.top = work.work.top.max(work.work.bottom - pixels(height));
+                    flags &= !NO_MOVE;
+                }
+                SetWindowPos(window, null_mut(), place.left, place.top, pixels(width), pixels(height), flags);
             }
             redraw(window);
         }
@@ -1444,6 +1452,7 @@ unsafe extern "system" fn window_procedure(
                 0x20 => Event::Key(Key::Space),
                 CONTROL_C => Event::Key(Key::Copy),
                 CONTROL_F => Event::Key(Key::Find),
+                0x10 => Event::Key(Key::ScreenSharing),
                 0x0b => Event::Key(Key::Commands),
                 CONTROL_V => {
                     clipboard_text(window).trim().chars().for_each(|c| dispatch(window, Event::Text(c)));

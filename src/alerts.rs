@@ -4,6 +4,9 @@
 //! home never raises an alert. Everything here is off until the user wants it.
 
 mod behavior;
+mod transfer;
+
+pub use transfer::{Direction, Transfer};
 
 use self::behavior::Behavior;
 use crate::calls;
@@ -69,6 +72,8 @@ pub struct Rules {
     pub heavy_use: Option<u64>,
     /// Bytes per day, by the name of the app.
     pub app_limits: BTreeMap<String, u64>,
+    /// One rolling transfer threshold per app name.
+    pub transfers: BTreeMap<String, Transfer>,
     pub new_ports: bool,
     /// Names of apps that should reach the internet through a VPN only.
     pub vpn_apps: BTreeSet<String>,
@@ -83,7 +88,7 @@ impl Rules {
     pub fn any(&self) -> bool {
         let for_all = self.new_apps || self.long_uploads || self.heavy_use.is_some() || self.new_ports;
         let for_all = for_all || self.calls || self.new_countries || self.behavior;
-        for_all || !self.app_limits.is_empty() || !self.vpn_apps.is_empty()
+        for_all || !self.transfers.is_empty() || !self.app_limits.is_empty() || !self.vpn_apps.is_empty()
     }
 }
 
@@ -96,6 +101,8 @@ pub enum Kind {
     HeavyUse(u64),
     /// The daily limit that was reached.
     AppLimit(u64),
+    /// Exceeded the configured transfer volume in the rolling window.
+    Transfer(Transfer),
     /// Opened to the network.
     NewPort(u16),
     /// The way it took instead of the VPN.
@@ -225,6 +232,7 @@ pub struct Watcher {
     learning_since: Option<i64>,
     day: Day,
     recent: HashMap<String, Recent>,
+    transfers: HashMap<String, transfer::Window>,
     /// `None` while new ports do not matter.
     ports: Option<Ports>,
     outside: HashMap<String, Outside>,
@@ -281,6 +289,7 @@ impl Watcher {
             }
             _ => {}
         }
+        self.transfers.retain(|app, window| rules.transfers.get(app) == Some(&window.rule));
         self.outside.retain(|app, _| rules.vpn_apps.contains(app));
         // A higher limit can be reached once more.
         let used = &self.day.used;
@@ -314,6 +323,7 @@ impl Watcher {
         let mut alerts = Vec::new();
         self.new_apps(reading, rules, now, &mut alerts);
         self.recent_use(&apps, rules, &mut alerts);
+        self.transfer_alerts(&apps, rules, &mut alerts);
         self.daily_limits(&apps, rules, now, &mut alerts);
         self.new_ports(&reading.listeners, seconds, &mut alerts);
         self.outside_vpn(reading, rules, &mut alerts);
@@ -837,6 +847,29 @@ mod tests {
         }
         let upload = Kind::LongUpload(50_000_000);
         assert_eq!(minutes, [(10, "sync".into(), upload.clone()), (70, "sync".into(), upload)]);
+    }
+
+    #[test]
+    fn transfer_rules_count_only_the_chosen_apps_and_forget_samples_when_changed() {
+        let mut watcher = Watcher::default();
+        let mut rules = Rules::default();
+        let rule = Transfer { bytes: 10, ..Transfer::default() };
+        rules.transfers.insert("Mail".into(), rule);
+        assert!(rules.any());
+        let data = reading(&[("Mail", HOME, 0, 60), ("Mail", PUBLIC, 20, 5), ("Other", PUBLIC, 0, 20)]);
+        let now = at(1, 0);
+        assert!(watcher.record(&data, 1., &rules, now).is_empty());
+        watcher.follow(&rules, now);
+        let data = reading(&[("Mail", PUBLIC, 0, 3), ("Mail", PUBLIC, 0, 3)]);
+        assert_eq!(found(&watcher.record(&data, 1., &rules, now)), [("Mail", Kind::Transfer(rule))]);
+        assert_eq!(watcher.write(&rules), None);
+        rules.transfers.insert("Mail".into(), Transfer { minutes: 1, ..rule });
+        watcher.follow(&rules, now);
+        assert!(watcher.record(&data, 1., &rules, now).is_empty());
+        watcher.follow(&Rules::default(), now);
+        assert!(watcher.transfers.is_empty());
+        watcher.follow(&rules, now);
+        assert!(watcher.record(&data, 1., &rules, now).is_empty());
     }
 
     #[test]

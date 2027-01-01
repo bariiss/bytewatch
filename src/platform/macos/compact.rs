@@ -2,6 +2,8 @@
 //! Hover changes only the native frame. Neither the saved rows nor the saved
 //! position should ever reflect a temporary expansion.
 
+pub(super) mod edge;
+
 use super::*;
 use std::cell::Cell;
 
@@ -11,13 +13,15 @@ unsafe extern "C" {
 }
 
 thread_local! {
+    static PICKER_BASE: Cell<Option<RectF>> = const { Cell::new(None) };
     static RESTING: Cell<Option<RectF>> = const { Cell::new(None) };
 }
+
+const DISTANCE: f64 = 12.;
 
 /// Snap only after the user lets go. Keep the top reachable even when the
 /// screen is too short for the selected number of rows.
 fn fit(mut frame: RectF, screen: RectF, snap: bool) -> RectF {
-    const DISTANCE: f64 = 12.;
     let align = |value: f64, start: f64, end: f64| {
         if snap && value - start <= DISTANCE {
             start
@@ -31,6 +35,31 @@ fn fit(mut frame: RectF, screen: RectF, snap: bool) -> RectF {
     let top = screen.origin.y + screen.size.y - frame.size.y;
     frame.origin.x = align(frame.origin.x, screen.origin.x, right);
     frame.origin.y = align(frame.origin.y, screen.origin.y.min(top), top);
+    frame
+}
+
+/// A rates-only window can be flush with the Dock. Expanding the picker
+/// temporarily moves it up. Closing restores the original top unless the
+/// user repositioned the window or dragged the grip in the meantime.
+fn picker_frame(current: RectF, size: Point, bounds: RectF, opening: bool) -> RectF {
+    let mut frame = current;
+    if opening {
+        PICKER_BASE.set(Some(current));
+    } else if let Some(old) = PICKER_BASE.take() {
+        frame = old;
+    }
+    frame.origin.y += frame.size.y - size.y;
+    frame.size = size;
+    fit(frame, bounds, false)
+}
+
+pub(super) fn resize(window: Id, mut frame: RectF, size: Point, dragging: bool, opening: bool) -> RectF {
+    if !dragging && let Some((_, bounds)) = display(window) {
+        return picker_frame(frame, size, bounds, opening);
+    }
+    PICKER_BASE.set(None);
+    frame.origin.y += frame.size.y - size.y;
+    frame.size = size;
     frame
 }
 
@@ -79,16 +108,32 @@ fn parse(value: &str) -> Option<Point> {
     (point.x.is_finite() && point.y.is_finite()).then_some(point)
 }
 
+/// During unplug the window's screen can be nil or no longer present in
+/// NSScreen.screens. Move to a connected display without writing an offset
+/// for it until the user actually drags or resizes there.
+fn display(window: Id) -> Option<(Id, RectF)> {
+    // SAFETY: these AppKit objects are used on the main thread and only for
+    // the duration of this event. The first screen is the primary display.
+    unsafe {
+        let screens = send!(class(c"NSScreen"), c"screens"; Id);
+        let current = send!(window, c"screen"; Id);
+        let screen = if !current.is_null() && send!(screens, c"containsObject:", current => Id; i8) != 0 {
+            current
+        } else {
+            send!(screens, c"firstObject"; Id)
+        };
+        let bounds = rect_of(screen, c"visibleFrame");
+        (bounds.size.x > 0. && bounds.size.y > 0.).then_some((screen, bounds))
+    }
+}
+
 pub(super) fn restore(window: Id, remote: bool, legacy: bool) {
-    let resting = RESTING.take();
+    edge::reveal();
+    let resting = RESTING.get();
     // SAFETY: called on the main thread with a live NSWindow. Copy the
     // defaults string before the autorelease pool drains.
     unsafe {
-        let screen = send!(window, c"screen"; Id);
-        if screen.is_null() {
-            return;
-        }
-        let bounds = rect_of(screen, c"visibleFrame");
+        let Some((screen, bounds)) = display(window) else { return };
         let frame = rect_of(window, c"frame");
         let defaults = send!(class(c"NSUserDefaults"), c"standardUserDefaults"; Id);
         let saved = key(screen, remote).and_then(|key| {
@@ -101,6 +146,7 @@ pub(super) fn restore(window: Id, remote: bool, legacy: bool) {
         });
         let saved = saved.or_else(|| legacy.then(|| offset(frame, bounds)));
         let frame = placed(resting.unwrap_or(frame).size, bounds, saved);
+        RESTING.set(None);
         send!(window, c"setFrame:display:", frame => RectF, 1 => i8; ());
     }
 }
@@ -114,6 +160,7 @@ pub(super) extern "C" fn displays_changed(_: Id, _: Sel, _: Id) {
     let Some(objects) = OBJECTS.get() else { return };
     let Some(remote) = app().as_ref().map(App::is_remote) else { return };
     restore(objects.window, remote, true);
+    edge::refresh(objects);
 }
 
 /// Native drags can return before the mouse button is released.
@@ -128,22 +175,21 @@ pub(super) extern "C" fn after_move(view: Id, _: Sel, _: Id) {
             send!(view, c"performSelector:withObject:afterDelay:", action => Sel, null_mut() => Id, 0.08 => f64; ());
         } else if let Some(objects) = OBJECTS.get() {
             settle(objects.window);
+            edge::refresh(objects);
         }
     }
 }
 
 pub(super) fn settle(window: Id) {
+    PICKER_BASE.set(None);
+    edge::reveal();
     collapse(window);
     let Some((remote, (snap, _))) = app().as_ref().map(|a| (a.is_remote(), a.small_presentation())) else {
         return;
     };
     // SAFETY: after a drag or manual resize the window and display are live.
     unsafe {
-        let screen = send!(window, c"screen"; Id);
-        if screen.is_null() {
-            return;
-        }
-        let bounds = rect_of(screen, c"visibleFrame");
+        let Some((screen, bounds)) = display(window) else { return };
         let frame = fit(rect_of(window, c"frame"), bounds, snap);
         send!(window, c"setFrame:display:", frame => RectF, 1 => i8; ());
         if let Some(key) = key(screen, remote) {
@@ -218,6 +264,19 @@ mod tests {
         assert_eq!(tiny.origin.y, -54.);
         assert!(parse("NaN 15").is_none() && parse("4 inf").is_none());
         assert_eq!(parse("3 12.5").expect("valid offset").y, 12.5);
+    }
+
+    #[test]
+    fn picker_at_bottom_stays_visible_then_returns_to_its_resting_position() {
+        let mut bounds = rect(1024., 720.);
+        bounds.origin.y = 74.;
+        let mut small = rect(290., 38.);
+        small.origin.y = 80.;
+        let expanded = picker_frame(small, rect(290., 290.).size, bounds, true);
+        assert_eq!(expanded.origin.y, 74.);
+        let restored = picker_frame(expanded, small.size, bounds, false);
+        assert_eq!(restored.origin.y, 80.);
+        assert_eq!(restored.size.y, 38.);
     }
 
     #[test]

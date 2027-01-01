@@ -8,7 +8,7 @@ pub use panel::{PanelOrder, Section};
 mod profiles;
 pub use profiles::{Profile, Profiles};
 
-use crate::alerts::Rules;
+use crate::alerts::{Rules, Transfer};
 use crate::i18n::Language;
 use crate::quota::{Limit, Renewal};
 use std::io::Write;
@@ -66,13 +66,17 @@ pub struct Settings {
     pub panel_apps: bool,
     pub panel_ip: bool,
     pub small_snap: bool,
+    pub small_auto_hide: bool,
     pub small_hover: bool,
     pub small_opacity: u32,
     /// One of `INTERVALS`.
     pub interval: u32,
+    pub battery_saver: bool,
     /// One of `SPANS`.
     pub span: u32,
     pub history_days: u8,
+    /// Independent, explicit local endpoint history opt-in.
+    pub travel_days: u8,
     pub active_only: bool,
     pub pinned: std::collections::BTreeSet<String>,
     /// Speeds in bits per second.
@@ -94,6 +98,10 @@ pub struct Settings {
     /// Keep the selection when switching back to the busiest apps.
     pub small_custom: bool,
     pub small_split_rates: bool,
+    pub small_pin_selected: bool,
+    pub small_ping: bool,
+    /// Like small_window itself, this must not resize on an automatic profile change.
+    pub small_rates_only: bool,
     pub small_apps: Vec<String>,
     pub profiles: Profiles,
     pub fleet_favorites: Vec<String>,
@@ -104,7 +112,7 @@ pub struct Settings {
 }
 
 pub const TEXT_SIZES: [u32; 3] = [100, 115, 130];
-pub const SMALL_OPACITIES: [u32; 3] = [70, 85, 100];
+pub const SMALL_OPACITIES: [u32; 5] = [50, 60, 70, 85, 100];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -125,11 +133,14 @@ impl Default for Settings {
             panel_apps: true,
             panel_ip: true,
             small_snap: false,
+            small_auto_hide: false,
             small_hover: false,
             small_opacity: 100,
             interval: 1000,
+            battery_saver: false,
             span: 2,
             history_days: 0,
+            travel_days: 0,
             active_only: false,
             pinned: Default::default(),
             bits: false,
@@ -144,6 +155,9 @@ impl Default for Settings {
             small_rows: 3,
             small_custom: false,
             small_split_rates: false,
+            small_pin_selected: false,
+            small_ping: false,
+            small_rates_only: false,
             small_apps: Vec::new(),
             profiles: Profiles::default(),
             fleet_favorites: Vec::new(),
@@ -182,11 +196,16 @@ impl Settings {
                 "panel_today" => this.panel_today = value != "no",
                 "panel_apps" => this.panel_apps = value != "no",
                 "panel_ip" => this.panel_ip = value != "no",
+                "small_auto_hide" => this.small_auto_hide = value == "yes",
                 "small_snap" => this.small_snap = value == "yes",
                 "small_hover" => this.small_hover = value == "yes",
                 "small_opacity" => this.small_opacity = one_of(&SMALL_OPACITIES, value, this.small_opacity),
+                "battery_saver" => this.battery_saver = value == "yes",
                 "interval_ms" => this.interval = one_of(&INTERVALS, value, this.interval),
                 "chart_minutes" => this.span = one_of(&SPANS, value, this.span),
+                "travel_days" => {
+                    this.travel_days = value.parse().ok().filter(|d| matches!(d, 1 | 7 | 30)).unwrap_or(0)
+                }
                 "history_days" => {
                     this.history_days = value.parse().ok().filter(|d| matches!(d, 1 | 7 | 30)).unwrap_or(0)
                 }
@@ -218,6 +237,9 @@ impl Settings {
                 "alert_heavy_use" => {
                     this.alerts.heavy_use = value.parse().ok().filter(|bytes| HEAVY_USE.contains(bytes));
                 }
+                "transfer_alert" if let Some((app, rule)) = Transfer::read(value) => {
+                    this.alerts.transfers.insert(app.to_owned(), rule);
+                }
                 "app_limit"
                     if let Some((bytes, app)) = value.split_once(' ')
                         && let Some(bytes) = bytes.parse().ok().filter(|bytes| *bytes > 0) =>
@@ -238,9 +260,13 @@ impl Settings {
                 }
                 "small_custom" => this.small_custom = value == "yes",
                 "small_split_rates" => this.small_split_rates = value == "yes",
+                "small_pin_selected" => this.small_pin_selected = value == "yes",
+                "small_ping" => this.small_ping = value == "yes",
+                "small_rates_only" => this.small_rates_only = value == "yes",
                 "small_app" => add_app(&mut this.small_apps, value),
                 "auto_profile" => this.profiles.automatic = value == "yes",
-                "small_profile" | "profile_window" | "profile_app" => this.profiles.read(name, value),
+                "profile_auto_hide" | "small_profile" | "profile_window" | "profile_app"
+                | "profile_network" | "profile_content" => this.profiles.read(name, value),
                 "fleet_favorite" if this.can_save_alias(value) => this.fleet_favorites.push(value.to_owned()),
                 "answer_assistants" => this.assistants = value == "yes",
                 "look_for_new_versions" => this.new_versions = value == "yes",
@@ -281,10 +307,13 @@ impl Settings {
         add("panel_apps", yes(self.panel_apps));
         add("panel_ip", yes(self.panel_ip));
         add("small_snap", yes(self.small_snap));
+        add("small_auto_hide", yes(self.small_auto_hide));
         add("small_hover", yes(self.small_hover));
         add("small_opacity", &self.small_opacity.to_string());
+        add("battery_saver", yes(self.battery_saver));
         add("interval_ms", &self.interval.to_string());
         add("chart_minutes", &self.span.to_string());
+        add("travel_days", &self.travel_days.to_string());
         add("history_days", &self.history_days.to_string());
         add("active_only", yes(self.active_only));
         add("alert_behavior", yes(self.alerts.behavior));
@@ -309,6 +338,9 @@ impl Settings {
         for app in &self.pinned {
             add("pin", &one_line(app));
         }
+        for (app, rule) in &self.alerts.transfers {
+            add("transfer_alert", &rule.write(&one_line(app)));
+        }
         for (app, bytes) in &self.alerts.app_limits {
             add("app_limit", &format!("{bytes} {}", one_line(app)));
         }
@@ -325,6 +357,9 @@ impl Settings {
         add("small_rows", &self.small_rows.to_string());
         add("small_custom", yes(self.small_custom));
         add("small_split_rates", yes(self.small_split_rates));
+        add("small_pin_selected", yes(self.small_pin_selected));
+        add("small_ping", yes(self.small_ping));
+        add("small_rates_only", yes(self.small_rates_only));
         for app in &self.small_apps {
             add("small_app", &one_line(app));
         }
@@ -437,7 +472,7 @@ mod tests {
     fn compact_window_defaults_and_legacy_logo() {
         let settings = Settings::read("menu_bar_speeds = no\nsmall_opacity = 0\n");
         assert!(!settings.menu_bar_speeds && !settings.menu_bar_chart);
-        assert!(!settings.small_snap && !settings.small_hover);
+        assert!(!settings.small_snap && !settings.small_hover && !settings.small_auto_hide);
         assert_eq!(settings.small_opacity, 100);
         assert!(Settings::read("menu_bar_chart = yes\nmenu_bar_speeds = no\n").menu_bar_chart);
     }
@@ -461,11 +496,14 @@ mod tests {
             panel_apps: false,
             panel_ip: false,
             small_snap: true,
+            small_auto_hide: true,
             small_hover: true,
             small_opacity: 85,
             interval: 5000,
+            battery_saver: true,
             span: 10,
             history_days: 7,
+            travel_days: 30,
             active_only: true,
             pinned: ["Some = App".into()].into(),
             bits: true,
@@ -483,6 +521,7 @@ mod tests {
                 behavior: true,
                 long_uploads: true,
                 heavy_use: Some(HEAVY_USE[1]),
+                transfers: [("Some = App".into(), Transfer::default())].into(),
                 app_limits: [("Some = App".to_owned(), 5), ("b".to_owned(), 6)].into(),
                 new_ports: true,
                 vpn_apps: ["Mail = X".to_owned(), "c".to_owned()].into(),
@@ -493,6 +532,9 @@ mod tests {
             small_rows: 7,
             small_custom: true,
             small_split_rates: true,
+            small_pin_selected: true,
+            small_ping: true,
+            small_rates_only: true,
             small_apps: vec!["Some = App".into(), "Mail".into()],
             profiles: Profiles::default(),
             fleet_favorites: vec!["web-01".into()],
@@ -501,6 +543,19 @@ mod tests {
         };
         assert_eq!(Settings::read(&settings.write()), settings);
         assert_eq!(Settings::read(&Settings::default().write()), Settings::default());
+    }
+
+    #[test]
+    fn transfer_alerts_skip_invalid_rules_and_round_trip_app_names() {
+        for value in ["x 1 5 a", "up 0 5 a", "up 1 0 a", "up 1 61 a", "up 1 1 ", "down 5 1", "both 1 1 a\0b"]
+        {
+            assert_eq!(Settings::read(&format!("transfer_alert = {value}")), Settings::default());
+        }
+        let text = "transfer_alert = both 100 60 Some = App\ntransfer_alert = down 500 1 Mail";
+        let settings = Settings::read(text);
+        assert_eq!(settings.alerts.transfers.len(), 2);
+        assert_eq!(Settings::read(&settings.write()), settings);
+        assert!(settings.write().contains(text.lines().next().unwrap()));
     }
 
     #[test]

@@ -237,8 +237,7 @@ pub struct Remote {
 }
 
 impl Remote {
-    /// Whether everybody on the way can read what is sent. Only ports of services that
-    /// never encrypt count; mail and others can begin to after they connected.
+    /// A port convention is a hint only. We do not inspect the payload or verify TLS.
     pub fn is_readable(&self) -> bool {
         const HTTP: u16 = 80;
         const TELNET: u16 = 23;

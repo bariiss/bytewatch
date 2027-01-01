@@ -30,6 +30,7 @@ pub(in crate::ui) struct Report {
     uploads: bool,
     offset: usize,
     summary: Box<Summary>,
+    leaders: Vec<(u8, String, Traffic)>,
     today: Option<[Traffic; 2]>,
     week: Option<[Traffic; 2]>,
     now: Moment,
@@ -70,6 +71,30 @@ impl App {
                 self.history.summary(days, now)
             }
         };
+        report.leaders.clear();
+        if report.hour.is_none() && name.is_none() && !self.settings.privacy {
+            for span in [1, 7] {
+                if span > days {
+                    continue;
+                }
+                let shorter;
+                let totals = if days == span {
+                    &summary
+                } else {
+                    shorter = self.history.summary(span, now);
+                    &shorter
+                };
+                if span > 1
+                    && totals.daily.len() < 2
+                    && totals.daily.iter().any(|(date, _)| *date == now.date)
+                {
+                    continue;
+                }
+                for (program, amount) in totals.apps.iter().filter(|(_, a)| !a.is_zero()).take(3) {
+                    report.leaders.push((span, program.clone(), *amount));
+                }
+            }
+        }
         if report.uploads {
             summary.apps.sort_by_key(|(_, amount)| Reverse(amount.tx));
         }
@@ -185,6 +210,9 @@ impl Builder<'_> {
                 texts.history,
                 Action::HistoryBack,
             );
+            if !app.settings.privacy && !app.is_remote() && app.travel.hours().any(|h| h == (date, hour)) {
+                self.button(texts.show_connections, None, texts.travel, Action::TravelHour(date, hour));
+            }
             self.close_card();
             self.history_apps(app, report);
             return;
@@ -263,6 +291,16 @@ impl Builder<'_> {
             (&format!("{} CSV…", texts.history_save), Action::SaveHistoryCsv),
             (&format!("{} JSON…", texts.history_save), Action::SaveHistoryJson),
         ]);
+        if !app.settings.privacy && !report.leaders.is_empty() {
+            self.open_card(texts.top_programs);
+            for (span, program, amount) in &report.leaders {
+                let period = crate::i18n::fill(texts.quota_days, &[&units.number(&span.to_string())]);
+                let label = format!("{period}   ·   {program}");
+                let label = self.canvas.elide(&label, TEXT, self.width * 0.48);
+                self.detail(&label, &usage(*amount, units));
+            }
+            self.close_card();
+        }
         if name.is_some() {
             let (title, values) = if days == 1 {
                 ("00 – 23", summary.by_date[&report.now.date].to_vec())

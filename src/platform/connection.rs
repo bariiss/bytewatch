@@ -1,5 +1,7 @@
 //! Opening the report only inspects local configuration. The separate test
 //! resolves one name and pings only the current numeric IPv4 gateway.
+pub(super) mod profile;
+
 use crate::ui::{Diagnostics, Network};
 use std::net::{Ipv4Addr, ToSocketAddrs};
 use std::process::Command;

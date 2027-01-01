@@ -4,7 +4,7 @@
 //!
 //! VIEW is one of: apps app app-map app-inspector quality app-quality search about settings languages limit
 //! alerts alert slow small ports vpn vpn-app countries countries-map countries-zoom networks call ways menu version remote
-//! zoom history events commands processes fleet ip ip-start ip-button small-options small-selected small-empty idle settings-search
+//! zoom history health travel sharing rates events commands processes fleet ip ip-start ip-button small-options small-selected small-empty idle settings-search
 
 use bytewatch::collect::{Notice, Update};
 use bytewatch::gfx::{Font, png};
@@ -43,6 +43,8 @@ fn main() {
         "small-options" | "small-selected" => {
             "small_window = yes\nsmall_rows = 5\nsmall_custom = yes\nsmall_app = Safari\nsmall_app = Photos\nsmall_app = Mail\nsmall_app = Xcode\nsmall_app = Music\n"
         }
+        "travel" => "travel_days = 1\n",
+        "rates" => "small_window = yes\nsmall_rates_only = yes\n",
         "history" => "history_days = 7\n",
         "version" => "look_for_new_versions = yes\n",
         _ => "",
@@ -303,7 +305,10 @@ fn main() {
         app.handle(Event::Click(width as f32 * 0.46, 166.));
         app.handle(Event::Release(width as f32 * 0.81));
     }
-    if matches!(view.as_str(), "history" | "events" | "commands" | "fleet" | "ip" | "ip-start") {
+    if matches!(
+        view.as_str(),
+        "history" | "health" | "travel" | "events" | "commands" | "fleet" | "ip" | "ip-start"
+    ) {
         app.render(width, height, 1., dark);
         app.handle(Event::Key(Key::Commands));
         if view != "commands" {
@@ -312,6 +317,8 @@ fn main() {
                 "events" => texts.events,
                 "fleet" => texts.fleet,
                 "history" => texts.history,
+                "health" => texts.health,
+                "travel" => texts.travel,
                 _ => texts.my_ip,
             };
             choose(&mut app, label);
@@ -322,6 +329,9 @@ fn main() {
         }
     }
 
+    if view == "sharing" {
+        app.handle(Event::Key(Key::ScreenSharing));
+    }
     let pixels = app.render(width * 2, height * 2, 2.0, dark);
     let rgba: Vec<u8> =
         pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();

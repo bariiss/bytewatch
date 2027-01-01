@@ -54,7 +54,7 @@ impl App {
         let texts = self.texts();
         let units = self.units();
         let mut apps = Vec::new();
-        let heading = self.settings.panel_apps.then(|| {
+        let heading = (self.settings.panel_apps && !self.sharing).then(|| {
             let line = |name: &str, rate: Rate| {
                 let speeds = format!("   ↓ {}   ↑ {}", units.rate(rate.rx), units.rate(rate.tx));
                 let available = TITLE_WIDTH - self.status_canvas.text_width(&speeds, 14.);
@@ -100,7 +100,7 @@ impl App {
             .filter(|section| match section {
                 Graph => s.panel_traffic,
                 NetworkQuality => s.panel_quality,
-                Vpn => s.panel_vpn && !s.privacy,
+                Vpn => s.panel_vpn && !s.privacy && !self.sharing,
                 Today => s.panel_today && s.history_days > 0,
                 Apps => heading.is_some(),
                 Limit => s.panel_limit && limit.is_some(),
@@ -131,7 +131,7 @@ impl App {
     }
 
     fn panel_ip_allowed(&self) -> bool {
-        self.settings.panel_ip && !self.settings.privacy && !self.is_remote()
+        self.settings.panel_ip && !self.sharing && !self.settings.privacy && !self.is_remote()
     }
 
     /// Recheck validity at activation, even if the menu has stayed open.
@@ -218,7 +218,7 @@ impl App {
                         let time = format!("{:02}:{:02}:{:02}", at / 3600, at / 60 % 60, at % 60);
                         let speeds =
                             rows::speeds(&self.live, |app| app.series.rate_during(age, sample.seconds));
-                        let top = speeds.iter().find(|(_, name, _)| *name != UNATTRIBUTED);
+                        let top = speeds.iter().find(|(_, name, _)| !self.sharing && *name != UNATTRIBUTED);
                         caption = match top {
                             Some((_, name, _)) => {
                                 let name = name.replace(

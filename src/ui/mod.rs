@@ -5,6 +5,7 @@
 
 mod destinations;
 mod events;
+mod health;
 mod host;
 pub mod icon;
 mod layout;
@@ -15,16 +16,19 @@ mod notes;
 mod notifications;
 mod outages;
 mod page;
+mod power;
 mod profiles;
 mod prompts;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) mod quick_panel;
 mod rows;
 mod search;
+mod shield;
 mod small;
 mod speed;
 mod theme;
 mod timeline;
+mod travel;
 mod view;
 
 pub use host::{Diagnostics, Family, Host, IpInfo, Network};
@@ -173,6 +177,7 @@ pub enum Event {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
+    ScreenSharing,
     Commands,
     Space,
     Escape,
@@ -280,8 +285,10 @@ struct OpenPage {
     query: String,
     finding: bool,
     timeline: timeline::Filter,
+    transfer_app: Option<String>,
     confirm: Option<Action>,
     monitors: page::monitors::Monitors,
+    inspector: Option<Box<(crate::model::AppId, crate::model::Connection)>>,
     processes: page::processes::Report,
     speed_test: Option<speed::Worker>,
     /// Stable control indices even if another program starts during a click.
@@ -291,6 +298,7 @@ struct OpenPage {
     needs_app: bool,
     days: Option<u8>,
     history: page::history::Report,
+    travel: travel::Report,
     report: Option<Action>,
     /// Return to Settings only for reports opened from there.
     settings_scroll: Option<f32>,
@@ -354,9 +362,11 @@ pub struct App {
     host: Host,
     settings: Settings,
     pace: Pace,
+    power: power::Watch,
     language: Language,
     /// What "same as system" means here.
     system_language: Language,
+    sharing: bool,
     /// Languages that can be drawn on this system.
     languages: Vec<Language>,
     /// Use of the data limit, if there is one.
@@ -366,15 +376,19 @@ pub struct App {
     alerts: Vec<notifications::Card>,
     events: events::Events,
     history: History,
+    travel: travel::Store,
     last_sample: Option<(Moment, std::time::Instant)>,
     drag: Option<f64>,
     /// Grip offset in logical points and the last visible row count. Hover
     /// can temporarily display more rows than the user's saved height.
     small_drag: Option<(f32, u8)>,
     small_scroll: f32,
+    small_list: small::List,
     profile_watch: profiles::Watch,
     /// Age of the right edge and width of the zoomed chart.
     range: Option<(f64, f64)>,
+    // Local time of the last sample when the drag began, not when the app was opened.
+    chart_clock: Option<i64>,
     saved_range: Option<Box<SavedRange>>,
     /// Seconds since the used data was stored.
     unsaved: f64,
@@ -395,6 +409,7 @@ pub struct App {
     previous_public: [Option<IpAddr>; 2],
     network_watch: network_watch::Watch,
     outages: outages::Monitor,
+    health: health::Health,
     network: IpCheck<Network>,
     diagnostics: IpCheck<Diagnostics>,
     speeds: speed::Results,
@@ -481,6 +496,7 @@ impl App {
                 settings.small_custom = false;
             }
             settings.history_days = 0;
+            settings.travel_days = 0;
             settings.keep_events = false;
             settings.monitor_outages = false;
             // The window about this computer takes care of these.
@@ -499,10 +515,13 @@ impl App {
                 History::load(&host.folder, settings.history_days, now),
             )
         };
-        let events = if host.remote.is_some() {
-            events::Events::default()
+        let (events, outages) = if host.remote.is_some() {
+            (events::Events::default(), outages::Monitor::default())
         } else {
-            events::Events::local(&host.folder, settings.keep_events)
+            (
+                events::Events::local(&host.folder, settings.keep_events),
+                outages::Monitor::local(&host.folder, settings.keep_events),
+            )
         };
         let mut this = Self {
             status_canvas: canvas.sibling(),
@@ -511,7 +530,9 @@ impl App {
             icons: Icons { load: host.icon, known: HashMap::new() },
             host,
             settings,
+            sharing: false,
             pace: Pace::default(),
+            power: power::Watch::default(),
             language: system_language,
             system_language,
             languages,
@@ -520,12 +541,15 @@ impl App {
             alerts: Vec::new(),
             events,
             history,
+            travel: travel::Store::default(),
             last_sample: None,
             drag: None,
             small_drag: None,
             small_scroll: 0.,
+            small_list: small::List::default(),
             profile_watch: profiles::Watch::default(),
             range: None,
+            chart_clock: None,
             saved_range: None,
             unsaved: 0.0,
             lookup: None,
@@ -537,7 +561,8 @@ impl App {
             ip: [IpCheck::Idle, IpCheck::Idle],
             previous_public: [None; 2],
             network_watch: network_watch::Watch::default(),
-            outages: outages::Monitor::default(),
+            outages,
+            health: health::Health::default(),
             network: IpCheck::Idle,
             diagnostics: IpCheck::Idle,
             speeds: speed::Results::default(),
@@ -597,7 +622,9 @@ impl App {
     /// Of the window.
     pub fn title(&self) -> String {
         match &self.host.remote {
-            Some(_) if self.settings.privacy => format!("{} – {TITLE}", self.texts().over_ssh),
+            Some(_) if self.settings.privacy || self.sharing => {
+                format!("{} – {TITLE}", self.texts().over_ssh)
+            }
             Some(computer) => format!("{computer} – {TITLE}"),
             None => TITLE.to_owned(),
         }
@@ -615,6 +642,7 @@ impl App {
 
     /// Adds a measurement. Returns what the user should be told right away.
     pub fn update(&mut self, update: Update) -> Vec<String> {
+        self.update_power(false);
         self.poll_network(true);
         self.poll_outages();
         let mut messages = Vec::new();
@@ -642,6 +670,7 @@ impl App {
             self.history.record(&update.reading, now);
             self.refresh_history(now);
         }
+        self.record_travel(&update.reading, now);
         let sample = self.live.measured + update.seconds.max(0.001);
         self.network_transitions(now, sample, &update.reading);
         self.last_sample = Some((now, std::time::Instant::now()));
@@ -663,8 +692,12 @@ impl App {
             self.save_usage();
         }
         self.update_processes(&update);
+        if !self.is_remote() && !self.settings.privacy {
+            self.health.record(now, &update.reading);
+        }
         let was_slow = self.live.diagnosis.finding().is_problem();
         self.live.apply_at(update.reading, update.seconds, Some(now));
+        self.refresh_inspector();
         self.follow_profile();
         self.quality_transition(now, was_slow);
         if let Some(open) = &mut self.page
@@ -691,6 +724,9 @@ impl App {
         }
         if let Some(desk) = &self.desk {
             desk.answer(|| self.facts());
+        }
+        if self.sharing {
+            messages.clear();
         }
         messages
     }
@@ -749,6 +785,9 @@ impl App {
         self.desk = None;
         if !self.is_remote() {
             self.history.save();
+            if !self.settings.privacy {
+                self.travel.save();
+            }
         }
         self.save_usage();
     }
@@ -805,22 +844,34 @@ impl App {
         self.settings.small_window || self.small_options()
     }
 
-    fn small_options(&self) -> bool {
+    pub(crate) fn small_options(&self) -> bool {
         self.page.as_ref().is_some_and(|open| open.report == Some(Action::SmallOptions))
     }
 
     fn close_page(&mut self) -> Response {
-        let resize = self.small_options() && !self.settings.small_window;
+        let response = if self.small_options() && !self.settings.small_window {
+            Response::SettingsChanged
+        } else if self.small_options() && self.settings.small_rates_only {
+            self.small_drag = None;
+            Response::ResizeSmall
+        } else {
+            Response::Redraw
+        };
         let parent = self.page.take().and_then(|open| open.settings_scroll);
         self.page = parent.map(|scroll| OpenPage { scroll, ..OpenPage::default() });
         self.pointer = None;
-        if resize { Response::SettingsChanged } else { Response::Redraw }
+        response
     }
 
     /// Size of the small window in logical points.
     pub fn small_size(&self) -> (f32, f32) {
         let zoom = self.settings.text_size as f32 / 100.0;
-        (small::WIDTH * zoom, small::height(self.visible_small_rows()) * zoom)
+        let height = if self.settings.small_rates_only && !self.small_options() {
+            small::RATES_HEIGHT
+        } else {
+            small::height(self.visible_small_rows())
+        };
+        (small::WIDTH * zoom, height * zoom)
     }
 
     #[cfg(target_os = "macos")]
@@ -829,6 +880,28 @@ impl App {
     }
 
     #[cfg(target_os = "macos")]
+    pub(crate) fn small_auto_hide(&self) -> bool {
+        self.settings.small_auto_hide
+            && self.settings.small_window
+            && !self.small_options()
+            && self.small_drag.is_none()
+    }
+
+    /// The handle must not change hit testing, scroll position or the number of visible rows.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn edge_handle(&mut self, width: usize, height: usize, scale: f32, dark: bool) -> &[u32] {
+        let theme = self.theme(dark);
+        let canvas = &mut self.status_canvas;
+        canvas.begin(width, height, scale, theme.surface);
+        let (x, y) = (width as f32 / (2. * scale), height as f32 / (2. * scale));
+        icon::draw(canvas, (x - 14., y - 14.), 28., scale);
+        for dx in [-23., 23.] {
+            canvas.rounded_rect(Rect::new(x + dx - 4., y - 1.5, 8., 3.), 1.5, theme.muted, 0.6);
+        }
+        &canvas.pixels
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn resizing_small(&self) -> bool {
         self.small_drag.is_some()
     }
@@ -842,6 +915,7 @@ impl App {
         let rows = (visible + 3).min(crate::settings::MAX_SMALL_ROWS);
         let body = 34.0..small::grip(small::height(visible)).y;
         (settings.small_hover
+            && !settings.small_rates_only
             && settings.small_window
             && !self.small_options()
             && self.small_drag.is_none()
@@ -859,6 +933,7 @@ impl App {
         self.finish_editing();
         self.finish_typed_limit();
         self.settings.small_window = small;
+        self.small_list = small::List::default();
         self.profile_watch.held_rows = None;
         self.small_drag = None;
         if small {
@@ -892,14 +967,17 @@ impl App {
     }
 
     fn apply_settings(&mut self) {
+        self.poll_profile_network();
         if self.settings.privacy || !self.settings.monitor_outages || self.is_remote() {
             self.outages.pause();
         }
         if !self.is_remote() {
             let now = (self.host.now)();
             self.events.set_enabled(self.settings.keep_events);
+            self.outages.set_retention(self.settings.keep_events);
             self.settings.alerts.muted.retain(|_, until| *until > now.number());
             self.history.set_days(self.settings.history_days, now);
+            self.configure_travel(now);
             self.refresh_history(now);
         }
         self.language = self.settings.language.unwrap_or(self.system_language);
@@ -909,7 +987,7 @@ impl App {
         if let Some((_, destination)) = self.exact_connections {
             self.connection_query = destination_query(&destination, self.language);
         }
-        self.pace.set(Duration::from_millis(self.settings.interval.into()));
+        self.update_power(true);
         match (&self.lookup, self.settings.site_names) {
             (None, true) => self.lookup = Some(Lookup::start(4, self.host.site_name)),
             (_, false) => self.lookup = None,
@@ -999,6 +1077,22 @@ impl App {
     }
 
     pub fn handle(&mut self, event: Event) -> Response {
+        if event == Event::Key(Key::ScreenSharing) {
+            self.sharing = !self.sharing;
+            self.menu = None;
+            self.pointer = None;
+            self.navigation.cancel_click();
+            self.map_drag = None;
+            self.small_drag = None;
+            if self.drag.take().is_some() {
+                self.frozen = None;
+            }
+            self.links.clear();
+            return Response::SettingsChanged;
+        }
+        if self.sharing {
+            return Response::Nothing;
+        }
         if matches!(event, Event::Release(_)) && self.small_drag.take().is_some() {
             return self.change_settings();
         }
@@ -1043,6 +1137,7 @@ impl App {
     }
 
     fn leave_range(&mut self) {
+        self.chart_clock = None;
         self.saved_range = None;
         if self.range.take().is_some() || self.drag.is_some() {
             self.drag = None;
@@ -1159,6 +1254,7 @@ impl App {
                 }
             }
             Event::Release(_) => return Response::Nothing,
+            Event::Key(Key::ScreenSharing) => return Response::Nothing,
             Event::Key(Key::Commands) => return self.commands(),
             Event::Key(Key::Space | Key::Escape) if self.range.is_some() => self.leave_range(),
             Event::Text(c) if self.map_shortcut(c) => {}
@@ -1277,6 +1373,8 @@ impl App {
         items.push(Item { name: texts.events, command: Command::Action(Action::Events) });
         if !self.is_remote() {
             if !self.settings.privacy {
+                items.push(Item { name: texts.health, command: Command::Action(Action::Health) });
+                items.push(Item { name: texts.travel, command: Command::Action(Action::Travel) });
                 items.push(Item { name: texts.processes, command: Command::Action(Action::Processes) });
                 items.push(Item { name: texts.fleet, command: Command::Action(Action::Fleet) });
                 if cfg!(target_os = "linux") {
@@ -1394,6 +1492,7 @@ impl App {
             && !self.is_remote()
             && choice.name() != UNATTRIBUTED
         {
+            items.push(Item { name: texts.transfer_alert, command: Command::Action(Action::Transfer(None)) });
             self.mute_items(choice.name(), &mut items);
         }
         items
@@ -1483,11 +1582,21 @@ impl App {
 
     /// Both small views share the grip. Handle it before dispatching list clicks.
     fn handle_small(&mut self, event: Event) -> Response {
+        // A click queued over the rates-only gear must not confirm the
+        // picker before the expanded window has actually been painted.
+        if self.settings.small_rates_only
+            && self.small_options()
+            && self.size.1 < small::height(1) - 2.
+            && matches!(event, Event::Click(..))
+        {
+            return Response::Nothing;
+        }
         if self.small_options()
             && let Some(response) = self.picker_input(event)
         {
             return response;
         }
+        let rates_only = self.settings.small_rates_only && !self.small_options();
         match event {
             Event::PointerMoved(x, y) => {
                 self.pointer = Some((x, y));
@@ -1504,12 +1613,12 @@ impl App {
                 }
             }
             Event::PointerLeft => self.pointer = None,
-            Event::Click(x, y) if small::grip(self.size.1).contains((x, y)) => {
+            Event::Click(x, y) if !rates_only && small::grip(self.size.1).contains((x, y)) => {
                 self.small_drag = Some((self.size.1 - y, small::rows(self.size.1)));
                 return Response::ResizeSmall;
             }
             _ if self.small_options() => return self.handle_page(event),
-            Event::Scroll(_) | Event::Key(Key::Up | Key::Down) => {
+            Event::Scroll(_) | Event::Key(Key::Up | Key::Down) if !rates_only => {
                 let delta = match event {
                     Event::Scroll(delta) => delta,
                     Event::Key(Key::Up) => -small::ROW,
@@ -1768,6 +1877,7 @@ impl App {
                 self.leave_range();
             } else if self.frozen.is_none() {
                 self.searching = false;
+                self.chart_clock = self.last_sample.map(|(at, _)| at.number());
                 self.drag = Some(self.chart_age(if self.is_rtl() { self.size.0 - at.0 } else { at.0 }));
                 self.frozen = Some(self.live.clone());
             }
@@ -1899,6 +2009,17 @@ impl App {
                 self.searching = false;
             }
             Target::App(choice) => {
+                if let (Some((age, span)), Some(edge)) = (self.range, self.chart_clock)
+                    && self.settings.travel_days != 0
+                    && !self.settings.privacy
+                    && !self.is_remote()
+                {
+                    // Traffic is stamped at the end of each sample. The history view
+                    // expands those seconds to complete local minutes.
+                    let from = (edge + 1 - (age + span).ceil() as i64).max(0);
+                    let to = edge + 1 - age.floor() as i64;
+                    return self.open_travel_interval(from, to, Some(choice.name()));
+                }
                 let rows = found_apps(self.model(), &self.search(), (self.sort, self.descending), &self.open);
                 let words =
                     rows.into_iter().find(|row| row.choice == choice).and_then(|row| match row.found {
@@ -1994,6 +2115,7 @@ impl App {
             return Some(Page::report(self, report));
         }
         let state = State {
+            profile_network: self.profile_network(),
             query: &open.query,
             settings: &self.settings,
             texts: self.texts(),
@@ -2177,6 +2299,9 @@ impl App {
         let Some((amount, text)) = self.page.as_mut().and_then(|open| open.editing.take()) else {
             return Response::Nothing;
         };
+        if matches!(amount, Amount::Transfer | Amount::TransferMinutes) {
+            return self.edit_transfer(amount, &text);
+        }
         let bytes = self.units().parse_bytes(&text);
         match (amount, bytes, &mut self.settings.limit, &mut self.meter) {
             (Amount::Limit, Some(bytes), Some(limit), _) if bytes > 0 => {
@@ -2237,11 +2362,20 @@ impl App {
             | Action::FleetDisconnect(_)
             | Action::Workloads
             | Action::WorkloadsStart(_) => return self.monitor_action(action),
+            Action::Travel
+            | Action::TravelDays(_)
+            | Action::TravelHour(..)
+            | Action::TravelMinute(_)
+            | Action::TravelApp(_)
+            | Action::TravelPage(_)
+            | Action::TravelClear
+            | Action::TravelRefresh => return self.travel_action(action),
             Action::Processes | Action::PauseProcesses => return self.process_action(action),
             Action::Inspect(remote) => {
                 self.cursor = Some(Target::Connection(remote));
                 self.searching = false;
                 self.page = Some(OpenPage { report: Some(action), ..OpenPage::default() });
+                self.refresh_inspector();
                 return Response::Redraw;
             }
             Action::SmallOptions => {
@@ -2254,9 +2388,19 @@ impl App {
                 open.include_apps(&self.live);
                 self.pointer = None;
                 self.page = Some(open);
-                return if settings.small_window { Response::Redraw } else { Response::SettingsChanged };
+                self.small_list = small::List::default();
+                return if !settings.small_window {
+                    Response::SettingsChanged
+                } else if settings.small_rates_only {
+                    Response::ResizeSmall
+                } else {
+                    Response::Redraw
+                };
             }
             Action::SmallSplitRates => settings.small_split_rates = !settings.small_split_rates,
+            Action::SmallPinSelected(on) => settings.small_pin_selected = on,
+            Action::SmallPing(on) => settings.small_ping = on,
+            Action::SmallRatesOnly(on) => settings.small_rates_only = on,
             Action::SmallCustom(custom) => {
                 let Some(open) = &mut self.page else { return Response::Nothing };
                 open.needs_app = custom && settings.small_apps.is_empty();
@@ -2275,8 +2419,11 @@ impl App {
                 } else if apps.len() < usize::from(crate::settings::MAX_SMALL_ROWS) {
                     apps.push(name.clone());
                 }
-                open.needs_app = apps.is_empty();
-                settings.small_custom = !open.needs_app;
+                // Pinning edits the same ordered list without leaving Busiest.
+                if !settings.small_pin_selected || settings.small_custom || open.needs_app {
+                    open.needs_app = apps.is_empty();
+                    settings.small_custom = !open.needs_app;
+                }
                 self.small_scroll = 0.;
             }
             Action::PublicIp | Action::CheckIp | Action::CopyIp(_) | Action::TestConnection
@@ -2284,7 +2431,27 @@ impl App {
             {
                 return Response::Nothing;
             }
-            Action::CheckIp | Action::CopyIp(_) | Action::TestConnection
+            Action::CopyHealth => {
+                if self.is_remote()
+                    || self.settings.privacy
+                    || self.sharing
+                    || self.page.as_ref().and_then(|p| p.report) != Some(Action::Health)
+                {
+                    return Response::Nothing;
+                }
+                return self.hand_over(self.health_summary().anonymous(), Response::Copy);
+            }
+            Action::Health if self.host.remote.is_some() || settings.privacy => return Response::Nothing,
+            Action::TestConnection
+                if settings.privacy
+                    || !matches!(
+                        self.page.as_ref().and_then(|p| p.report),
+                        Some(Action::Health | Action::PublicIp)
+                    ) =>
+            {
+                return Response::Nothing;
+            }
+            Action::CheckIp | Action::CopyIp(_)
                 if settings.privacy
                     || self.page.as_ref().and_then(|p| p.report) != Some(Action::PublicIp) =>
             {
@@ -2325,8 +2492,8 @@ impl App {
             }
             Action::CopyIp(ip) => return self.hand_over(ip.to_string(), Response::Copy),
             Action::History if self.host.remote.is_some() => return Response::Nothing,
-            Action::Events | Action::History | Action::PublicIp => {
-                if action == Action::PublicIp {
+            Action::Events | Action::History | Action::PublicIp | Action::Health => {
+                if matches!(action, Action::PublicIp | Action::Health) {
                     self.refresh_network();
                 }
                 let settings_scroll = self.page.as_ref().map(|open| open.scroll);
@@ -2338,7 +2505,11 @@ impl App {
                 return Response::Redraw;
             }
             Action::Privacy(on) => {
+                if on && !settings.privacy && self.host.remote.is_none() {
+                    self.travel.save();
+                }
                 settings.privacy = on;
+                self.health = health::Health::default();
                 self.network_watch = network_watch::Watch::default();
                 self.network = IpCheck::Idle;
                 self.ip = [IpCheck::Idle, IpCheck::Idle];
@@ -2358,9 +2529,6 @@ impl App {
             }
             Action::KeepEvents(on) => {
                 settings.keep_events = on && self.host.remote.is_none();
-                if !on {
-                    self.outages.clear();
-                }
                 if !on && let Some(open) = &mut self.page {
                     open.timeline = timeline::Filter::default();
                 }
@@ -2399,14 +2567,16 @@ impl App {
                 return Response::Redraw;
             }
             Action::Edit(amount) => {
-                let bytes = match amount {
-                    Amount::Limit => settings.limit.map_or_default(|limit| limit.bytes),
-                    Amount::Used => self.meter.as_ref().map_or_default(Meter::used),
+                let units = self.units();
+                let volume = |bytes: u64| units.bytes(bytes as f64);
+                let text = match amount {
+                    Amount::Transfer | Amount::TransferMinutes => self.transfer_value(amount),
+                    Amount::Limit => volume(self.settings.limit.map_or_default(|limit| limit.bytes)),
+                    Amount::Used => volume(self.meter.as_ref().map_or_default(Meter::used)),
                     Amount::App(index) => {
-                        settings.alerts.app_limits.values().nth(index).copied().unwrap_or(0)
+                        volume(self.settings.alerts.app_limits.values().nth(index).copied().unwrap_or(0))
                     }
                 };
-                let text = self.units().bytes(bytes as f64);
                 if let Some(open) = &mut self.page {
                     open.editing = Some((amount, text));
                 }
@@ -2424,6 +2594,7 @@ impl App {
                 self.leave_range();
                 self.restore_connections();
                 self.live.reset();
+                self.health = health::Health::default();
                 self.events.forget_samples();
                 self.frozen = None;
                 self.selected = None;
@@ -2454,6 +2625,7 @@ impl App {
             Action::PanelToday(on) => settings.panel_today = on,
             Action::PanelApps(on) => settings.panel_apps = on,
             Action::PanelIp(on) => settings.panel_ip = on,
+            Action::NetworkProfile(id, profile) => return self.assign_profile(id, profile),
             Action::AutoProfile(on) => {
                 if self.host.remote.is_some() {
                     return Response::Nothing;
@@ -2467,9 +2639,11 @@ impl App {
                 self.small_scroll = 0.;
             }
             Action::SmallSnap(on) => settings.small_snap = on,
+            Action::SmallAutoHide(on) => settings.small_auto_hide = on,
             Action::SmallHover(on) => settings.small_hover = on,
             Action::SmallOpacity(value) => settings.small_opacity = value,
             Action::Interval(interval) => settings.interval = interval,
+            Action::BatterySaver(on) => settings.battery_saver = on,
             Action::Span(span) => settings.span = span,
             Action::Bits(on) => settings.bits = on,
             Action::SiteNames(on) => settings.site_names = on,
@@ -2493,6 +2667,8 @@ impl App {
                 }
             }
             Action::AlertLongUploads(on) => settings.alerts.long_uploads = on,
+            Action::Transfer(index) => return self.open_transfer(index),
+            Action::TransferDirection(direction) => return self.transfer_direction(direction),
             Action::AlertHeavyUse(bytes) => settings.alerts.heavy_use = bytes,
             Action::RemoveAppLimit(index) => {
                 let app = settings.alerts.app_limits.keys().nth(index).cloned();
@@ -2508,12 +2684,13 @@ impl App {
             }
             // Resetting preferences must not erase events or expose hidden network details.
             Action::RestoreDefaults => {
-                let Rules { app_limits, vpn_apps, .. } = std::mem::take(&mut settings.alerts);
-                let alerts = Rules { app_limits, vpn_apps, ..Rules::default() };
+                let Rules { app_limits, vpn_apps, transfers, .. } = std::mem::take(&mut settings.alerts);
+                let alerts = Rules { app_limits, vpn_apps, transfers, ..Rules::default() };
                 *settings = Settings {
                     limit: settings.limit,
                     alerts,
                     history_days: settings.history_days,
+                    travel_days: settings.travel_days,
                     keep_events: settings.keep_events,
                     privacy: settings.privacy,
                     ..Settings::default()
@@ -2574,12 +2751,18 @@ impl App {
 
     /// Names of the apps that use the network most right now.
     pub fn busiest(&self, count: usize) -> Vec<String> {
+        if self.sharing {
+            return Vec::new();
+        }
         let speeds = rows::speeds(&self.live, |app| app.series.rate);
         speeds.into_iter().take(count).map(|(_, name, _)| name.to_owned()).collect()
     }
 
     /// An app and its speed, for a menu.
     pub fn app_line(&self, name: &str) -> String {
+        if self.sharing {
+            return self.texts().privacy_hidden.to_owned();
+        }
         // The menu already chose the names. Sum just this program's launchers
         // without allocating and sorting another ranking for each line.
         let mut rate = crate::model::Rate::default();
@@ -2652,6 +2835,9 @@ impl App {
         }
         let feedback = (self.save_error, self.copy_result.map(|(_, success)| success));
         self.poll_network(false);
+        if self.page.is_some() {
+            self.poll_profile_network();
+        }
         self.diagnostics.poll(self.host.now);
         if let Some(open) = &mut self.page {
             if self.settings.privacy || self.host.remote.is_some() {
@@ -2677,6 +2863,10 @@ impl App {
         self.canvas.rtl = self.is_rtl();
         self.canvas.begin(width, height, scale * self.zoom, theme.surface);
         self.canvas.mirror = self.is_rtl();
+        if self.sharing {
+            self.draw_shield(theme);
+            return &self.canvas.pixels;
+        }
         let targets = self.targets();
         let end = self.layout().max_scroll(targets.len(), self.row_height());
         self.scroll = self.scroll.clamp(0., end);
@@ -2734,18 +2924,27 @@ impl App {
             return &self.canvas.pixels;
         }
         if self.settings.small_window {
-            self.small_scroll = self.small_scroll.min(small::max_scroll(&self.settings, size.1));
-            frame.small(model, &self.settings, size.1, self.small_scroll);
-            frame.small_grip(size.1, self.small_drag.is_some());
+            if !self.settings.small_rates_only {
+                self.small_scroll = self.small_scroll.min(small::max_scroll(&self.settings, size.1));
+            }
+            let ping = (self.settings.small_ping && !self.settings.privacy && self.host.remote.is_none())
+                .then_some(&self.diagnostics);
+            frame.small(model, &self.settings, size.1, self.small_scroll, &mut self.small_list, ping);
+            if !self.settings.small_rates_only {
+                frame.small_grip(size.1, self.small_drag.is_some());
+            }
             frame.feedback(feedback);
             self.links.clear();
             return &self.canvas.pixels;
         }
         if let (Some(page), Some(open)) = (&page, &self.page) {
             let title = match open.report {
+                Some(Action::Transfer(_)) => texts.transfer_alert,
                 Some(Action::Events) => texts.events,
                 Some(Action::History) => texts.history,
+                Some(Action::Travel) => texts.travel,
                 Some(Action::PublicIp) => texts.my_ip,
+                Some(Action::Health) => texts.health,
                 Some(Action::Fleet) => texts.fleet,
                 Some(Action::Workloads) => texts.workloads,
                 Some(Action::Processes) => texts.processes,
@@ -3252,14 +3451,24 @@ mod tests {
         let first = row(&app, 0);
         assert_eq!(
             right_click(&mut app, first),
-            [texts.show_connections, texts.copy_name, texts.copy_path, texts.show_in_folder, texts.pin_app]
+            [
+                texts.show_connections,
+                texts.copy_name,
+                texts.copy_path,
+                texts.show_in_folder,
+                texts.pin_app,
+                texts.transfer_alert
+            ]
         );
         assert_eq!((choose(&mut app, texts.copy_path), app.subject()), (Response::Copy, "/disk/bin/tool"));
         right_click(&mut app, first);
         assert_eq!(choose(&mut app, texts.show_in_folder), Response::ShowInFolder);
         // Nobody knows where this one is.
         let second = row(&app, 1);
-        assert_eq!(right_click(&mut app, second), [texts.show_connections, texts.copy_name, texts.pin_app]);
+        assert_eq!(
+            right_click(&mut app, second),
+            [texts.show_connections, texts.copy_name, texts.pin_app, texts.transfer_alert]
+        );
         assert_eq!(app.cursor, Some(Target::App("small".into())));
         // A click elsewhere only closes the menu.
         assert_eq!(click(&mut app, first), Response::Redraw);
@@ -3277,7 +3486,10 @@ mod tests {
         assert_eq!((choose(&mut app, texts.copy_site), app.subject()), (Response::Copy, "dns.google"));
         // Elsewhere, it is about the app.
         let title = Rect::new(400.0, 60.0, 10.0, 10.0);
-        assert_eq!(right_click(&mut app, title), [texts.copy_name, texts.copy_path, texts.show_in_folder]);
+        assert_eq!(
+            right_click(&mut app, title),
+            [texts.copy_name, texts.copy_path, texts.show_in_folder, texts.transfer_alert]
+        );
         assert!(!app.is_title_bar((400.0, 10.0)));
         key(&mut app, Key::Escape);
         assert!(app.menu.is_none() && app.selected.is_some());
@@ -4462,6 +4674,29 @@ mod tests {
     }
 
     #[test]
+    fn chart_drill_down_keeps_the_time_at_mouse_down() {
+        let mut app = app(&["busy"]);
+        app.settings.span = 1;
+        app.settings.travel_days = 1;
+        app.host.now = || Moment { seconds: 120, ..Moment::default() };
+        app.apply_settings();
+        measure(&mut app, "busy", 2000);
+        app.render(900, 600, 1., true);
+        let y = center(app.layout().plot).1;
+        app.handle(Event::Click(885., y));
+        app.host.now = || Moment { seconds: 210, ..Moment::default() };
+        measure(&mut app, "busy", 3000);
+        app.handle(Event::Release(900.));
+        app.open(Target::App("busy".into()));
+        let page = app.page.as_ref().unwrap();
+        assert_eq!(page.report, Some(Action::Travel));
+        assert_eq!(page.travel.app.as_deref(), Some("busy"));
+        assert_eq!(page.travel.rows().iter().map(|r| r.traffic.rx).sum::<u64>(), 2000);
+        key(&mut app, Key::Escape);
+        assert!(app.page.is_none() && app.range.is_some());
+    }
+
+    #[test]
     fn chart_selection_survives_inspection_of_live_connections() {
         let mut app = app(&["busy"]);
         app.settings.span = 1;
@@ -4792,7 +5027,7 @@ mod tests {
     #[test]
     fn reports_return_to_the_screen_that_opened_them() {
         let mut app = app(&["a"]);
-        for report in [Action::History, Action::Events, Action::PublicIp] {
+        for report in [Action::History, Action::Events, Action::PublicIp, Action::Health] {
             app.show_settings();
             app.scroll_page(40.);
             let scroll = app.page.as_ref().unwrap().scroll;
@@ -5013,6 +5248,73 @@ mod tests {
     }
 
     #[test]
+    fn transfer_editor_routes_rules_through_settings_and_muted_notifications() {
+        use crate::alerts::{Direction, Transfer};
+        let mut app = app(&["Mail"]);
+        let row = app.layout().row(0, ROW, 0.);
+        assert!(right_click(&mut app, row).contains(&ENGLISH.transfer_alert));
+        choose(&mut app, ENGLISH.transfer_alert);
+        assert!(!app.settings.alerts.any());
+        press(&mut app, Action::TransferDirection(Some(Direction::Upload)));
+        assert_eq!(app.settings.alerts.transfers["Mail"], Transfer::default());
+        press(&mut app, Action::TransferDirection(Some(Direction::Download)));
+        let mut replace = |amount, text| {
+            press(&mut app, Action::Edit(amount));
+            let len = app.editing().unwrap().1.chars().count();
+            for _ in 0..len {
+                app.handle(Event::Key(Key::Backspace));
+            }
+            type_text(&mut app, text);
+            app.handle(Event::Key(Key::Enter))
+        };
+        assert_eq!(replace(Amount::TransferMinutes, "61"), Response::Redraw);
+        assert_eq!(replace(Amount::TransferMinutes, "7"), Response::SettingsChanged);
+        assert_eq!(replace(Amount::Transfer, "0"), Response::Redraw);
+        assert_eq!(replace(Amount::Transfer, "2 kb"), Response::SettingsChanged);
+        let rule = Transfer { direction: Direction::Download, bytes: 2000, minutes: 7 };
+        assert_eq!(app.settings.alerts.transfers["Mail"], rule);
+        assert_eq!(Settings::read(&app.settings.write()).alerts.transfers["Mail"], rule);
+        app.close_page();
+        assert!(right_click(&mut app, row).contains(&ENGLISH.mute_hour));
+        choose(&mut app, ENGLISH.mute_hour);
+        app.settings.privacy = true;
+        assert!(measure(&mut app, "Mail", 2001).is_empty());
+        assert!(app.alerts.is_empty());
+        let message = "Mail · Download > 2 KB · Last 7 min";
+        assert!(app.events.rows.iter().any(|row| row.message == message));
+        app.show_settings();
+        press(&mut app, Action::Transfer(Some(0)));
+        press(&mut app, Action::TransferDirection(None));
+        assert!(!app.settings.alerts.any());
+        assert!(Settings::read(&app.settings.write()).alerts.transfers.is_empty());
+        app.close_page();
+        assert!(app.page.as_ref().unwrap().report.is_none());
+        assert!(app.page().unwrap().area_of(Action::Transfer(Some(0))).is_none());
+        press(&mut app, Action::Unmute(0));
+        app.close_page();
+        assert!(measure(&mut app, "Mail", 5000).is_empty());
+        right_click(&mut app, row);
+        choose(&mut app, ENGLISH.transfer_alert);
+        press(&mut app, Action::TransferDirection(Some(Direction::Both)));
+        app.close_page();
+        assert!(measure(&mut app, "Mail", 100_000_000).is_empty());
+        assert_eq!(measure(&mut app, "Mail", 1), ["Mail · Combined > 100 MB · Last 5 min"]);
+        assert!(measure(&mut app, "Mail", 1).is_empty());
+        assert_eq!(app.alerts.len(), 1);
+    }
+
+    #[test]
+    fn transfer_editor_is_local_and_requires_an_app() {
+        let mut app = app(&["Mail"]);
+        let has_transfer = |app: &App, name: &str| {
+            app.items(&Target::App(name.into())).iter().any(|item| item.name == app.texts().transfer_alert)
+        };
+        assert!(!has_transfer(&app, UNATTRIBUTED));
+        app.host = Host::default().watching("server", false);
+        assert!(!has_transfer(&app, "Mail"));
+    }
+
+    #[test]
     fn muting_from_the_app_menu_keeps_the_timeline_and_usage() {
         let mut app = app(&["Mail"]);
         app.settings.alerts.app_limits.insert("Mail".into(), 1);
@@ -5193,7 +5495,12 @@ mod tests {
         let (x, y) = center(area);
         if matches!(
             action,
-            Action::SmallOptions | Action::History | Action::Events | Action::PublicIp | Action::Jump(_)
+            Action::SmallOptions
+                | Action::History
+                | Action::Events
+                | Action::PublicIp
+                | Action::Health
+                | Action::Jump(_)
         ) {
             return app.handle(Event::Click(x, y));
         }
@@ -5681,6 +5988,65 @@ mod tests {
     }
 
     #[test]
+    fn profile_network_assignment_rechecks_the_gateway_and_can_be_removed() {
+        use crate::settings::Profile;
+        fn wait_for_network(app: &mut App, id: u64) {
+            for _ in 0..1000 {
+                app.poll_profile_network();
+                if app.profile_network() == Ok(id) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!("expected a completed network check");
+        }
+
+        let path = std::env::temp_dir().join(format!("bytewatch-network-profile-{}", std::process::id()));
+        let host =
+            Host { folder: Folder(Some(path.clone())), profile_network: || Some(12), ..Host::default() };
+        let mut app = app_on(host.clone(), &[]);
+        app.show_settings();
+        let work = Action::NetworkProfile(12, Some(Profile::Work));
+        assert!(app.page().unwrap().area_of(work).is_none());
+        assert_eq!(app.act(work), Response::Nothing);
+        press(&mut app, Action::AutoProfile(true));
+        let height = app.page().unwrap().height;
+        wait_for_network(&mut app, 12);
+        assert_eq!(app.page().unwrap().height, height);
+        assert_eq!(press(&mut app, work), Response::Redraw);
+        wait_for_network(&mut app, 12);
+        app.follow_profile();
+        assert_eq!(app.settings.small_profile(), Profile::Work);
+        let saved = || Settings::read(&host.folder.load(Folder::SETTINGS)).profiles;
+        assert_eq!(saved().assigned(12), Some(Profile::Work));
+        assert!(saved().automatic);
+
+        // The machine changed networks between drawing and clicking.
+        app.host.profile_network = || Some(34);
+        press(&mut app, Action::NetworkProfile(12, Some(Profile::Home)));
+        wait_for_network(&mut app, 34);
+        assert_eq!(saved().assigned(12), Some(Profile::Work));
+        assert_eq!(saved().assigned(34), None);
+        assert_eq!(app.act(work), Response::Nothing);
+        app.act(Action::Privacy(true));
+        assert!(app.profile_network().is_err());
+        assert!(app.page().unwrap().area_of(Action::NetworkProfile(34, None)).is_none());
+        assert_eq!(app.act(Action::NetworkProfile(34, None)), Response::Nothing);
+        app.host.profile_network = || Some(12);
+        app.act(Action::Privacy(false));
+        wait_for_network(&mut app, 12);
+        press(&mut app, Action::NetworkProfile(12, None));
+        wait_for_network(&mut app, 12);
+        assert!(!saved().has_networks());
+        assert!(saved().automatic);
+        let mut remote = app_on(host.watching("server", false), &[]);
+        remote.show_settings();
+        assert_eq!(remote.act(work), Response::Nothing);
+        assert!(remote.page().unwrap().area_of(work).is_none());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn automatic_profiles_wait_for_picker_and_resize_without_overwriting_saved_heights() {
         use crate::settings::Profile;
         let mut app = app(&["browser"]);
@@ -5716,6 +6082,10 @@ mod tests {
         assert_eq!(app.small_size(), (290., 264.));
         app.update(update(Route::Mobile));
         assert_eq!(app.settings.small_profile(), Profile::Hotspot);
+        app.update(update(Route::WiFi));
+        assert_eq!(app.settings.small_profile(), Profile::Hotspot);
+        app.settings.profiles.assign(123, Some(Profile::Home));
+        app.profile_watch.use_test_network(123);
         app.update(update(Route::WiFi));
         assert_eq!(app.settings.small_profile(), Profile::Home);
         assert_eq!(app.settings.small_apps, ["home"]);
@@ -5810,6 +6180,36 @@ mod tests {
         assert_eq!(key(&mut app, Key::Enter), Response::Redraw);
         assert!(app.is_small() && app.page.is_none());
         assert_eq!(app.small_size(), (290., 330.));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn edge_controls_keep_the_picker_and_resize_grip_available() {
+        let mut app = app(&["a", "b"]);
+        app.show_settings();
+        assert_eq!(press(&mut app, Action::SmallAutoHide(true)), Response::SettingsChanged);
+        for opacity in crate::settings::SMALL_OPACITIES {
+            assert_eq!(press(&mut app, Action::SmallOpacity(opacity)), Response::SettingsChanged);
+            assert_eq!(app.small_presentation().1, f64::from(opacity) / 100.);
+        }
+        assert!(!app.small_auto_hide());
+        app.show_small(true);
+        assert!(app.small_auto_hide());
+        let size = app.small_size();
+        app.render(size.0 as usize, size.1 as usize, 1., false);
+        let pixels = app.edge_handle(144, 64, 2., true);
+        assert_eq!(pixels.len(), 144 * 64);
+        assert!(pixels.iter().any(|pixel| *pixel != pixels[0]));
+        assert_eq!(app.small_size(), size);
+        app.small_drag = Some((5., 3));
+        assert!(!app.small_auto_hide());
+        app.small_drag = None;
+        app.act(Action::SmallOptions);
+        assert!(!app.small_auto_hide());
+        app.show_small(true);
+        assert!(app.small_auto_hide());
+        app.act(Action::SmallAutoHide(false));
+        assert!(!app.small_auto_hide());
     }
 
     #[test]

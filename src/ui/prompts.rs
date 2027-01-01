@@ -31,6 +31,8 @@ fn message(width: f32, height: f32, error: bool) -> Rect {
 impl App {
     pub(super) fn needs_confirmation(&self, action: Action) -> bool {
         match action {
+            Action::TravelDays(days) => days < self.settings.travel_days,
+            Action::TravelClear => true,
             Action::HistoryDays(days) => days < self.settings.history_days,
             Action::ClearEvents | Action::RestoreDefaults | Action::ResetTotals => true,
             Action::KeepEvents(false) => self.settings.keep_events,
@@ -80,6 +82,11 @@ impl Frame<'_> {
         self.canvas.rect(Rect::new(0., 0., width, height), t.surface, 0.82);
         self.card(p.card, 16.);
         let (title, detail) = match action {
+            Action::TravelClear => (texts.travel.to_owned(), texts.travel_clear),
+            Action::TravelDays(n) => {
+                let to = if n == 0 { texts.off.to_owned() } else { n.to_string() };
+                (format!("{}   → {}", texts.travel, to), texts.lost_history)
+            }
             Action::HistoryDays(n) => {
                 let to = if n == 0 { texts.off.to_owned() } else { n.to_string() };
                 (format!("{}   {} → {}", texts.history_days, days, to), texts.lost_history)

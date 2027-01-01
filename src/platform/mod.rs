@@ -17,6 +17,7 @@ pub mod channel;
 mod connection;
 mod displays;
 mod origin;
+mod power;
 mod speed;
 pub mod terminal;
 mod update;
@@ -61,7 +62,9 @@ pub fn host() -> Host {
         newest: update::newest,
         public_ip: update::public_ip,
         network: connection::snapshot,
+        profile_network: connection::profile::network_id,
         external_display: displays::external,
+        on_battery: power::on_battery,
         test_connection: connection::test,
         check_internet: connection::internet,
         check_dns: connection::dns,

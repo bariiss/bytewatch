@@ -34,6 +34,7 @@ pub struct Profiles {
     pub automatic: bool,
     current: Profile,
     saved: BTreeMap<Profile, Window>,
+    networks: BTreeMap<u64, Profile>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -41,7 +42,10 @@ struct Window {
     rows: u8,
     custom: bool,
     split: bool,
+    pin_selected: bool,
+    ping: bool,
     snap: bool,
+    auto_hide: bool,
     hover: bool,
     opacity: u32,
     apps: Vec<String>,
@@ -60,7 +64,10 @@ impl Window {
             rows: settings.small_rows,
             custom: settings.small_custom,
             split: settings.small_split_rates,
+            pin_selected: settings.small_pin_selected,
+            ping: settings.small_ping,
             snap: settings.small_snap,
+            auto_hide: settings.small_auto_hide,
             hover: settings.small_hover,
             opacity: settings.small_opacity,
             apps: std::mem::take(&mut settings.small_apps),
@@ -71,7 +78,10 @@ impl Window {
         settings.small_rows = self.rows;
         settings.small_custom = self.custom && !self.apps.is_empty();
         settings.small_split_rates = self.split;
+        settings.small_pin_selected = self.pin_selected;
+        settings.small_ping = self.ping;
         settings.small_snap = self.snap;
+        settings.small_auto_hide = self.auto_hide;
         settings.small_hover = self.hover;
         settings.small_opacity = self.opacity;
         settings.small_apps = self.apps;
@@ -96,6 +106,22 @@ impl Settings {
 }
 
 impl Profiles {
+    pub(crate) fn has_networks(&self) -> bool {
+        !self.networks.is_empty()
+    }
+
+    pub(crate) fn assigned(&self, id: u64) -> Option<Profile> {
+        self.networks.get(&id).copied()
+    }
+
+    pub(crate) fn assign(&mut self, id: u64, profile: Option<Profile>) {
+        if let Some(profile) = profile {
+            self.networks.insert(id, profile);
+        } else {
+            self.networks.remove(&id);
+        }
+    }
+
     pub(super) fn read(&mut self, key: &str, value: &str) {
         if key == "small_profile" {
             if let Some(profile) = Profile::parse(value) {
@@ -105,8 +131,31 @@ impl Profiles {
         }
         let Some((profile, value)) = value.split_once(' ') else { return };
         let Some(profile) = Profile::parse(profile) else { return };
+        if key == "profile_auto_hide" {
+            if matches!(value, "yes" | "no") {
+                self.saved.entry(profile).or_default().auto_hide = value == "yes";
+            }
+            return;
+        }
+        if key == "profile_network" {
+            if value.len() == 16
+                && value.bytes().all(|c| c.is_ascii_hexdigit())
+                && let Ok(id) = u64::from_str_radix(value, 16)
+            {
+                self.assign(id, Some(profile));
+            }
+            return;
+        }
         if key == "profile_app" {
             super::add_app(&mut self.saved.entry(profile).or_default().apps, value.trim());
+            return;
+        }
+        if key == "profile_content" {
+            if let Some((pin @ ("yes" | "no"), ping @ ("yes" | "no"))) = value.split_once(' ') {
+                let saved = self.saved.entry(profile).or_default();
+                saved.pin_selected = pin == "yes";
+                saved.ping = ping == "yes";
+            }
             return;
         }
         let mut values = value.split_ascii_whitespace();
@@ -144,11 +193,21 @@ impl Profiles {
         if self.current != Profile::Home {
             add("small_profile", self.current.key());
         }
+        for (id, profile) in &self.networks {
+            add("profile_network", &format!("{} {id:016x}", profile.key()));
+        }
         for (profile, saved) in &self.saved {
             let key = profile.key();
             let flags =
                 [saved.custom, saved.split, saved.snap, saved.hover].map(|on| if on { "yes" } else { "no" });
             add("profile_window", &format!("{key} {} {} {}", saved.rows, flags.join(" "), saved.opacity));
+            if saved.auto_hide {
+                add("profile_auto_hide", &format!("{key} yes"));
+            }
+            if saved.pin_selected || saved.ping {
+                let flags = [saved.pin_selected, saved.ping].map(|on| if on { "yes" } else { "no" });
+                add("profile_content", &format!("{key} {}", flags.join(" ")));
+            }
             for app in &saved.apps {
                 add("profile_app", &format!("{key} {}", super::one_line(app)));
             }
@@ -220,6 +279,26 @@ mod tests {
     }
 
     #[test]
+    fn edge_hiding_and_opacity_follow_the_profile_without_changing_legacy_rows() {
+        let mut settings = Settings::read("small_auto_hide = yes\nsmall_opacity = 50\nsmall_rows = 7\n");
+        settings.select_profile(Profile::Work);
+        assert!(!settings.small_auto_hide);
+        assert_eq!(settings.small_opacity, 100);
+        let saved = settings.write();
+        assert!(saved.contains("profile_window = home 7 no no no no 50"));
+        let mut restored = Settings::read(&saved);
+        restored.select_profile(Profile::Home);
+        assert!(restored.small_auto_hide);
+        assert_eq!(restored.small_opacity, 50);
+        assert_eq!(restored.small_rows, 7);
+        let mut legacy =
+            Settings::read("profile_window = work 5 yes no yes no 85\nprofile_auto_hide = work invalid\n");
+        legacy.select_profile(Profile::Work);
+        assert!(!legacy.small_auto_hide && legacy.small_snap);
+        assert_eq!(legacy.small_opacity, 85);
+    }
+
+    #[test]
     fn malformed_or_duplicate_profiles_cannot_override_active_or_inject_settings() {
         let mut settings = Settings::read(
             "small_profile = unknown\nprofile_app = home hidden\nprofile_app = work one\nprofile_app = work one\nprofile_window = work 0 yes no no no 2\n",
@@ -232,6 +311,24 @@ mod tests {
         assert_eq!(settings.small_opacity, 100);
         assert_eq!(settings.small_rows, 3);
         assert!(!Settings::read(&settings.write()).assistants);
+    }
+
+    #[test]
+    fn profile_network_assignments_round_trip_and_reject_malformed_keys() {
+        let mut settings = Settings::read(
+            "profile_network = work 192.168.1.1\nprofile_network = home private network\nprofile_network = vpn 0011223344556677 extra\nprofile_network = unknown 0011223344556677\nprofile_network = hotspot +011223344556677\n",
+        );
+        assert!(!settings.profiles.has_networks());
+        settings.profiles.assign(1, Some(Profile::Work));
+        settings.profiles.assign(u64::MAX, Some(Profile::Hotspot));
+        settings.profiles.assign(1, Some(Profile::Home));
+        assert!(!settings.profiles.automatic);
+        assert_eq!(Settings::read(&settings.write()), settings);
+        assert_eq!(settings.profiles.assigned(1), Some(Profile::Home));
+        settings.profiles.assign(1, None);
+        assert_eq!(settings.profiles.assigned(1), None);
+        assert_eq!(settings.profiles.assigned(u64::MAX), Some(Profile::Hotspot));
+        assert_eq!(Settings::read(&settings.write()), settings);
     }
 
     #[test]

@@ -483,6 +483,7 @@ impl Window {
                         return Ok(Next::Wait);
                     }
                     0x66 if modifiers & CONTROL != 0 => Event::Key(Key::Find),
+                    0x70 if modifiers & CONTROL != 0 => Event::Key(Key::ScreenSharing),
                     0x6b if modifiers & CONTROL != 0 => Event::Key(Key::Commands),
                     0x2c if modifiers & CONTROL != 0 => Event::Key(Key::Settings),
                     0x74 if modifiers & CONTROL != 0 => Event::Key(Key::Small),

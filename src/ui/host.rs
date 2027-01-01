@@ -76,7 +76,10 @@ pub struct Host {
     /// Only called on a worker after an explicit request in a local window.
     pub public_ip: fn(Family) -> Option<IpInfo>,
     pub network: fn() -> Network,
+    /// Fingerprint of the default gateway, looked up off the UI thread.
+    pub profile_network: fn() -> Option<u64>,
     /// Whether a non-built-in display is active, when known.
+    pub on_battery: fn() -> bool,
     pub external_display: fn() -> Option<bool>,
     pub test_connection: fn() -> Diagnostics,
     pub check_internet: fn(&std::sync::atomic::AtomicBool) -> Option<bool>,
@@ -101,6 +104,8 @@ impl Host {
             program: nothing.program,
             public_ip: nothing.public_ip,
             network: nothing.network,
+            on_battery: nothing.on_battery,
+            profile_network: nothing.profile_network,
             external_display: nothing.external_display,
             test_connection: nothing.test_connection,
             check_internet: nothing.check_internet,
@@ -138,7 +143,9 @@ impl Default for Host {
             newest: || None,
             public_ip: |_| None,
             network: Network::default,
+            profile_network: || None,
             external_display: || None,
+            on_battery: || false,
             test_connection: Diagnostics::default,
             check_internet: |_| None,
             check_dns: || None,

@@ -76,18 +76,19 @@ impl Builder<'_> {
                             &clock(day.observed),
                         ],
                     );
-                    self.row(&format!("{date} · {}", t.session_total), Some(&summary), 0.);
+                    self.row(&date.to_string(), Some(&summary), 0.);
                 }
             }
         }
-        if let Some(error) = &app.events.error {
+        let error = app.events.error.as_deref().or_else(|| app.outages.error());
+        if let Some(error) = error {
             self.row(t.events_error, Some(if app.settings.privacy { t.privacy_hidden } else { error }), 0.);
         }
         if shown.is_empty() {
             self.row(if app.events.rows.is_empty() { t.no_events } else { t.event_empty }, None, 0.);
         }
         self.close_card();
-        if !app.events.rows.is_empty() || app.events.error.is_some() || !app.outages.days.is_empty() {
+        if !app.events.rows.is_empty() || error.is_some() || !app.outages.days.is_empty() {
             self.buttons(&[(t.clear_events, Action::ClearEvents)]);
         }
         let apps: HashSet<_> = if app.settings.privacy || !shown.iter().any(|entry| entry.app.is_some()) {

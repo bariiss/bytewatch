@@ -521,6 +521,7 @@ unsafe fn main_menu(texts: &Texts) -> Id {
         add_item(edit, texts.copy, Some(c"copy:"), "c");
         add_item(edit, texts.paste, Some(c"paste:"), "v");
         add_item(edit, texts.find, Some(c"find:"), "f");
+        add_item(edit, texts.screen_sharing, Some(c"screenSharing:"), "p");
         add_item(edit, texts.commands, Some(c"commands:"), "k");
         let window = new_menu(texts.window);
         add_item(window, texts.small_window, Some(c"switchSize:"), "t");
@@ -604,6 +605,7 @@ fn change_window() {
             // The style cannot change now. `left_full_screen` continues.
             return send!(window, c"toggleFullScreen:", null_mut() => Id; ());
         }
+        compact::edge::reveal();
         compact::forget_hover();
         SMALL.store(small, Ordering::Relaxed);
         send!(window, c"setAlphaValue:", if small { opacity } else { 1. } => f64; ());
@@ -662,6 +664,7 @@ fn view_class() -> Id {
         add(c"acceptsFirstResponder", yes, c"c@:");
         add(c"acceptsFirstMouse:", yes, c"c@:@");
         add(c"applicationShouldHandleReopen:hasVisibleWindows:", reopen as *const c_void, c"c@:@c");
+        add(c"hideAtEdge:", compact::edge::hide as *const c_void, c"v@:@");
         add(c"finishCompactMove:", compact::after_move as *const c_void, c"v@:@");
         add(c"applicationDidChangeScreenParameters:", compact::displays_changed as *const c_void, c"v@:@");
         add(c"windowWillClose:", window_closes as *const c_void, c"v@:@");
@@ -697,6 +700,7 @@ fn view_class() -> Id {
         add(c"copy:", copy as *const c_void, c"v@:@");
         add(c"paste:", paste as *const c_void, c"v@:@");
         add(c"find:", find as *const c_void, c"v@:@");
+        add(c"screenSharing:", screen_sharing as *const c_void, c"v@:@");
         add(c"commands:", commands as *const c_void, c"v@:@");
         add(c"keyDown:", key_down as *const c_void, c"v@:@");
         objc_registerClassPair(class);
@@ -719,6 +723,7 @@ extern "C" fn redraw_on_main(_: Id) {
     // A closed window is ordered out. open_window requests a fresh frame.
     // SAFETY: on the main thread with the retained NSWindow.
     if unsafe { send!(objects.window, c"isVisible"; i8) } != 0 {
+        compact::edge::refresh(objects);
         redraw(objects.view);
     }
     if objects.status_button.is_null() {
@@ -749,6 +754,7 @@ extern "C" fn redraw_on_main(_: Id) {
 
 extern "C" fn open_window(_: Id, _: Sel, _: Id) {
     let Some(objects) = OBJECTS.get() else { return };
+    compact::edge::reveal();
     change_window();
     let ns_app = shared_application();
     // SAFETY: called on the main thread with live objects.
@@ -761,6 +767,7 @@ extern "C" fn open_window(_: Id, _: Sel, _: Id) {
 }
 
 extern "C" fn window_closes(_: Id, _: Sel, _: Id) {
+    compact::edge::reveal();
     if let Some(objects) = OBJECTS.get() {
         compact::collapse(objects.window);
     }
@@ -923,20 +930,22 @@ fn dispatch(view: Id, event: Event) {
         }
         Response::ResizeSmall => {
             let Some(objects) = OBJECTS.get() else { return };
-            if matches!(event, Event::Click(..)) {
+            if matches!(event, Event::Click(..)) && app().as_ref().is_some_and(App::resizing_small) {
                 // On the grip, keep the window still until the first real drag.
                 return redraw(view);
             }
             compact::forget_hover();
-            let Some((width, height)) = app().as_ref().map(App::small_size) else { return };
+            let Some(((width, height), dragging, opening)) =
+                app().as_ref().map(|app| (app.small_size(), app.resizing_small(), app.small_options()))
+            else {
+                return;
+            };
             let window = objects.window;
             // SAFETY: main thread, live NSWindow. Its full-size content view
             // fills the frame. AppKit uses a bottom-left origin.
             unsafe {
-                let mut frame = rect_of(window, c"frame");
                 let size = Point { x: width.into(), y: height.into() };
-                frame.origin.y += frame.size.y - size.y;
-                frame.size = size;
+                let frame = compact::resize(window, rect_of(window, c"frame"), size, dragging, opening);
                 send!(window, c"setContentMinSize:", size => Point; ());
                 send!(window, c"setFrame:display:", frame => RectF, 1 => i8; ());
             }
@@ -1026,6 +1035,9 @@ fn position(view: Id, event: Id) -> (f32, f32) {
 }
 
 extern "C" fn mouse_down(view: Id, selector: Sel, event: Id) {
+    if compact::edge::reveal() {
+        return;
+    }
     // SAFETY: AppKit passes a valid NSEvent to event handlers.
     if unsafe { send!(event, c"modifierFlags"; usize) } & CONTROL != 0 {
         return right_mouse_down(view, selector, event);
@@ -1043,15 +1055,22 @@ extern "C" fn mouse_up(view: Id, _: Sel, event: Id) {
     dispatch(view, Event::Release(position(view, event).0));
     if resizing && let Some(objects) = OBJECTS.get() {
         compact::settle(objects.window);
+        compact::edge::refresh(objects);
     }
 }
 
 extern "C" fn right_mouse_down(view: Id, _: Sel, event: Id) {
+    if compact::edge::reveal() {
+        return;
+    }
     let (x, y) = position(view, event);
     dispatch(view, Event::RightClick(x, y));
 }
 
 extern "C" fn mouse_moved(view: Id, _: Sel, event: Id) {
+    if compact::edge::reveal() {
+        return;
+    }
     let (_, y) = position(view, event);
     if let Some(objects) = OBJECTS.get() {
         compact::hover(objects.window, y);
@@ -1065,6 +1084,7 @@ extern "C" fn mouse_exited(view: Id, _: Sel, _: Id) {
     let resizing = app().as_ref().is_some_and(App::resizing_small);
     if !resizing && let Some(objects) = OBJECTS.get() {
         compact::collapse(objects.window);
+        compact::edge::refresh(objects);
     }
     dispatch(view, Event::PointerLeft);
 }
@@ -1096,6 +1116,7 @@ const CONTROL: usize = 1 << 18;
 const COMMAND: usize = 1 << 20;
 
 extern "C" fn key_down(view: Id, _: Sel, event: Id) {
+    compact::edge::reveal();
     // SAFETY: AppKit passes a valid NSEvent to event handlers.
     let (code, modifiers, text) = unsafe {
         let text = send!(event, c"characters"; Id);
@@ -1147,6 +1168,10 @@ fn text_in(pasteboard: Id) -> Id {
 
 extern "C" fn copy(view: Id, _: Sel, _: Id) {
     dispatch(view, Event::Key(Key::Copy));
+}
+
+extern "C" fn screen_sharing(view: Id, _: Sel, _: Id) {
+    dispatch(view, Event::Key(Key::ScreenSharing));
 }
 
 extern "C" fn commands(view: Id, _: Sel, _: Id) {
@@ -1209,7 +1234,11 @@ extern "C" fn draw(view: Id, _: Sel, _: RectF) {
     let dark = is_dark(view);
     let mut app = app();
     let Some(app) = app.as_mut() else { return };
-    let pixels = app.render(width, height, scale as f32, dark);
+    let pixels = if compact::edge::hidden() {
+        app.edge_handle(width, height, scale as f32, dark)
+    } else {
+        app.render(width, height, scale as f32, dark)
+    };
 
     // Little-endian 32-bit pixels whose top byte is unused.
     const PIXEL_FORMAT: u32 = 2 << 12 | 6;

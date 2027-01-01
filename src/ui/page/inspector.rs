@@ -6,14 +6,32 @@ use crate::i18n::isolate;
 use crate::model::{Remote, UNATTRIBUTED};
 use crate::ui::{App, Notice, search::route_name, timestamp};
 
+impl App {
+    // Retain only the open endpoint, for the lifetime of this inspector page.
+    // The OS does not report when a socket closes. Eviction means the record
+    // is no longer tracked, not that a connection has necessarily ended.
+    pub(in crate::ui) fn refresh_inspector(&mut self) {
+        let Some(super::Action::Inspect(remote)) = self.page.as_ref().and_then(|p| p.report) else { return };
+        let Some((id, traffic)) = self.selected.as_ref().and_then(|c| c.find(self.model())) else { return };
+        if let Some(connection) = traffic.connections.get(&remote) {
+            let last = Box::new((id, connection.clone()));
+            if let Some(page) = &mut self.page {
+                page.inspector = Some(last);
+            }
+        }
+    }
+}
+
 impl Builder<'_> {
     pub(super) fn inspector(&mut self, app: &App, remote: Option<Remote>) {
         let t = app.texts();
         self.open_card(t.connected_to);
         let selected = app.selected.as_ref().and_then(|choice| choice.find(app.model()));
         let found = selected.as_ref().and_then(|(id, traffic)| Some((id, traffic.connections.get(&remote)?)));
-        let Some((id, connection)) = found else {
-            self.row(t.unknown_value, None, 0.);
+        let stale = found.is_none();
+        let cached = app.page.as_ref().and_then(|p| p.inspector.as_deref());
+        let Some((id, connection)) = found.or_else(|| cached.map(|(id, c)| (id, c))) else {
+            self.row(t.last_record, None, 0.);
             self.close_card();
             return;
         };
@@ -52,7 +70,9 @@ impl Builder<'_> {
         self.close_card();
 
         self.open_card(t.traffic);
-        if app.frozen.is_some() {
+        if stale {
+            self.row(t.last_record, None, 0.);
+        } else if app.frozen.is_some() {
             self.row(t.paused_sample, None, 0.);
         } else if app.notice == Some(Notice::ConnectionLost) {
             self.row(t.connection_lost, None, 0.);
@@ -63,7 +83,9 @@ impl Builder<'_> {
             (t.upload, connection.rate.tx, connection.total.tx),
         ] {
             let (rate, total) = (units.rate(rate), units.bytes(total as f64));
-            let value = if app.language.is_rtl() {
+            let value = if stale {
+                total
+            } else if app.language.is_rtl() {
                 format!("{}    ·    {}", isolate(&rate), isolate(&total))
             } else {
                 format!("{rate}    ·    {total}")
@@ -93,7 +115,7 @@ impl Builder<'_> {
     }
 
     /// Keep labels aligned. Put long values such as IPv6 addresses on their own line.
-    fn detail(&mut self, label: &str, value: &str) {
+    pub(super) fn detail(&mut self, label: &str, value: &str) {
         let (x, inner) = (self.left + PADDING, self.width - 2. * PADDING);
         if self.parts.len() > self.card + 1 {
             self.add(Rect::new(x, self.y, inner, 1.), Shape::Line, None);
@@ -225,8 +247,14 @@ mod tests {
         assert_eq!(app.chosen().unwrap().0, 1);
         assert!(report(&app).iter().any(|v| v == "443 · TCP"));
         app.live.apps.get_mut(&"mail".into()).unwrap().connections.remove(&sample().remote);
-        assert!(report(&app).contains(&ENGLISH.unknown_value.to_owned()));
-        assert!(!report(&app).iter().any(|v| v.contains("80 · TCP")));
+        let cached = report(&app);
+        assert!(cached.iter().any(|s| s == ENGLISH.last_record));
+        assert!(cached.iter().any(|s| s == "443 · TCP"));
+        assert!(!cached.iter().any(|s| s.contains("B/s")));
+        app.settings.privacy = true;
+        assert!(!report(&app).iter().any(|v| v.contains("8.8.8.8")));
+        app.handle(Event::Key(Key::Escape));
+        assert!(app.page.is_none());
     }
 
     #[test]
