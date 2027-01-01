@@ -13,7 +13,8 @@ pub(super) const PAGE_SIZE: usize = 12;
 
 #[derive(Debug, PartialEq)]
 pub(super) struct Row {
-    pub(super) app: String,
+    pub(super) app: Option<String>,
+    pub(super) summary: bool,
     pub(super) remote: Option<Remote>,
     pub(super) route: Option<Route>,
     pub(super) traffic: Traffic,
@@ -189,13 +190,14 @@ impl App {
                 self.select_travel(hour, start(hour), start(hour) + 3600, app);
                 return Response::Redraw;
             }
-            Action::TravelMinute(minute) if minute < 60 => {
+            Action::TravelMinute(minute) if minute < 60 && report.minutes() & (1u64 << minute) != 0 => {
                 from = start(hour) + i64::from(minute) * 60;
                 to = from + 60;
             }
             Action::TravelApp(Some(index)) => {
                 let Some(row) = report.rows().get(index) else { return Response::Nothing };
-                app = Some(row.app.clone());
+                let Some(name) = &row.app else { return Response::Nothing };
+                app = Some(name.clone());
             }
             Action::TravelApp(None) => app = None,
             Action::TravelPage(offset) if offset < report.rows().len() => {
@@ -261,6 +263,8 @@ mod tests {
         app.act(Action::TravelApp(None));
         app.act(Action::TravelApp(Some(0)));
         assert_eq!(app.page.as_ref().unwrap().travel.app.as_deref(), Some("Browser"));
+        assert_eq!(app.act(Action::TravelMinute(1)), Response::Nothing);
+        assert_eq!(app.act(Action::TravelMinute(64)), Response::Nothing);
         app.act(Action::TravelMinute(0));
         for language in Language::ALL {
             app.language = language;

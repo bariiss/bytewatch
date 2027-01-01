@@ -23,10 +23,22 @@ impl Builder<'_> {
             if app.is_rtl() { isolate(&label) } else { label }
         };
         let inner = self.width - 2. * PADDING;
-        self.open_card(&fill(t.last_minutes, &["1"]));
-        self.add(Rect::new(self.left + PADDING, self.y, inner, 52.), Shape::HealthScore(s.score), None);
+        let mut title = fill(t.last_minutes, &["1"]);
+        if s.score.is_some() && s.measured < s.applicable {
+            title.push_str(" · ");
+            title.push_str(t.health_partial);
+        }
+        self.open_card(&title);
+        self.add(
+            Rect::new(self.left + PADDING, self.y, inner, 52.),
+            Shape::HealthScore(s.score, s.measured == s.applicable),
+            None,
+        );
         self.y += 52.;
-        for line in self.canvas.wrap(t.health_score, super::SMALL, inner) {
+        self.detail(t.health_coverage, &format!("{} / {}", s.measured, s.applicable));
+        let explanation =
+            if s.latency.is_some() && s.score.is_none() { t.health_wait } else { t.health_score };
+        for line in self.canvas.wrap(explanation, super::SMALL, inner) {
             self.add(Rect::new(self.left + PADDING, self.y, inner, 16.), Shape::Help(line), None);
             self.y += 16.;
         }
@@ -50,7 +62,7 @@ impl Builder<'_> {
         self.close_card();
 
         self.open_card(t.quality);
-        if s.score.is_none() {
+        if s.latency.is_none() {
             self.row(t.waiting_for_tcp, None, 0.);
         }
         if let Some(reason) = s.delay() {
@@ -142,6 +154,7 @@ mod tests {
         assert!(app.health_summary().vpn);
         assert_eq!(app.act(Action::CopyHealth), Response::Copy);
         assert!(app.subject.contains("score = 85"));
+        assert!(app.subject.contains("coverage = 3/7"));
         assert!(!app.subject.contains("8.8.8.8"));
         assert!(app.subject.lines().all(|l| l.len() < 64));
         for language in Language::ALL {

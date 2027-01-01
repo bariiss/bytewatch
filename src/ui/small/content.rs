@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::i18n::Texts;
+use crate::model::Rate;
 use crate::units::Format;
 
 type Program<'a> = (Rate, &'a str, &'a str);

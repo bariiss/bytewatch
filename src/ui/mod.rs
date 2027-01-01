@@ -4763,6 +4763,29 @@ mod tests {
     }
 
     #[test]
+    fn compact_rates_and_app_row_follow_the_latest_sample_after_a_burst() {
+        fn display(previous: u64) -> (String, Vec<u32>) {
+            let mut app = app(&["Mail"]);
+            app.show_small(true);
+            app.settings.small_split_rates = true;
+            for (rx, tx) in [(previous, previous / 2), (263750, 35875)] {
+                let apps = vec![usage("Mail", rx, tx)];
+                let reading =
+                    Reading { total: Traffic { rx, tx }, apps, complete: true, ..Reading::default() };
+                app.update(Update { reading, seconds: 1., notice: None });
+            }
+            let status = app.status_text();
+            let pixels = app.render(290, 110, 1., true);
+            // Exclude the chart. The header and first app row show current rates.
+            (status, [&pixels[..290 * 34], &pixels[290 * 84..]].concat())
+        }
+        let burst = display(9_000_000);
+        let quiet = display(0);
+        assert_eq!(burst.0, quiet.0);
+        assert!(burst.1 == quiet.1);
+    }
+
+    #[test]
     fn menu_bar_drawing_preserves_the_window_frame() {
         let mut app = app(&["mail"]);
         let frame = app.render(560, 460, 1., false).to_owned();

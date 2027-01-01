@@ -12,7 +12,10 @@ use std::path::Path;
 use std::{fs, net::SocketAddr};
 
 const HEADER: &str = "Bytewatch travel 1";
+const COMPACT_HEADER: &str = "Bytewatch travel 2";
 const LIMIT: usize = 2048;
+// Up to 512 named minute summaries plus one unassigned remainder per minute.
+const SUMMARY_LIMIT: usize = 512;
 const MAX_FILE: u64 = 768 * 1024;
 
 type Key = (String, Option<Remote>, Option<Route>);
@@ -61,10 +64,21 @@ impl Amount {
 #[derive(Debug, Default)]
 struct Bucket {
     rows: BTreeMap<(u32, Key), Amount>,
+    summaries: BTreeMap<(u32, Option<String>), Traffic>,
     limited: bool,
 }
 
 impl Bucket {
+    fn summarize(&mut self, minute: u32, app: String, traffic: Traffic) {
+        let mut key = (minute, Some(app));
+        if self.summaries.len() >= SUMMARY_LIMIT && !self.summaries.contains_key(&key) {
+            key.1 = None;
+        }
+        let total = self.summaries.entry(key).or_default();
+        total.rx = total.rx.saturating_add(traffic.rx).min(u64::MAX - total.tx);
+        total.tx = total.tx.saturating_add(traffic.tx).min(u64::MAX - total.rx);
+    }
+
     fn record(&mut self, reading: &Reading, minute: u32) {
         self.limited |= !reading.complete;
         for usage in reading.apps.iter().filter(|u| !u.traffic.is_zero()) {
@@ -75,14 +89,17 @@ impl Bucket {
             }
             let key = (minute, (app.clone(), usage.remote, usage.route));
             if self.rows.len() >= LIMIT && !self.rows.contains_key(&key) {
-                self.limited = true;
-                // Drop a whole older minute, never repeatedly churn a full minute.
+                // Compact a whole older minute. A single busy minute can
+                // also overflow, in which case only compact new keys.
                 let Some(&(oldest, _)) = self.rows.keys().next() else { continue };
                 if oldest >= minute {
+                    self.summarize(minute, app.clone(), usage.traffic);
                     continue;
                 }
                 while self.rows.keys().next().is_some_and(|k| k.0 == oldest) {
-                    self.rows.pop_first();
+                    if let Some(((_, (name, _, _)), amount)) = self.rows.pop_first() {
+                        self.summarize(oldest, name, amount.traffic);
+                    }
                 }
             }
             self.rows.entry(key).or_default().add(usage.traffic, usage.quality);
@@ -90,7 +107,12 @@ impl Bucket {
     }
 
     fn encode(&self) -> String {
-        let mut text = format!("{HEADER}\t{}\n", self.limited);
+        let header = if self.summaries.is_empty() { HEADER } else { COMPACT_HEADER };
+        let mut text = format!("{header}\t{}\n", self.limited);
+        for ((minute, app), traffic) in &self.summaries {
+            let name = app.as_deref().unwrap_or_default();
+            let _ = writeln!(text, "s{minute}\t{name}\t{}\t{}", traffic.rx, traffic.tx);
+        }
         for ((minute, (app, remote, route)), amount) in &self.rows {
             let peer = remote.map_or_else(|| "-".into(), |r| r.to_string());
             let path = match route {
@@ -113,11 +135,37 @@ impl Bucket {
     fn decode(text: &str) -> Option<Self> {
         let mut lines = text.lines();
         let (header, limited) = lines.next()?.split_once('\t')?;
-        if header != HEADER || !text.ends_with('\n') {
+        if !matches!(header, HEADER | COMPACT_HEADER) || !text.ends_with('\n') {
             return None;
         }
         let mut bucket = Self { limited: limited.parse().ok()?, ..Self::default() };
+        let mut named = 0;
         for line in lines {
+            if let Some(summary) = line.strip_prefix('s') {
+                let mut parts = summary.split('\t');
+                let minute: u32 = parts.next()?.parse().ok()?;
+                let name = parts.next()?;
+                let traffic = Traffic { rx: parts.next()?.parse().ok()?, tx: parts.next()?.parse().ok()? };
+                let app = if name.is_empty() {
+                    None
+                } else {
+                    named += 1;
+                    if named > SUMMARY_LIMIT || !valid(name) {
+                        return None;
+                    }
+                    Some(name.to_owned())
+                };
+                if header != COMPACT_HEADER
+                    || minute >= 60
+                    || parts.next().is_some()
+                    || traffic.is_zero()
+                    || traffic.rx.checked_add(traffic.tx).is_none()
+                    || bucket.summaries.insert((minute, app), traffic).is_some()
+                {
+                    return None;
+                }
+                continue;
+            }
             let mut parts = line.split('\t');
             let minute: u32 = parts.next()?.parse().ok()?;
             let app = parts.next()?;
@@ -298,6 +346,7 @@ impl Store {
     pub(super) fn query(&self, from: i64, to: i64, app: Option<&str>) -> Snapshot {
         let mut sums = BTreeMap::<Key, Amount>::new();
         let mut result = Snapshot::default();
+        let mut compact = BTreeMap::<Option<String>, Amount>::new();
         for &hour in &self.hours {
             let at = start(hour);
             if at >= to || at + 3600 <= from {
@@ -316,10 +365,25 @@ impl Store {
                 &saved
             };
             result.limited |= bucket.limited;
-            for ((minute, key), amount) in &bucket.rows {
+            // Navigation covers the matching app's entire hour. The selected
+            // interval narrows the amounts, never the other available minutes.
+            let mut include = |minute: u32, name: Option<&str>| {
+                if app.is_some() && app != name {
+                    if name.is_none() {
+                        result.limited = true;
+                    }
+                    return false;
+                }
                 result.minutes |= 1 << minute;
-                let time = at + i64::from(*minute) * 60;
-                if app.is_some_and(|name| name != key.0) || time < from || time >= to {
+                (from..to).contains(&(at + i64::from(minute) * 60))
+            };
+            for ((minute, name), traffic) in &bucket.summaries {
+                if include(*minute, name.as_deref()) {
+                    compact.entry(name.clone()).or_default().add(*traffic, Quality::default());
+                }
+            }
+            for ((minute, key), amount) in &bucket.rows {
+                if !include(*minute, Some(&key.0)) {
                     continue;
                 }
                 sums.entry(key.clone()).or_default().add(amount.traffic, amount.quality);
@@ -328,12 +392,21 @@ impl Store {
         result.rows = sums
             .into_iter()
             .map(|((app, remote, route), Amount { traffic, quality })| Row {
-                app,
+                app: Some(app),
+                summary: false,
                 remote,
                 route,
                 traffic,
                 quality,
             })
+            .chain(compact.into_iter().map(|(app, amount)| Row {
+                app,
+                summary: true,
+                remote: None,
+                route: None,
+                traffic: amount.traffic,
+                quality: Quality::default(),
+            }))
             .collect();
         result.rows.sort_by_key(|row| std::cmp::Reverse(row.traffic.sum()));
         result
@@ -403,11 +476,87 @@ mod tests {
     }
 
     #[test]
+    fn travel_minutes_follow_the_app_but_still_allow_switching_within_the_hour() {
+        let mut store = Store::default();
+        store.configure(&Folder::default(), 1, at(21, 0).date);
+        let zero = at(21, 0).number();
+        for minute in 0..60 {
+            let mut apps = vec![sample("Browser", 443)];
+            if matches!(minute, 1 | 59) {
+                apps.push(sample("Mail", 443));
+            }
+            store.record(&Reading { apps, complete: true, ..Reading::default() }, at(21, minute * 60));
+        }
+        let mail = store.query(zero + 60, zero + 120, Some("Mail"));
+        assert_eq!(mail.minutes, (1 << 1) | (1 << 59));
+        assert_eq!(mail.rows[0].traffic.rx, 921);
+        assert_eq!(store.query(zero, zero + 3600, Some("Missing")).minutes, 0);
+        assert_eq!(store.query(zero, zero + 3600, None).minutes.count_ones(), 60);
+    }
+
+    #[test]
+    fn travel_busy_hour_preserves_minute_totals_across_restart() {
+        let mut store = Store::default();
+        store.configure(&Folder::default(), 1, at(21, 0).date);
+        let zero = at(21, 0).number();
+        let apps = (1..=100).map(|port| sample("Browser", port)).collect();
+        let reading = Reading { apps, complete: true, ..Reading::default() };
+        for minute in 0..60 {
+            store.record(&reading, at(21, minute * 60));
+        }
+        let text = store.active.encode();
+        assert!(text.len() as u64 <= MAX_FILE);
+        store.active = Bucket::decode(&text).unwrap();
+        let snapshot = store.query(zero, zero + 3600, Some("Browser"));
+        assert_eq!(snapshot.minutes.count_ones(), 60);
+        assert_eq!(snapshot.rows.iter().map(|row| row.traffic.rx).sum::<u64>(), 921 * 6000);
+        assert_eq!(store.query(zero, zero + 60, None).rows[0].traffic.tx, 200_000_000);
+        assert_eq!(store.query(zero + 3540, zero + 3600, None).rows.len(), 100);
+        assert_eq!(store.query(zero, zero + 3600, Some("Mail")).minutes, 0);
+    }
+
+    #[test]
+    fn travel_overflow_cannot_invent_an_app_or_duplicate_traffic() {
+        let mut store = Store::default();
+        store.configure(&Folder::default(), 1, at(21, 0).date);
+        let zero = at(21, 0).number();
+        let count = LIMIT + SUMMARY_LIMIT + 4;
+        let apps = (0..count).map(|i| sample(&format!("{i:096}"), 443)).collect();
+        let reading = Reading { apps, complete: true, ..Reading::default() };
+        store.record(&reading, at(21, 0));
+        store.record(&reading, at(21, 0));
+        let text = store.active.encode();
+        assert!(text.len() as u64 <= MAX_FILE);
+        assert!(text.starts_with(COMPACT_HEADER));
+        let restored = Bucket::decode(&text).unwrap();
+        assert_eq!(restored.summaries.len(), SUMMARY_LIMIT + 1);
+        assert_eq!(restored.encode(), text);
+        store.active = restored;
+        let result = store.query(zero, zero + 60, None);
+        assert_eq!(result.rows.iter().map(|r| r.traffic.rx).sum::<u64>(), count as u64 * 921 * 2);
+        let remainder = result.rows.iter().find(|r| r.app.is_none()).unwrap();
+        assert!(remainder.summary && remainder.remote.is_none());
+        assert_eq!(remainder.traffic.rx, 4 * 921 * 2);
+        let missing = store.query(zero, zero + 60, Some("not recorded"));
+        assert!(missing.limited && missing.rows.is_empty() && missing.minutes == 0);
+        assert!(Bucket::decode(&text.replace(COMPACT_HEADER, HEADER)).is_none());
+        for bad in [
+            "s60\tApp\t1\t0\n",
+            "s1\tApp\t0\t0\n",
+            "s0\t\t1\t1\ns0\t\t2\t1\n",
+            "s0\t../bad\t1\t2\n",
+            "s0\tApp\t18446744073709551615\t1\n",
+        ] {
+            assert!(Bucket::decode(&format!("{COMPACT_HEADER}\tfalse\n{bad}")).is_none());
+        }
+    }
+
+    #[test]
     fn travel_large_hours_remain_bounded_and_keep_the_newest_minute() {
         let mut bucket = Bucket::default();
         let apps = (0..=LIMIT).map(|i| sample(&"x".repeat(96), i as u16)).collect();
         bucket.record(&Reading { apps, complete: true, ..Reading::default() }, 5);
-        assert!(bucket.limited);
+        assert_eq!(bucket.summaries.len(), 1);
         assert_eq!(bucket.rows.len(), LIMIT);
         assert!(bucket.encode().len() as u64 <= MAX_FILE);
         bucket.record(&Reading { apps: vec![sample("New", 80)], ..Reading::default() }, 6);

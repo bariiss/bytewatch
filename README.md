@@ -199,8 +199,14 @@ app name. A missing interval stays empty.
 These records are sensitive. They include application names and IP addresses
 in private, unencrypted local files named `travel-YYYY-MM-DD-HH.tsv`.
 Bytewatch omits DNS names and program paths. It keeps up to 2,048 aggregate
-rows per hour and drops older minutes when full. The report marks incomplete
-coverage. A crash can lose the current minute. Privacy mode pauses recording
+connection rows per hour. When these fill up, older connections become
+minute summaries of downloads and uploads per app. Up to 512 such summaries
+are stored per hour. Additional traffic is grouped by minute as **Other
+traffic**, excluded from app filters. Summaries have no endpoint details.
+With an app selected, only minutes with recorded traffic for that app are
+selectable. Existing files remain readable. Earlier gaps cannot be recovered.
+The report marks incomplete coverage. A crash can lose the current minute.
+Privacy mode pauses recording
 and hides the report. Remote windows do not record these details.
 Reducing retention, clearing records and turning recording off require
 confirmation. Turning it off deletes its files. Clearing leaves recording on.
@@ -208,8 +214,12 @@ confirmation. Turning it off deletes its files. Clearing leaves recording on.
 ### Network health
 
 Open **Settings → Network health** or use the commands menu. An estimated
-score uses the last minute of observed external TCP traffic. Without recent
-latency data the score is blank. The report shows deductions for high latency,
+score requires at least three signals from the last minute, including
+external TCP latency. The measured count appears next to the score and
+in copied reports. Wi-Fi counts only for Wi-Fi traffic. A gateway that
+ignores every ping does not count as a conclusive loss measurement.
+High scores with partial coverage use the accent color instead of green.
+The report shows deductions for high latency,
 variation, retransmissions and available diagnostics. Missing measurements
 are omitted, so even a full score covers only the observed traffic.
 The 24-hour chart groups this session's readings into 30-minute bars.
@@ -381,7 +391,9 @@ full window. Next time you open it, the selected profile's saved size applies.
 
 The small window stays on top and starts with the three busiest apps. Drag the
 bottom edge to show 1–20 rows while keeping the width fixed. Drag anywhere
-else on the body to move the window.
+else on the body to move the window. The header and app rows use the latest
+sample, just like the menu bar. The menu bar shows upload above download.
+The small window shows download on the left and upload on the right.
 
 Click the gear in the small window or go to **Settings → Choose apps**.
 Type to search, drag the handles to reorder your selection, and use ↓↑

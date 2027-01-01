@@ -6,7 +6,7 @@ use super::rows::program_rates;
 use super::view::{Field, Frame, bold};
 use super::{Action, App, Diagnostics, Event, IpCheck, Key, OpenPage, Response};
 use crate::gfx::{Align, Rect};
-use crate::model::{Model, Rate};
+use crate::model::Model;
 use crate::settings::{MAX_SMALL_ROWS, Settings};
 pub(super) use content::List;
 
@@ -172,8 +172,6 @@ impl App {
 }
 
 const PADDING: f32 = 14.0;
-/// All speeds are averages over this many seconds, so that the list stays calm.
-const CALM: f64 = 3.0;
 
 /// Leads back to the full window.
 pub fn expand_button() -> Rect {
@@ -265,17 +263,16 @@ impl Frame<'_> {
                 self.canvas.rect(edge, t.grid, 1.0);
             }
         }
-        let (moved, seconds) = model.overall.moved(CALM);
-        // An app that just appeared did nothing in the seconds before.
-        let per_second = |bytes: f64| bytes / seconds.max(f64::MIN_POSITIVE);
+        // Use the same sample as the status item and the full window.
+        let rate = model.overall.rate;
         let y = 19.0;
         for (x, tip, color, value) in
-            [(PADDING, 5.0, t.download, moved.rx), (PADDING + 118.0, -5.0, t.upload, moved.tx)]
+            [(PADDING, 5.0, t.download, rate.rx), (PADDING + 118.0, -5.0, t.upload, rate.tx)]
         {
             let wing = y + tip * 0.2;
             self.canvas.polyline(&[(x + 4.0, y - tip), (x + 4.0, y + tip)], 2.2, color);
             self.canvas.polyline(&[(x, wing), (x + 4.0, y + tip), (x + 8.0, wing)], 2.2, color);
-            let rate = units.rate(per_second(value));
+            let rate = units.rate(value);
             let room = if tip > 0. { 98. } else { settings_button().x - x - 18. };
             let size = [14., 13., 12., 11.]
                 .into_iter()
@@ -305,10 +302,7 @@ impl Frame<'_> {
         let area = list_area(height);
         let hover = self.pointer.and_then(|at| List::index(at, height, scroll));
 
-        let live = program_rates(model, |app| {
-            let (moved, _) = app.series.moved(CALM);
-            Rate { rx: per_second(moved.rx), tx: per_second(moved.tx) }
-        });
+        let live = program_rates(model, |app| app.series.rate);
         let apps = list.refresh(settings, &live, rows(height), hover);
         if let Some(&(speed, name, _)) = hover.and_then(|i| apps.get(i)) {
             self.small_detail(chart, model, name, speed);

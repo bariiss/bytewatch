@@ -96,6 +96,18 @@ impl Builder<'_> {
             );
         }
         for (index, row) in rows.iter().enumerate().skip(offset).take(PAGE_SIZE) {
+            let name = row.app.as_deref().unwrap_or(t.travel_others);
+            let down = units.bytes(row.traffic.rx as f64);
+            let up = units.bytes(row.traffic.tx as f64);
+            if row.summary {
+                let detail = format!("{}    ↓ {down}    ↑ {up}", t.travel_summary);
+                if report.app.is_none() && row.app.is_some() {
+                    self.button(name, Some(&detail), t.app, Action::TravelApp(Some(index)));
+                } else {
+                    self.row(name, Some(&detail), 0.);
+                }
+                continue;
+            }
             let peer = row.remote.map_or_else(|| t.unknown_address.to_owned(), |r| r.to_string());
             let country = row.remote.map_or(t.unknown_value, |r| {
                 if geo::is_local(r.address) {
@@ -106,8 +118,6 @@ impl Builder<'_> {
             });
             let route = row.route.map_or(t.unknown_value, |r| route_name(r, t));
             let time = |v: Option<f64>| v.map_or_else(|| t.no_latency.into(), |s| units.time(s));
-            let down = units.bytes(row.traffic.rx as f64);
-            let up = units.bytes(row.traffic.tx as f64);
             let mut detail = format!(
                 "{peer}   ·   {country}   ·   {route}     ↓ {down}    ↑ {up}     {} {}",
                 t.latency,
@@ -120,9 +130,9 @@ impl Builder<'_> {
                 detail.push_str(&format!("   ·   {} {}", t.sent_again, units.share(resent)));
             }
             if report.app.is_none() {
-                self.button(&row.app, Some(&detail), t.app, Action::TravelApp(Some(index)));
+                self.button(name, Some(&detail), t.app, Action::TravelApp(Some(index)));
             } else {
-                self.row(&row.app, Some(&detail), 0.);
+                self.row(name, Some(&detail), 0.);
             }
         }
         self.row(geo::CREDIT, None, 0.);

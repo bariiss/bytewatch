@@ -180,7 +180,7 @@ enum Shape {
     Shortcut(String),
     HistoryCell(Option<f32>),
     HistoryChart(Vec<Option<u64>>),
-    HealthScore(Option<u8>),
+    HealthScore(Option<u8>, bool),
     EventDot(super::events::Category),
     Card,
     Line,
@@ -1268,8 +1268,9 @@ impl Frame<'_> {
                 }
             }
             Shape::HistoryChart(values) => self.history_chart(area, values),
-            Shape::HealthScore(score) => {
+            Shape::HealthScore(score, complete) => {
                 let color = match score {
+                    Some(80..) if !complete => t.accent,
                     Some(80..) => t.good,
                     Some(55..) => t.fair,
                     Some(_) => t.poor,

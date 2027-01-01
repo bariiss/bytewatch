@@ -106,6 +106,8 @@ impl Health {
 #[derive(Default)]
 pub(super) struct Summary {
     pub score: Option<u8>,
+    pub measured: u8,
+    pub applicable: u8,
     pub latency: Option<f64>,
     pub jitter: Option<f64>,
     pub resent: Option<f64>,
@@ -139,9 +141,25 @@ pub(super) enum Delay {
 
 impl Summary {
     fn rate(&mut self, wifi_traffic: bool) {
-        // Reachability alone says little about quality. As with Quality::rating,
-        // wait for a fresh external TCP measurement before estimating a score.
-        let Some(rtt) = self.latency else { return };
+        // Count only signals used by the scoring rules. A silent gateway
+        // cannot distinguish ICMP filtering from real packet loss.
+        let checks = [
+            self.latency.is_some(),
+            self.jitter.is_some(),
+            self.resent.is_some(),
+            self.gateway.is_some(),
+            self.loss.is_some_and(|loss| loss < 100.),
+            self.dns.is_some() || self.dns_failed,
+            self.online.is_some(),
+        ];
+        self.applicable = checks.len() as u8 + u8::from(wifi_traffic);
+        self.measured =
+            checks.into_iter().map(u8::from).sum::<u8>() + u8::from(wifi_traffic && self.wifi.is_some());
+        self.score = None;
+        self.penalties = Penalties::default();
+        // Latency and variation arrive together from a single TCP sample.
+        // Require at least one further signal to support a score.
+        let Some(rtt) = self.latency.filter(|_| self.measured >= 3) else { return };
         let stepped = |sample: Option<f64>, first, second, points| match sample {
             Some(value) if value > second => points,
             Some(value) if value > first => points / 2,
@@ -186,6 +204,9 @@ impl Summary {
     /// destinations, application text, precise timestamps or free-form errors.
     pub(super) fn anonymous(&self) -> String {
         let mut lines = vec![format!("Bytewatch {} · Network health", env!("CARGO_PKG_VERSION"))];
+        if self.measured > 0 {
+            lines.push(format!("coverage = {}/{}", self.measured, self.applicable));
+        }
         for (name, value, scale) in [
             ("score", self.score.map(f64::from), 1.),
             ("TCP mean ms", self.latency, 1000.),
@@ -311,8 +332,27 @@ mod tests {
         assert_eq!(s.penalties.wifi, 0);
         let mut s = Summary { latency: Some(0.08), loss: Some(100.), ..Summary::default() };
         s.rate(true);
-        assert_eq!(s.score, Some(100)); // No evidence of loss beyond the gateway.
+        assert_eq!(s.score, None); // An unanswered gateway probe is inconclusive.
+        assert!(!s.anonymous().contains("score ="));
+        assert!(s.anonymous().contains("coverage = 1/8"));
         assert_eq!(s.delay(), None);
+    }
+
+    #[test]
+    fn coverage_counts_only_applicable_and_conclusive_measurements() {
+        let mut s =
+            Summary { latency: Some(0.01), jitter: Some(0.01), wifi: Some(-60), ..Summary::default() };
+        s.rate(false);
+        assert_eq!((s.measured, s.applicable, s.score), (2, 7, None));
+        s.dns_failed = true;
+        s.rate(false);
+        assert_eq!((s.measured, s.applicable, s.score), (3, 7, Some(88)));
+        s.rate(true);
+        assert_eq!((s.measured, s.applicable, s.score), (4, 8, Some(88)));
+        s.latency = None;
+        s.rate(true);
+        assert_eq!(s.score, None);
+        assert_eq!(s.penalties.dns, 0);
     }
 
     #[test]
