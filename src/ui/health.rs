@@ -1,8 +1,8 @@
-//! Live health uses the last minute. Keep only aggregated TCP data in this
+//! Live health uses the last minute. Keep only aggregate quality and route data in this
 //! window, without endpoints, names or network identifiers. No worker here.
-use super::{App, IpCheck, Moment};
+use super::{App, IpCheck, Moment, outages::Day};
 use crate::geo;
-use crate::model::{Quality, Reading, Route};
+use crate::model::{Quality, Rating, Reading, Route};
 use std::collections::VecDeque;
 
 const MINUTES: i64 = 24 * 60;
@@ -13,7 +13,8 @@ pub(super) const ROUTES: [Route; 4] = [Route::Vpn, Route::WiFi, Route::Cable, Ro
 struct Second {
     at: i64,
     quality: Quality,
-    vpn: bool,
+    vpn_bytes: u64,
+    direct_bytes: u64,
     wifi: bool,
 }
 
@@ -62,14 +63,18 @@ impl Health {
             if usage.traffic.is_zero() || !usage.remote.is_some_and(|r| !geo::is_local(r.address)) {
                 continue;
             }
-            s.vpn |= usage.route == Some(Route::Vpn);
-            s.wifi |= usage.route == Some(Route::WiFi);
             s.quality += usage.quality;
             m.quality += usage.quality;
             if let Some(route) = usage.route
                 && let Some(i) = ROUTES.iter().position(|&r| r == route)
             {
                 m.routes[i] += usage.quality;
+                if route == Route::Vpn {
+                    s.vpn_bytes += usage.traffic.sum();
+                } else {
+                    s.direct_bytes += usage.traffic.sum();
+                    s.wifi |= route == Route::WiFi;
+                }
             }
         }
     }
@@ -116,7 +121,9 @@ pub(super) struct Summary {
     pub dns: Option<f64>,
     pub dns_failed: bool,
     pub wifi: Option<i16>,
-    pub vpn: bool,
+    pub vpn_bytes: u64,
+    pub direct_bytes: u64,
+    pub rating: Option<Rating>,
     pub online: Option<bool>,
     pub penalties: Penalties,
 }
@@ -203,7 +210,7 @@ impl Summary {
     /// Use a strict numeric allowlist. No device identifiers, network names,
     /// destinations, application text, precise timestamps or free-form errors.
     pub(super) fn anonymous(&self) -> String {
-        let mut lines = vec![format!("Bytewatch {} · Network health", env!("CARGO_PKG_VERSION"))];
+        let mut lines = vec![format!("Bytewatch {} · Network Doctor", env!("CARGO_PKG_VERSION"))];
         if self.measured > 0 {
             lines.push(format!("coverage = {}/{}", self.measured, self.applicable));
         }
@@ -235,9 +242,27 @@ impl Summary {
 }
 
 impl App {
+    /// Keep the same calendar boundaries as Events. Only the intervals that
+    /// were actually monitored contribute to the denominator.
+    pub(super) fn health_uptime(&self, days: i64) -> Option<Day> {
+        if self.settings.privacy || self.sharing || self.is_remote() {
+            return None;
+        }
+        let today = (self.host.now)().number().div_euclid(86400);
+        let mut total = Day::default();
+        for (&date, day) in &self.outages.days {
+            let when = Moment { date, seconds: 0 }.number().div_euclid(86400);
+            if (0..days).contains(&(today - when)) {
+                total.observed += day.observed;
+                total.down += day.down;
+            }
+        }
+        (total.observed > 0).then_some(total)
+    }
+
     pub(super) fn health_summary(&self) -> Summary {
         let mut result = Summary::default();
-        if self.settings.privacy || self.is_remote() {
+        if self.settings.privacy || self.sharing || self.is_remote() {
             return result;
         }
         let now = (self.host.now)().number();
@@ -247,13 +272,15 @@ impl App {
         for s in &self.health.recent {
             if (0..60).contains(&(now - s.at)) {
                 quality += s.quality;
-                result.vpn |= s.vpn;
+                result.vpn_bytes += s.vpn_bytes;
+                result.direct_bytes += s.direct_bytes;
                 wifi_traffic |= s.wifi;
             }
         }
         result.latency = quality.latency();
         result.jitter = quality.variation();
         result.resent = quality.resent();
+        result.rating = quality.rating();
         let mut dns = None;
         if self.settings.monitor_outages {
             result.online = self.outages.recent_internet().filter(|(at, _)| fresh(*at)).map(|(_, up)| up);
@@ -372,7 +399,9 @@ mod tests {
         assert_eq!(c.all.latency(), Some(0.1));
         assert_eq!(c.direct.latency(), Some(0.05));
         assert_eq!(c.routes.map(|q| q.latency()), [Some(0.12), Some(0.04), None, Some(0.08)]);
-        assert!(health.recent[0].vpn && health.recent[0].wifi);
+        let sample = &health.recent[0];
+        assert_eq!((sample.vpn_bytes, sample.direct_bytes), (100, 400));
+        assert!(sample.wifi);
     }
 
     #[test]

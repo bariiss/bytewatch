@@ -417,11 +417,6 @@ impl Series {
         self.rate = delta.traffic.per(seconds);
         self.total += delta.traffic;
         self.quality.advance(delta.quality);
-        while self.recorded > LONGEST_SPAN
-            && let Some(oldest) = self.history.pop_front()
-        {
-            self.recorded -= oldest.seconds;
-        }
         self.history.push_back(Sample {
             rate: self.rate,
             latency: delta.quality.latency(),
@@ -429,6 +424,14 @@ impl Series {
             gap: false,
         });
         self.recorded += seconds;
+        // Keep the sample straddling the cutoff. Dropping it before a shorter
+        // interval arrives can make a complete ten-minute window look partial.
+        while let Some(oldest) = self.history.front()
+            && self.recorded - oldest.seconds >= LONGEST_SPAN
+        {
+            self.recorded -= oldest.seconds;
+            self.history.pop_front();
+        }
         self.taken += 1;
     }
 
@@ -496,7 +499,14 @@ impl Series {
         if self.recorded < 600. || self.interval(0., 600.).any(|sample| sample.gap) {
             return None;
         }
-        Some((self.rate_during(0., 300.).tx * 300., self.rate_during(300., 300.).tx * 300.))
+        Some(self.observed_uploads())
+    }
+
+    /// Uploaded bytes in each five-minute window. An app may first appear in
+    /// the second window, so check continuity against the overall series first.
+    pub(crate) fn observed_uploads(&self) -> (f64, f64) {
+        let bytes = |from| self.interval(from, from + 300.).map(|s| s.rate.tx * s.seconds).sum();
+        (bytes(0.), bytes(300.))
     }
 
     fn crop(&mut self, from: f64, until: f64, duration: f64) {
@@ -1387,6 +1397,17 @@ mod tests {
         assert_eq!(model.overall.total.rx, 300);
         assert_eq!(model.overall.rate.rx, 150.);
         assert!(model.overall.recent(5., 1).iter().any(|(_, s)| s.gap));
+    }
+
+    #[test]
+    fn upload_windows_keep_partial_samples_at_both_boundaries() {
+        let mut model = Model::default();
+        for (seconds, tx) in [(301., 301), (300., 600), (1., 3)] {
+            model.apply(reading(t(0, tx), &[], true), seconds);
+        }
+        // The oldest two seconds expired. One second of the middle
+        // sample belongs to the previous window and 299 to the current.
+        assert_eq!(model.overall.upload_windows(), Some((601., 301.)));
     }
 
     #[test]

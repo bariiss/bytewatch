@@ -95,6 +95,10 @@ impl Rules {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     NewApp,
+    UploadSpike(String),
+    BackgroundUpload(u64),
+    RepeatedOutages(usize),
+    VpnChange(usize),
     /// Uploaded during the last `LONG` minutes.
     LongUpload(u64),
     /// Used during the last hour.

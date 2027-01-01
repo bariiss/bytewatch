@@ -2,7 +2,7 @@
 //! Only the current page of the ranking needs controls or text layout.
 
 use super::{Action, Builder, Frame, PADDING, Rect, Shape, TEXT};
-use crate::history::Summary;
+use crate::history::{Comparison, Summary};
 use crate::model::Traffic;
 use crate::quota::{Date, Moment};
 use crate::ui::{App, Response};
@@ -11,6 +11,9 @@ use std::cmp::Reverse;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+mod overview;
+use overview::{Period, Snapshot};
 
 const PAGE_SIZE: usize = 20;
 
@@ -30,9 +33,10 @@ pub(in crate::ui) struct Report {
     uploads: bool,
     offset: usize,
     summary: Box<Summary>,
-    leaders: Vec<(u8, String, Traffic)>,
-    today: Option<[Traffic; 2]>,
-    week: Option<[Traffic; 2]>,
+    periods: Vec<Period>,
+    travel: Option<Snapshot>,
+    today: Option<Comparison>,
+    week: Option<Comparison>,
     now: Moment,
     export: Option<Export>,
 }
@@ -58,8 +62,8 @@ impl App {
             hour
         } else {
             report.hour = None;
-            report.today = self.history.compare(name, 1, now);
-            report.week = self.history.compare(name, 7, now).filter(|_| days >= 7);
+            report.today = self.history.matched_hours(name, 1, now);
+            report.week = if days >= 7 { self.history.matched_hours(name, 7, now) } else { None };
             if let Some(name) = name {
                 let mut summary = self.history.for_app(name, days, now);
                 // Only attach names that actually occur in saved buckets to exports.
@@ -71,8 +75,9 @@ impl App {
                 self.history.summary(days, now)
             }
         };
-        report.leaders.clear();
-        if report.hour.is_none() && name.is_none() && !self.settings.privacy {
+        let local = !self.settings.privacy && !self.sharing && self.host.remote.is_none();
+        report.periods.clear();
+        if report.hour.is_none() && name.is_none() {
             for span in [1, 7] {
                 if span > days {
                     continue;
@@ -84,16 +89,19 @@ impl App {
                     shorter = self.history.summary(span, now);
                     &shorter
                 };
-                if span > 1
-                    && totals.daily.len() < 2
-                    && totals.daily.iter().any(|(date, _)| *date == now.date)
-                {
-                    continue;
-                }
-                for (program, amount) in totals.apps.iter().filter(|(_, a)| !a.is_zero()).take(3) {
-                    report.leaders.push((span, program.clone(), *amount));
+                if !totals.daily.is_empty() {
+                    report.periods.push(Period::new(span, totals, local));
                 }
             }
+        }
+        let span = days.min(7).min(self.settings.travel_days);
+        if !local || span == 0 || name.is_some() {
+            report.travel = None;
+        } else if report.hour.is_none()
+            && !summary.daily.is_empty()
+            && report.travel.as_ref().is_none_or(|s| s.at.date != now.date || s.span != span)
+        {
+            report.travel = Some(Snapshot::start(&self.travel, now, span));
         }
         if report.uploads {
             summary.apps.sort_by_key(|(_, amount)| Reverse(amount.tx));
@@ -112,6 +120,11 @@ impl App {
             return Response::Nothing;
         }
         match action {
+            Action::HistoryRefresh if report.travel.is_some() => {
+                report.travel = None;
+                self.refresh_history((self.host.now)());
+                return Response::Redraw;
+            }
             Action::ReportDays(days) => open.days = Some(days),
             Action::HistoryHour(date, h) => report.hour = Some((date, h)),
             Action::HistoryBack => report.hour = None,
@@ -262,11 +275,12 @@ impl Builder<'_> {
             let cutoff = format!("{:02}:00", report.now.seconds.min(86_399) / 3600);
             self.row(&crate::i18n::fill(texts.history_matched, &[&cutoff]), None, 0.);
         }
-        if let Some(amounts) = report.today {
-            self.row(texts.history_today, Some(&change(amounts, units)), 0.);
-        }
-        if let Some(amounts) = report.week {
-            self.row(texts.history_week, Some(&change(amounts, units)), 0.);
+        for (label, comparison) in [(texts.history_today, &report.today), (texts.history_week, &report.week)]
+        {
+            if let Some(pair) = comparison {
+                let hours = crate::i18n::fill(texts.quota_hours, &[&pair.hours.to_string()]);
+                self.row(label, Some(&format!("{} · {hours}", change(pair.totals, units))), 0.);
+            }
         }
         if let Some(result) = &report.export {
             let status = match result {
@@ -291,17 +305,9 @@ impl Builder<'_> {
             (&format!("{} CSV…", texts.history_save), Action::SaveHistoryCsv),
             (&format!("{} JSON…", texts.history_save), Action::SaveHistoryJson),
         ]);
-        if !app.settings.privacy && !report.leaders.is_empty() {
-            self.open_card(texts.top_programs);
-            for (span, program, amount) in &report.leaders {
-                let period = crate::i18n::fill(texts.quota_days, &[&units.number(&span.to_string())]);
-                let label = format!("{period}   ·   {program}");
-                let label = self.canvas.elide(&label, TEXT, self.width * 0.48);
-                self.detail(&label, &usage(*amount, units));
-            }
-            self.close_card();
-        }
-        if name.is_some() {
+        if name.is_none() {
+            self.history_overview(app, report);
+        } else {
             let (title, values) = if days == 1 {
                 ("00 – 23", summary.by_date[&report.now.date].to_vec())
             } else {

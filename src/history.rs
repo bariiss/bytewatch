@@ -86,7 +86,7 @@ impl Bucket {
 /// The index is the hour or minute since local midnight.
 type Series = BTreeMap<(Date, u32), Bucket>;
 
-fn in_range(date: Date, days: u8, now: Moment) -> bool {
+pub(crate) fn in_range(date: Date, days: u8, now: Moment) -> bool {
     let midnight = Moment { date, seconds: 0 };
     (0..i64::from(days)).contains(&((now.number() - midnight.number()).div_euclid(86_400)))
 }
@@ -121,6 +121,12 @@ pub struct History {
     /// Don't overwrite a file we couldn't read.
     read_failed: bool,
     error: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Comparison {
+    pub totals: [Traffic; 2],
+    pub hours: usize,
 }
 
 impl History {
@@ -276,6 +282,10 @@ impl History {
     /// Compare the same elapsed local hours. Today's partial hour has no
     /// equivalent in older history because we retain only the last 60 minutes.
     pub(crate) fn compare(&self, app: Option<&str>, days: u8, now: Moment) -> Option<[Traffic; 2]> {
+        self.matched_hours(app, days, now).map(|comparison| comparison.totals)
+    }
+
+    pub(crate) fn matched_hours(&self, app: Option<&str>, days: u8, now: Moment) -> Option<Comparison> {
         let span = days.checked_mul(2)?;
         if days == 0 || span > self.days || now.seconds < 3600 {
             return None;
@@ -283,7 +293,7 @@ impl History {
         let midnight = Moment { date: now.date, seconds: 0 }.number();
         let days = usize::from(days);
         let mut periods = [Traffic::default(); 2];
-        let mut paired = vec![false; days];
+        let mut paired = vec![0usize; days];
         let mut previous = vec![[None; 24]; days];
         // The map visits the older period first. Match by calendar age and
         // hour, so a missing day cannot shift the remaining pairs.
@@ -300,10 +310,13 @@ impl History {
             {
                 add(&mut periods[0], bucket.amount(app));
                 add(&mut periods[1], older.amount(app));
-                paired[age] = true;
+                paired[age] += 1;
             }
         }
-        paired.into_iter().all(|measured| measured).then_some(periods)
+        if paired.contains(&0) {
+            return None;
+        }
+        Some(Comparison { totals: periods, hours: paired.iter().sum() })
     }
 
     fn summarize(&self, app: Option<&str>, days: u8, now: Moment) -> Summary {
@@ -499,6 +512,25 @@ pub fn run(arguments: &[OsString]) -> i32 {
 }
 
 impl Summary {
+    /// A zero hour counts as a measurement but isn't a traffic peak. In a
+    /// tie, keep the earliest local hour to match the chart's reading order.
+    pub(crate) fn peak(&self) -> Option<(Date, u32, u64)> {
+        self.by_date
+            .iter()
+            .flat_map(|(&date, hours)| {
+                hours.iter().enumerate().filter_map(move |(hour, &amount)| {
+                    amount.filter(|&bytes| bytes > 0).map(|bytes| (date, hour as u32, bytes))
+                })
+            })
+            .min_by_key(|&(_, _, bytes)| Reverse(bytes))
+    }
+
+    pub(crate) fn top_apps(&self) -> impl Iterator<Item = &(String, Traffic)> {
+        self.apps
+            .iter()
+            .filter(|(name, traffic)| !traffic.is_zero() && !matches!(name.as_str(), OTHER | UNATTRIBUTED))
+    }
+
     fn text(&self, days: u8) -> String {
         if self.daily.is_empty() {
             return "No saved measurements in this period.\n".into();
@@ -636,6 +668,27 @@ mod tests {
     }
 
     #[test]
+    fn history_peak_excludes_idle_hours_and_leaders_exclude_aggregates() {
+        let now = at("2028-03-01", 120);
+        let mut history = History::load(&Folder::default(), 7, now);
+        history.record(&Reading::default(), now);
+        assert_eq!(history.summary(7, now).peak(), None);
+        let mut reading = sample();
+        reading.total.rx = 100;
+        reading.apps.push(Usage {
+            owner: Arc::new("Other apps".into()),
+            traffic: Traffic { rx: 30, tx: 0 },
+            ..Usage::default()
+        });
+        history.record(&reading, now);
+        history.record(&reading, at("2028-03-01", 180));
+        let summary = history.summary(7, now);
+        assert_eq!(summary.peak(), Some((now.date, 2, 105)));
+        assert_eq!(summary.apps.len(), 3);
+        assert_eq!(summary.top_apps().map(|row| &row.0).collect::<Vec<_>>(), ["Browser"]);
+    }
+
+    #[test]
     fn history_comparisons_require_adjacent_recorded_days() {
         let now = at("2028-03-01", 150);
         let yesterday = at("2028-02-29", 90);
@@ -672,7 +725,9 @@ mod tests {
         history.record(&sample(), at("2028-03-01", 1));
         assert_eq!(history.compare(None, 1, at("2028-03-01", 59)), None);
         assert_eq!(history.compare(None, 1, now).unwrap().map(Traffic::sum), [25, 25]);
+        assert_eq!(history.matched_hours(None, 1, now).unwrap().hours, 1);
         let later = at("2028-03-01", 180);
+        assert_eq!(history.matched_hours(None, 1, later).unwrap().hours, 2);
         assert_eq!(history.compare(Some("Browser"), 1, later).unwrap().map(Traffic::sum), [48, 48]);
         assert_eq!(history.summary(1, now).total.sum(), 75);
     }

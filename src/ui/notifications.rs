@@ -28,6 +28,7 @@ impl Mute {
 pub(super) struct Card {
     pub alert: Alert,
     first: i64,
+    pub(super) event: Option<u64>,
     count: usize,
 }
 
@@ -51,7 +52,7 @@ impl App {
             |name, duration| items.push(Item { name, command: Command::Mute(app.to_owned(), duration) });
         if self.settings.alerts.muted.get(app).is_some_and(|until| *until > (self.host.now)().number()) {
             add(texts.unmute, Mute::Off);
-        } else if self.settings.alerts.any() {
+        } else if self.settings.alerts.any() || self.settings.smart_alerts {
             add(texts.mute_hour, Mute::Hour);
             add(texts.mute_today, Mute::Today);
             add(texts.mute_indefinitely, Mute::Indefinite);
@@ -85,6 +86,13 @@ impl App {
         messages.truncate(messages.len() - alerts.len());
         let mut added = 0;
         for alert in alerts {
+            let text = notes::alert_text(
+                &alert,
+                self.language,
+                &Format { bits: self.settings.bits, ..self.language.texts().units },
+                self.settings.privacy,
+            );
+            let event = self.events.rows.iter().find(|e| e.at == now && e.message == text).map(|e| e.id);
             // Call alerts use a display name (e.g. FaceTime for avconferenced).
             let name = if matches!(alert.kind, Kind::Call(_)) {
                 self.live.calls.app().map_or(&alert.app, |app| &app.name)
@@ -95,6 +103,7 @@ impl App {
                 continue;
             }
             if let Some(card) = self.alerts.iter_mut().rev().find(|card| card.groups(time, &alert)) {
+                card.event = event;
                 card.alert = alert;
                 card.count += 1;
                 continue;
@@ -102,7 +111,7 @@ impl App {
             if self.alerts.len() == MOST_ALERTS {
                 self.alerts.remove(0);
             }
-            self.alerts.push(Card { alert, first: time, count: 1 });
+            self.alerts.push(Card { alert, first: time, count: 1, event });
             added += 1;
         }
         // Only new groups notify the OS. An open card shows the latest detail

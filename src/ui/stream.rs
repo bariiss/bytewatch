@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 const LIMIT: usize = 400;
 pub(super) const LINE: f32 = 46.;
+const TIMELINE: f32 = 32.;
+const ROUTE_LIMIT: usize = 16;
 
 #[derive(Clone, Copy)]
 pub(super) struct Layer {
@@ -41,6 +43,14 @@ pub(super) fn asn_path(hops: &[trace::Hop]) -> String {
         .join(" → ")
 }
 
+/// Compare replies at the same TTL only. Neither a timeout nor a different
+/// round-trip time is evidence that an address changed.
+pub(super) fn changed_reply(previous: &[trace::Hop], current: &trace::Hop) -> Option<IpAddr> {
+    let ip = current.address?;
+    let old = previous.iter().find(|h| h.number == current.number)?.address?;
+    (old.to_canonical() != ip.to_canonical()).then_some(old)
+}
+
 enum MapClick {
     Filter(Country),
     Pin((f32, f32)),
@@ -59,7 +69,10 @@ pub(super) enum Control {
     Pause,
     Cycle,
     Focus,
+    #[cfg(target_os = "macos")]
+    FullScreen,
     Step(bool),
+    Seek,
     Clear,
     Search,
     Erase,
@@ -69,9 +82,11 @@ pub(super) enum Control {
     Cancel,
 }
 
+#[derive(Clone)]
 pub(super) struct Entry {
     pub at: Moment,
     pub app: String,
+    via: Vec<String>,
     pub path: String,
     pub remote: Option<Remote>,
     pub destination: Destination,
@@ -145,6 +160,8 @@ pub(super) struct Stream {
     pub motion_ok: bool,
     limited_until: Option<i64>,
     pub trace: Option<Trace>,
+    routes: VecDeque<(IpAddr, Vec<trace::Hop>)>,
+    seeking: bool,
     pub expanded: Option<String>,
     pub inspected_app: String,
     pub fiber: bool,
@@ -188,7 +205,7 @@ impl Stream {
     pub fn area(&self, layout: Layout) -> Rect {
         let mut rect = plot(layout, self.picking);
         if self.focus && !self.picking && self.trace.is_none() {
-            rect.h = (layout.footer.y - rect.y - 44.).max(1.);
+            rect.h = (layout.footer.y - rect.y - self.controls_height()).max(1.);
         }
         rect
     }
@@ -197,17 +214,53 @@ impl Stream {
         self.country.is_some() || self.grouping != LogMode::Samples
     }
 
+    pub fn controls_height(&self) -> f32 {
+        44. + if self.minute.is_some() { TIMELINE } else { 0. }
+    }
+
+    pub fn timeline(layout: Layout) -> Rect {
+        Rect::new(80., layout.plot.bottom() + 44., layout.width - 100., TIMELINE - 4.)
+    }
+
+    pub fn minute_slots(&self) -> [bool; 60] {
+        let mut slots = [false; 60];
+        for e in &self.records {
+            slots[(e.at.seconds / 60 % 60) as usize] = true;
+        }
+        slots
+    }
+
+    fn seek(&mut self, layout: Layout, x: f32) {
+        let track = Self::timeline(layout);
+        let slot = ((x - track.x) * 60. / track.w).clamp(0., 59.) as u32;
+        self.seek_minute(slot);
+        self.seeking = true;
+    }
+
+    pub(super) fn seek_minute(&mut self, minute: u32) {
+        let Some(current) = self.minute.filter(|_| minute < 60) else { return };
+        self.playing = false;
+        self.frame = None;
+        self.show_minute(current / 3600 * 3600 + minute * 60);
+    }
+
+    fn show_minute(&mut self, seconds: u32) {
+        self.minute = Some(seconds);
+        self.last = self.records.iter().find(|e| e.at.seconds == seconds).map(|e| e.at);
+        self.scroll = 0.;
+        self.expanded = None;
+    }
+
     pub fn step_minute(&mut self, forward: bool) {
         let Some(current) = self.minute else { return };
         let times = self.records.iter().map(|e| e.at.seconds);
         let next =
             if forward { times.filter(|v| *v > current).min() } else { times.filter(|v| *v < current).max() };
-        self.minute = next.or_else(|| {
+        if let Some(seconds) = next.or_else(|| {
             if forward { self.records.back() } else { self.records.front() }.map(|e| e.at.seconds)
-        });
-        self.last = self.records.iter().find(|e| Some(e.at.seconds) == self.minute).map(|e| e.at);
-        self.scroll = 0.;
-        self.expanded = None;
+        }) {
+            self.show_minute(seconds);
+        }
     }
 
     pub fn animate(&mut self, now: Instant, allowed: bool) {
@@ -215,10 +268,14 @@ impl Stream {
         if self.playing && self.trace.is_none() && !self.confirm && !self.picking {
             let previous = *self.frame.get_or_insert(now);
             if now.saturating_duration_since(previous) >= Duration::from_secs(1) {
-                if self.records.front().map(|e| e.at.seconds) == self.minute {
-                    self.playing = false;
+                // Advance through real wall-clock minutes. Missing detail must
+                // not leave the preceding minute's flows on screen.
+                if let (Some(current), Some(newest)) = (self.minute, self.records.front())
+                    && current < newest.at.seconds
+                {
+                    self.show_minute(current + 60);
                 } else {
-                    self.step_minute(true);
+                    self.playing = false;
                 }
                 self.frame = Some(now);
             }
@@ -316,6 +373,23 @@ impl Stream {
         self.trace.as_ref().is_some_and(|t| t.state == trace::State::Ready)
     }
 
+    pub fn previous_hops(&self, target: IpAddr) -> Option<&[trace::Hop]> {
+        self.routes.iter().find(|(ip, _)| *ip == target.to_canonical()).map(|(_, hops)| hops.as_slice())
+    }
+
+    // Save only on retry or exit, so repeated paints of the same result
+    // never replace the comparison. Cancellations and silence are inconclusive.
+    fn remember_route(&mut self) {
+        if let Some(t) = &self.trace
+            && matches!(t.state, trace::State::Reached | trace::State::Incomplete)
+            && t.hops.iter().any(|h| h.address.is_some())
+        {
+            self.routes.retain(|(ip, _)| *ip != t.target);
+            self.routes.push_front((t.target, t.hops.clone()));
+            self.routes.truncate(ROUTE_LIMIT);
+        }
+    }
+
     pub fn map_unit(&self, layout: Layout, point: (f32, f32)) -> Option<(f32, f32)> {
         let map = self.zoom.bounds(layout);
         (layout.plot.contains(point) && map.contains(point))
@@ -329,17 +403,45 @@ impl Stream {
         })
     }
 
-    fn record(&mut self, now: Moment, reading: &Reading, seconds: f64) {
-        if self.paused || self.trace.is_some() || !seconds.is_finite() || seconds <= 0. {
-            return;
+    fn expire(&mut self, now: Moment) {
+        if self.last.is_some_and(|at| now.number() < at.number()) {
+            self.records.clear();
+            self.last = None;
+            self.limited_until = None;
         }
-        while self.records.back().is_some_and(|e| !(0..60).contains(&(now.number() - e.at.number()))) {
+        while self.records.back().is_some_and(|e| now.number() - e.at.number() >= 60) {
             self.records.pop_back();
         }
-        self.last = Some(now);
         if self.limited_until.is_some_and(|until| now.number() >= until || now.number() < until - 60) {
             self.limited_until = None;
         }
+        self.limited = self.limited_until.is_some();
+    }
+
+    fn seed(&mut self, buffer: &mut Self, now: Moment) {
+        buffer.expire(now);
+        self.records.extend(
+            buffer
+                .records
+                .iter()
+                .filter(|entry| match &self.scope {
+                    None => true,
+                    Some(Choice::Program(name)) => *name == entry.app,
+                    Some(Choice::Way(id)) => id.name == entry.app && id.via == entry.via,
+                })
+                .cloned(),
+        );
+        self.last = buffer.last;
+        self.limited_until = buffer.limited_until;
+        self.limited = buffer.limited;
+    }
+
+    fn record(&mut self, now: Moment, reading: &Reading, seconds: f64) {
+        self.expire(now);
+        if !seconds.is_finite() || seconds <= 0. {
+            return;
+        }
+        self.last = Some(now);
         let mut incoming = reading
             .apps
             .iter()
@@ -365,6 +467,7 @@ impl Stream {
             self.records.push_front(Entry {
                 at: now,
                 app: usage.owner.app.name.clone(),
+                via: usage.owner.app.via.clone(),
                 path: usage.owner.path.clone(),
                 remote: usage.remote,
                 route: usage.route,
@@ -479,6 +582,7 @@ impl App {
         self.navigation.cancel_click();
         if let Some(s) = &mut self.stream {
             s.drag = None;
+            s.seeking = false;
             s.confirm = false;
             s.editing = false;
             if let Some(trace) = &mut s.trace
@@ -490,8 +594,8 @@ impl App {
         }
     }
 
-    // Hiding the window stops the log and drops probes. Only presentation
-    // preferences survive, so reopening can never expose previous samples.
+    // Hiding the window drops this view's log and probes. The optional
+    // background log has its own lifetime and never contains trace data.
     pub(super) fn suspend_map(&mut self) {
         if let Some(s) = self.stream.take() {
             self.links.clear();
@@ -521,11 +625,20 @@ impl App {
     }
 
     pub(super) fn record_stream(&mut self, now: Moment, reading: &Reading, seconds: f64) {
-        if self.settings.privacy || self.is_remote() {
+        if self.settings.privacy || self.is_remote() || self.sharing {
             self.stream = None;
+            self.map_buffer = None;
+            return;
+        }
+        if self.settings.map_buffer {
+            self.map_buffer.get_or_insert_with(Stream::default).record(now, reading, seconds);
+        } else {
+            self.map_buffer = None;
         }
         if self.stream_visible()
             && let Some(stream) = &mut self.stream
+            && !stream.paused
+            && stream.trace.is_none()
         {
             stream.record(now, reading, seconds);
         }
@@ -545,6 +658,7 @@ impl App {
             .map(|(at, row)| Entry {
                 at,
                 app: row.app.unwrap_or_default(),
+                via: Vec::new(),
                 path: String::new(),
                 remote: row.remote,
                 route: row.route,
@@ -576,7 +690,7 @@ impl App {
             return Response::Nothing;
         }
         self.resume_map = None;
-        self.stream = Some(Stream {
+        let mut stream = Stream {
             scope: self.selected.clone(),
             direction: if self.country_map && self.can_switch_map() {
                 self.navigation.direction
@@ -584,7 +698,13 @@ impl App {
                 Direction::Both
             },
             ..Stream::default()
-        });
+        };
+        if self.settings.map_buffer
+            && let Some(buffer) = &mut self.map_buffer
+        {
+            stream.seed(buffer, (self.host.now)());
+        }
+        self.stream = Some(stream);
         self.menu = None;
         self.map_drag = None;
         self.navigation.cancel_click();
@@ -620,7 +740,12 @@ impl App {
                 let hit = self.links.iter().rev().find(|(r, _)| r.contains((x, y))).map(|(_, l)| l);
                 s.editing = false;
                 s.drag = None;
+                s.seeking = false;
                 match hit {
+                    Some(Link::StreamButton(Control::Seek)) => {
+                        s.seek(layout, x);
+                        self.links.clear();
+                    }
                     Some(Link::StreamButton(c)) => control = Some(c.clone()),
                     _ if s.inspecting() => control = Some(Control::Back),
                     _ if s.confirm => control = Some(Control::Cancel),
@@ -646,6 +771,11 @@ impl App {
             }
             Event::PointerMoved(x, y) => {
                 self.pointer = Some((x, y));
+                if s.seeking {
+                    s.seek(layout, x);
+                    self.links.clear();
+                    return Response::Redraw;
+                }
                 let to = point(x, y);
                 if let Some((last, _)) = &s.drag {
                     let delta = (to.0 - last.0, to.1 - last.1);
@@ -658,7 +788,9 @@ impl App {
             Event::PointerLeft => {
                 self.pointer = None;
                 s.drag = None;
+                s.seeking = false;
             }
+            Event::Release(_) if s.seeking => s.seeking = false,
             Event::Release(_) => match s.drag.take() {
                 Some((_, Some(MapClick::Filter(c)))) => {
                     s.filter_country((s.country != Some(c)).then_some(c));
@@ -708,7 +840,7 @@ impl App {
                     s.scroll = (s.scroll + by).max(0.);
                     if s.scroll > 0.
                         && s.rows(&s.filtered(self.language).0).len() as f32 * LINE
-                            > layout.footer.y - layout.plot.bottom() - 44.
+                            > layout.footer.y - layout.plot.bottom() - s.controls_height()
                     {
                         s.paused = true;
                         s.playing = false;
@@ -719,6 +851,11 @@ impl App {
                 return Response::Nothing;
             }
             Event::Key(Key::Space) if s.trace.is_none() && !s.editing => control = Some(Control::Pause),
+            Event::Key(key @ (Key::Left | Key::Right))
+                if s.minute.is_some() && s.trace.is_none() && !s.editing =>
+            {
+                control = Some(Control::Step((key == Key::Right) != rtl));
+            }
             Event::Key(Key::Find) if s.trace.is_none() => control = Some(Control::Search),
             Event::Key(Key::Backspace) if s.trace.is_none() => {
                 s.query.pop();
@@ -785,6 +922,7 @@ impl App {
                     self.links.clear();
                 }
                 Control::Probe => {
+                    s.remember_route();
                     if let Some(trace) = &mut s.trace {
                         s.saved_zoom.get_or_insert(s.zoom);
                         trace.start();
@@ -792,6 +930,7 @@ impl App {
                     }
                 }
                 Control::Back => {
+                    s.remember_route();
                     if let Some(t) = &s.trace
                         && t.state != trace::State::Ready
                     {
@@ -824,14 +963,17 @@ impl App {
                     s.scroll = 0.;
                     self.links.clear();
                 }
+                #[cfg(target_os = "macos")]
+                Control::FullScreen => return Response::FullScreen,
                 Control::Step(forward) => {
                     s.playing = false;
                     s.step_minute(forward);
                     self.links.clear();
                 }
-                Control::Pause if s.archive.is_some() => {
+                Control::Pause if s.minute.is_some() => {
                     s.playing = !s.playing;
-                    if s.playing && s.records.front().map(|e| e.at.seconds) == s.minute {
+                    if s.playing && s.records.front().map(|e| e.at.seconds) <= s.minute {
+                        // Restart even after dragging past the final recorded minute.
                         s.step_minute(true);
                     }
                     s.frame = None;
@@ -843,7 +985,9 @@ impl App {
                     }
                 }
                 Control::Clear => {
+                    self.map_buffer = None;
                     s.records.clear();
+                    s.routes.clear();
                     s.expanded = None;
                     s.country = None;
                     s.scroll = 0.;
@@ -897,3 +1041,6 @@ impl App {
         Response::Redraw
     }
 }
+
+#[cfg(test)]
+mod tests;

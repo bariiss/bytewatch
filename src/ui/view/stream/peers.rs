@@ -1,5 +1,5 @@
 //! Country drill-down. Sample totals always use the same filters as the map.
-use super::{Align, Control, Frame, Link, LogRow, Rect, bold, geo, stream, trace};
+use super::{Align, Control, Frame, Link, LogRow, Rect, bold, geo, route_name, stream, trace};
 use crate::ui::outages::clock;
 
 fn network(ip: std::net::IpAddr, unknown: &str) -> String {
@@ -54,7 +54,8 @@ impl Frame<'_> {
                 let detail =
                     self.canvas.elide(&format!("{data}  ·  {}", p.services()), 11.5, right - x - 102.);
                 self.label(&detail, (x, y + 8.), 11.5, theme.muted, Align::Left);
-                self.label(&p.ip.to_string(), (x, y - 8.), bold(12.5), theme.text, Align::Left);
+                let ip = self.canvas.elide(&p.ip.to_string(), bold(12.5), right - x - 102.);
+                self.label(&ip, (x, y - 8.), bold(12.5), theme.text, Align::Left);
                 let button = trace::allowed(p.ip).then(|| Control::Inspect(p.latest.app.clone(), p.ip));
                 (p.traffic, button, if self.canvas.mirror { "‹" } else { "›" })
             }
@@ -69,24 +70,49 @@ impl Frame<'_> {
         control
     }
 
-    pub(super) fn peer_card(&mut self, p: &stream::Peer<'_>) {
+    pub(super) fn peer_panel(&self) -> Option<Rect> {
+        let w = (self.layout.width - 580.).min(420.);
+        if w < 360. {
+            return None;
+        }
+        let top = self.layout.title_bar().bottom();
+        let h = self.layout.footer.y - top;
+        let lines = self.canvas.wrap(self.texts.trace_help, 12., w - 40.);
+        (h >= 310. + lines.len() as f32 * 17.).then(|| Rect::new(self.layout.width - w - 12., top, w, h))
+    }
+
+    pub(super) fn peer_card(&mut self, p: &stream::Peer<'_>, panel: Option<Rect>) {
         let (t, theme, width, height) =
             (self.texts, self.theme, self.layout.width, self.layout.footer.bottom());
-        self.links.clear();
-        self.canvas.rect(Rect::new(0., 0., width, height), theme.surface, 0.74);
-        let w = (width - 32.).min(506.);
+        if panel.is_some() {
+            // Keep the list useful for comparing peers while the map is frozen.
+            self.links.retain(|(_, link)| matches!(link, Link::StreamButton(Control::Inspect(..))));
+        } else {
+            self.links.clear();
+            self.canvas.rect(Rect::new(0., 0., width, height), theme.surface, 0.74);
+        }
+        let w = panel.map_or((width - 32.).min(506.), |r| r.w);
         let lines = self.canvas.wrap(t.trace_help, 12., w - 40.);
-        let h = 286. + lines.len() as f32 * 17.;
-        let card = Rect::new((width - w) / 2., (height - h) / 2., w, h);
+        let h = 310. + lines.len() as f32 * 17.;
+        let card = panel.unwrap_or_else(|| Rect::new((width - w) / 2., (height - h) / 2., w, h));
         self.card(card, 18.);
         let (x, y, right) = (card.x + 20., card.y + 24., card.right() - 20.);
         let name = self.canvas.elide(self.app_name(&p.latest.app), bold(15.), w - 80.);
         self.app_icon(Rect::new(x, y - 10., 22., 22.), &p.latest.app, &p.latest.path);
         self.label(&name, (x + 30., y), bold(15.), theme.text, Align::Left);
-        self.label(&p.ip.to_string(), (x, y + 29.), bold(15.), theme.text, Align::Left);
-        let country = geo::place(p.ip).country.map_or(t.unknown_value, |c| c.name(self.language));
-        let detail =
-            self.canvas.elide(&format!("{country}  ·  {}", network(p.ip, t.unknown_value)), 12., w - 40.);
+        let ip = p.ip.to_string();
+        let size = if self.canvas.text_width(&ip, bold(15.)) > w - 40. { 12. } else { 15. };
+        self.label(&ip, (x, y + 29.), bold(size), theme.text, Align::Left);
+        let place = geo::place(p.ip);
+        let detail = [
+            place.country.map(|c| c.name(self.language).to_owned()),
+            place.network.map(|n| format!("AS{} · {}", n.number, n.name)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("  ·  ");
+        let detail = self.canvas.elide(&detail, 12., w - 40.);
         self.label(&detail, (x, y + 50.), 12., theme.muted, Align::Left);
         let col = (w - 40.) / 3.;
         self.canvas.rounded_rect(Rect::new(x, y + 68., w - 40., 57.), 10., theme.raised, 1.);
@@ -107,6 +133,7 @@ impl Frame<'_> {
             (t.ports, p.services()),
             (t.first_seen, clock(p.first.seconds.into())),
             (t.last_seen, clock(p.latest.at.seconds.into())),
+            (t.last_route, p.latest.route.map_or(t.unknown_value, |route| route_name(route, t)).to_owned()),
         ]
         .into_iter()
         .enumerate()
@@ -117,8 +144,9 @@ impl Frame<'_> {
             let value = self.canvas.elide(&value, 12., (w - 40.) * 0.58);
             self.label(&value, (right, at), 12., theme.text, Align::Right);
         }
+        let help = card.bottom() - 71. - (lines.len().saturating_sub(1)) as f32 * 17.;
         for (i, line) in lines.iter().enumerate() {
-            self.label(line, (x, y + 215. + i as f32 * 17.), 12., theme.muted, Align::Left);
+            self.label(line, (x, help + i as f32 * 17.), 12., theme.muted, Align::Left);
         }
         let half = (w - 50.) / 2.;
         self.chip(

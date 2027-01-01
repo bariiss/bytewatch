@@ -67,6 +67,9 @@ pub struct Status<'a> {
     /// A chart with no samples still takes the same space.
     pub samples: Option<&'a [(f64, crate::model::Sample)]>,
     pub rate: Option<Rate>,
+    pub latency: Option<&'a str>,
+    pub bars: Option<u8>,
+    pub vpn: Option<bool>,
     /// Used part of the data limit, when it is worth a warning.
     pub warning: Option<&'a str>,
 }
@@ -88,9 +91,30 @@ pub fn status(canvas: &mut Canvas, status: Status<'_>, format: &Format, scale: f
     };
     let extra = status.warning.map_or_default(|text| canvas.text_width(text, 11.0) + 8.0);
     let chart = if status.samples.is_some() { 29. } else { 0. };
-    let width = (main + chart + extra).ceil();
+    let delay = if status.latency.is_some() { canvas.text_width("8888 ms", 10.) + 7. } else { 0. };
+    let quality = if status.bars.is_some() { 17. } else { 0. };
+    let vpn = if status.vpn.is_some() { canvas.text_width("VPN", 9.) + 8. } else { 0. };
+    let width = (main + chart + delay + quality + vpn + extra).ceil();
     let size = ((width * scale) as usize, (HEIGHT * scale) as usize);
     canvas.cutout(size, scale, |canvas| {
+        if let Some(text) = status.latency {
+            canvas.text(text, (main + chart + delay - 1., HEIGHT / 2.), 10., BLACK, Align::Right);
+        }
+        if let Some(bars) = status.bars {
+            let x = main + chart + delay + 4.;
+            for i in 0..3 {
+                let h = 4. + f32::from(i) * 4.;
+                canvas.rect(
+                    Rect::new(x + f32::from(i) * 4., 17. - h, 3., h),
+                    BLACK,
+                    if i < bars { 1. } else { 0.25 },
+                );
+            }
+        }
+        if let Some(active) = status.vpn {
+            let right = main + chart + delay + quality + vpn - 1.;
+            canvas.text(if active { "VPN" } else { "–" }, (right, HEIGHT / 2.), 9., BLACK, Align::Right);
+        }
         if let Some(text) = status.warning {
             canvas.text(text, (width - 1.0, HEIGHT / 2.0), 11.0, BLACK, Align::Right);
         }
@@ -134,6 +158,30 @@ mod tests {
     use crate::units::PLAIN;
 
     #[test]
+    fn menu_metrics_do_not_move_the_menu_when_values_change() {
+        let mut canvas = Canvas::new(Font::system().unwrap(), None);
+        let mut draw = |latency, bars, vpn| {
+            status(
+                &mut canvas,
+                Status {
+                    rate: None,
+                    samples: None,
+                    warning: None,
+                    latency: Some(latency),
+                    bars: Some(bars),
+                    vpn: Some(vpn),
+                },
+                &PLAIN,
+                2.,
+            )
+        };
+        let unknown = draw("– ms", 0, false);
+        let active = draw("9999 ms", 3, true);
+        assert_eq!(unknown.width, active.width);
+        assert_ne!(unknown.pixels, active.pixels);
+    }
+
+    #[test]
     fn images_have_transparent_corners() {
         let mut canvas = Canvas::new(Font::system().expect("a system font"), None);
         for size in [16, 32, 64, 256] {
@@ -143,8 +191,12 @@ mod tests {
             assert!(middle[3] == 255 && middle[0] < 0x60, "{size}: {middle:?}");
         }
         let mut width = |rate, warning, chart: bool| {
-            let status =
-                status(&mut canvas, Status { rate, warning, samples: chart.then_some(&[]) }, &PLAIN, 2.0);
+            let status = status(
+                &mut canvas,
+                Status { rate, warning, samples: chart.then_some(&[]), latency: None, bars: None, vpn: None },
+                &PLAIN,
+                2.0,
+            );
             assert_eq!(status.height, 44);
             assert!(status.pixels.iter().all(|p| p[..3] == [0; 3]));
             assert!(status.pixels.iter().any(|p| p[3] > 0) && status.pixels[0][3] == 0);

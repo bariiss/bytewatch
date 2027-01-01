@@ -285,6 +285,9 @@ pub fn run(mut state: App, hidden: bool) -> Result<(), String> {
         send!(window, c"setFrameAutosaveName:", string(full_place(is_remote)) => Id; i8);
         send!(window, c"makeFirstResponder:", view => Id; i8);
         send!(ns_app, c"setDelegate:", view => Id; ());
+        if !is_remote {
+            notifications::listen(view);
+        }
         let (status_button, status_menu) =
             if is_remote { (null_mut(), null_mut()) } else { status_item(view) };
         let hidden = if hidden && status_button.is_null() {
@@ -327,8 +330,18 @@ pub fn run(mut state: App, hidden: bool) -> Result<(), String> {
         send!(activity, c"retain"; Id);
 
         source.spawn(|update| {
-            let messages = app().as_mut().map(|app| app.update(update));
-            messages.iter().flatten().for_each(|message| notifications::show(message));
+            let messages = app().as_mut().map(|app| {
+                app.update(update)
+                    .into_iter()
+                    .map(|message| {
+                        let id = app.notification_event(&message);
+                        (message, id)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for (message, id) in messages.iter().flatten() {
+                notifications::show(message, *id);
+            }
             dispatch_async_f(&raw const _dispatch_main_q, null_mut(), redraw_on_main);
         });
         send!(ns_app, c"run"; ());
@@ -682,6 +695,11 @@ fn view_class() -> Id {
         add(c"acceptsFirstResponder", yes, c"c@:");
         add(c"acceptsFirstMouse:", yes, c"c@:@");
         add(c"applicationShouldHandleReopen:hasVisibleWindows:", reopen as *const c_void, c"c@:@c");
+        add(
+            c"userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:",
+            notifications::clicked as *const c_void,
+            c"v@:@@@?",
+        );
         add(c"hideAtEdge:", compact::edge::hide as *const c_void, c"v@:@");
         add(c"finishCompactMove:", compact::after_move as *const c_void, c"v@:@");
         add(c"applicationDidChangeScreenParameters:", compact::displays_changed as *const c_void, c"v@:@");
@@ -970,6 +988,12 @@ fn dispatch(view: Id, event: Event) {
     let response = app().as_mut().map_or(Response::Nothing, |app| app.handle(event));
     match response {
         Response::Nothing => {}
+        Response::FullScreen => {
+            if let Some(objects) = OBJECTS.get() {
+                // SAFETY: the main thread owns this live NSWindow.
+                unsafe { send!(objects.window, c"toggleFullScreen:", null_mut() => Id; ()) };
+            }
+        }
         Response::MoveWindow => {
             redraw(view);
             move_window();
@@ -1090,7 +1114,7 @@ extern "C" fn mouse_down(view: Id, selector: Sel, event: Id) {
     }
     let (x, y) = position(view, event);
     dispatch(view, Event::Press(x, y));
-    let resizing = app().as_ref().is_some_and(App::resizing_small);
+    let resizing = app().as_ref().is_some_and(|a| a.resizing_small() || a.reordering_small());
     if !resizing && let Some(objects) = OBJECTS.get() {
         compact::collapse(objects.window);
     }

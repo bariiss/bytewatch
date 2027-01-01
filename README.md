@@ -168,6 +168,10 @@ Open **Settings → Timeline** for the latest 200 alerts and changes in
 measurement status in this window, including dismissed notifications.
 Filter by day or type, or click a dot on the live traffic chart to see
 what happened there. App links require a live app in the current session.
+With detailed recording enabled, use **Time Travel** on an event to open
+its minute and app when known. Replay pauses there, including in gaps.
+Back restores the timeline. In-app alerts and macOS notifications can
+also open the recorded minute. Stale notifications open the timeline.
 The log stays in memory by default. Under **Timeline** you can save up to
 200 new local events between sessions. These messages may include app names.
 Clearing the log also dismisses pending alerts and resets outage totals.
@@ -183,8 +187,11 @@ upload, save a new file or copy CSV and JSON to the clipboard. Comparisons
 cover the same hours in each period and appear when
 there is enough recorded history. See [storage and export](docs/history.md).
 
-The summary shows up to three leading apps for today and the last seven
-days when the selected period covers multiple days. Comparisons use
+Daily and weekly cards show up to three leading apps, busiest hour,
+coverage and observed downtime. With Time Travel on, refresh to include
+recorded countries, networks, routes and distinct minutes with VPN traffic.
+This cannot measure how long a tunnel stayed connected. Background
+estimates cover the current session. Comparisons use
 matching recorded hours. The current partial hour is excluded from comparisons.
 
 ### Traffic insights
@@ -199,11 +206,12 @@ coverage, not unique bytes on the wire. Hover over the speeds for a shortcut
 to the ratios. Opening live connections from a chart selection marks the
 scope as **Live · Session total**.
 
-After ten continuous minutes the report compares uploaded bytes in the
-last five minutes with the previous five. The Apps footer calls out an
-increase of at least 2× when the last window reached 5 MB and the previous
-one reached 100 KB. The leading app's percentage is its share of current
-app uploads. It does not establish the cause of the increase.
+Physical interface totals, app totals and the VPN-tagged subset of app
+traffic overlap. After ten continuous minutes the Apps footer flags uploads
+of at least 5 MB in the last five minutes and at least twice the previous
+five. Below a 100 KB baseline it shows the increase in bytes. The named
+app had the largest positive change. The bars show current shares.
+Neither establishes causation.
 
 Open an app first to see its leading countries and networks by retained
 bytes and recent ASNs with their earliest retained observations. The
@@ -242,14 +250,16 @@ Reducing retention, clearing records and turning recording off require
 confirmation. Turning it off deletes its files. Clearing leaves recording on.
 
 **Replay** opens a map of the selected local hour and app from Time Travel.
-Each step represents one recorded minute with endpoint detail. Missing
-minutes are skipped. Pause or step with the arrows. Done restores the
-report. Summaries without connection detail are excluded and partial
+Drag the minute bar to inspect all 60 slots. Playback shows gaps between
+recorded minutes. Arrows skip to a minute with details. Done restores
+the report. Summaries without connection detail are excluded and partial
 coverage is marked. Replay never enables recording or runs a trace.
 
-### Network health
+### Network Doctor
 
-Open **Settings → Network health** or use the commands menu. An estimated
+Open **Settings → Network Doctor** or use the commands menu. See the
+current diagnosis, measured paths, last speed test and observed uptime
+together. Open Quality, My IP or Timeline for details. An estimated
 score requires at least three signals from the last minute, including
 external TCP latency. The measured count appears next to the score and
 in copied reports. Wi-Fi counts only for Wi-Fi traffic. A gateway that
@@ -455,14 +465,18 @@ Bytewatch remembers the height and selection.
 
 **Pin selected apps in Busiest** keeps your selection first, then fills
 the remaining rows with active apps. Hover over a row for both rates and its
-session total. **Show speeds only** reduces the window to 290 × 38 points
+session totals by direction. In Selected or the pinned part of Busiest,
+drag a dotted handle onto another selected row to reorder it. Esc cancels.
+**Show speeds only** reduces the window to 290 × 38 points
 at normal text size. The gear still opens the full picker. The optional
 gateway indicator uses the last manual connection test and its time.
 
 On macOS, choose 50, 60, 70, 85 or 100 percent opacity and optionally snap,
 expand on hover or auto-hide at a screen edge. Point at the remaining handle
 to reveal the window. Positions are remembered per display.
-Menu bar speeds and the chart can be switched on and off independently.
+Menu bar speeds, chart, TCP latency, quality bars and VPN traffic can be
+switched independently on macOS. A dash in the VPN position means no VPN
+traffic was observed. The menu keeps app rows in place while open.
 
 ### Search
 
@@ -562,13 +576,18 @@ Select a country on the map, then an app. Use the back button or Esc to return
 one level at a time, including the map’s zoom and traffic direction.
 
 Open **Traffic map** from the map or the commands menu. A new log starts
-when you open it. Each row is a sample of transferred bytes, with a time,
+when you open it by default. Enable **Keep the last minute in memory**
+under Traffic insights to include up to 400 recent samples while the map
+is closed. This optional buffer holds IPs and app names in memory only.
+Clear, privacy mode and screen sharing discard it. On macOS the fullscreen
+button toggles native fullscreen. Each row shows transferred bytes, a time,
 app, interface type and peer where available. Search the log, click a country
 to filter, or press Space to pause. Scrolling down freezes the list.
 The live view keeps up to 400 rows from the last 60 seconds in memory.
 A plus sign indicates limited coverage. Pausing or inspecting a peer freezes
-that snapshot. Hiding the window discards the log. Reopening the window
-restores the map with a fresh log. **Done** closes the map. Privacy mode, screen sharing
+that snapshot. Hiding the window discards the visible log. Reopening
+restores the map with the optional buffer or an empty log.
+**Done** closes the map. Privacy mode, screen sharing
 and remote windows disable the log.
 
 The footer shows the time range of retained, matching samples. Switch
@@ -586,7 +605,10 @@ same address. The totals cover only the current filters and retained log.
 Clear the country filter to return to individual samples.
 
 Select a public IP to review its network, ports, first and last sample times
-and byte counts in a card. This uses local data. Choose **Trace route** to
+and byte counts in a card. On wide windows it opens beside the map so you
+can switch peers without closing it. This uses local data. Repeating a trace
+compares responding hops and ASNs for the same IP. The map remembers up
+to 16 targets until cleared or closed. Choose **Trace route** to
 send up to 24 ICMP echo requests, one per hop
 limit, with a 900 ms reply timeout each. Cancel or leave the page to stop
 after the current request. Bytewatch uses datagram sockets on macOS and Linux
@@ -731,6 +753,13 @@ What was used while Bytewatch was closed does not count then, because nobody kno
 which network that was.
 
 ### Alerts
+
+**Traffic spikes and outages** is off by default. It reports an upload
+spike with an identifiable leading increase, with a ten-minute cooldown.
+On macOS it also reports 100 MB of estimated background uploads by an app.
+With outage monitoring enabled, three possible outages within an hour or
+observed direct traffic after leaving a VPN route can trigger an alert.
+These use existing measurements and never start extra probes.
 
 Right-click an app and choose **Transfer alert** to watch downloads, uploads
 or both over a rolling window of 1–60 minutes. For example, set uploads to

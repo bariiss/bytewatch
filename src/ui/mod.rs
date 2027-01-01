@@ -12,6 +12,7 @@ mod insights;
 mod layout;
 mod map_zoom;
 mod navigation;
+mod smart;
 use navigation::Step;
 mod menu;
 mod network_watch;
@@ -221,6 +222,8 @@ pub enum Response {
     ResizeSmall,
     /// The user pressed the notice button (see `Notice::action`).
     RequestAccess,
+    #[cfg(target_os = "macos")]
+    FullScreen,
     /// The user wants to see `WEBSITE`.
     OpenWebsite,
     /// The user wants to see `DOWNLOAD`.
@@ -429,6 +432,7 @@ pub struct App {
     outages: outages::Monitor,
     health: health::Health,
     insights: insights::Insights,
+    smart: smart::Watch,
     network: IpCheck<Network>,
     diagnostics: IpCheck<Diagnostics>,
     speeds: speed::Results,
@@ -456,6 +460,7 @@ pub struct App {
     // Manual map coordinates are local to this session and never saved.
     map_pin: Option<(f32, f32)>,
     stream: Option<stream::Stream>,
+    map_buffer: Option<stream::Stream>,
     resume_map: Option<(map_zoom::Zoom, map_zoom::Direction)>,
     map_zoom: map_zoom::Zoom,
     navigation: map_zoom::Navigation,
@@ -585,6 +590,7 @@ impl App {
             outages,
             health: health::Health::default(),
             insights: insights::Insights::default(),
+            smart: smart::Watch::default(),
             network: IpCheck::Idle,
             diagnostics: IpCheck::Idle,
             speeds: speed::Results::default(),
@@ -605,6 +611,7 @@ impl App {
             paths: false,
             map_pin: None,
             stream: None,
+            map_buffer: None,
             resume_map: None,
             map_zoom: map_zoom::Zoom::default(),
             navigation: map_zoom::Navigation::default(),
@@ -693,11 +700,11 @@ impl App {
             self.events.forget_samples();
             self.remember_network(now, self.texts().reconnected);
         }
+        self.record_travel(&update.reading, now);
         if !self.is_remote() && self.settings.history_days > 0 {
             self.history.record(&update.reading, now);
             self.refresh_history(now);
         }
-        self.record_travel(&update.reading, now);
         self.record_stream(now, &update.reading, update.seconds);
         let sample = self.live.measured + update.seconds.max(0.001);
         self.network_transitions(now, sample, &update.reading);
@@ -727,10 +734,22 @@ impl App {
         let analyze = !self.is_remote() && !self.settings.privacy && !self.sharing;
         if analyze {
             self.insights.record(&update.reading);
+            if self.settings.smart_alerts {
+                self.smart.observe(now, &update.reading, self.insights.foreground);
+            }
         }
         self.live.apply_at(update.reading, update.seconds, Some(now));
         if analyze {
             self.update_spike();
+            if self.settings.smart_alerts {
+                let first = alerts.len();
+                self.smart_messages(now, &mut alerts);
+                messages.extend(
+                    alerts[first..]
+                        .iter()
+                        .map(|alert| notes::alert_text(alert, self.language, &self.units(), false)),
+                );
+            }
         }
         self.refresh_inspector();
         self.follow_profile();
@@ -847,7 +866,7 @@ impl App {
 
     /// Whether anything can happen that the user wants to be told about.
     pub fn wants_notifications(&self) -> bool {
-        self.settings.limit.is_some() || self.settings.alerts.any()
+        self.settings.limit.is_some() || self.settings.alerts.any() || self.settings.smart_alerts
     }
 
     /// Whether an icon leads to the program while it has no window. On some systems
@@ -1006,6 +1025,21 @@ impl App {
     }
 
     fn apply_settings(&mut self) {
+        if !self.settings.map_buffer || self.settings.privacy || self.is_remote() || self.sharing {
+            self.map_buffer = None;
+        }
+        if !self.settings.smart_alerts || self.settings.privacy || self.is_remote() || self.sharing {
+            self.smart = smart::Watch::default();
+            self.alerts.retain(|card| {
+                !matches!(
+                    card.alert.kind,
+                    Kind::UploadSpike(_)
+                        | Kind::BackgroundUpload(_)
+                        | Kind::RepeatedOutages(_)
+                        | Kind::VpnChange(_)
+                )
+            });
+        }
         self.press = None;
         self.cancel_transition();
         if self.settings.privacy || self.is_remote() {
@@ -1124,6 +1158,7 @@ impl App {
 
     pub(crate) fn window_hidden(&mut self) {
         self.press = None;
+        self.small_list = small::List::default();
         self.cancel_transition();
     }
 
@@ -1137,6 +1172,10 @@ impl App {
         if event == Event::Key(Key::ScreenSharing) {
             self.cancel_transition();
             self.sharing = !self.sharing;
+            self.smart = smart::Watch::default();
+            self.small_list = small::List::default();
+            self.map_buffer = None;
+            self.insights = insights::Insights::default();
             self.map_pin = None;
             self.stream = None;
             self.resume_map = None;
@@ -1656,6 +1695,9 @@ impl App {
 
     /// Both small views share the grip. Handle it before dispatching list clicks.
     fn handle_small(&mut self, event: Event) -> Response {
+        if let Some(response) = self.small_reorder_input(event) {
+            return response;
+        }
         // A click queued over the rates-only gear must not confirm the
         // picker before the expanded window has actually been painted.
         if self.settings.small_rates_only
@@ -1816,6 +1858,15 @@ impl App {
             }
             Link::CloseAlert => {
                 self.alerts.pop();
+            }
+            Link::Alert
+                if self.alerts.last().is_some_and(|card| {
+                    (self.settings.travel_days > 0 && card.event.is_some())
+                        || matches!(card.alert.kind, Kind::RepeatedOutages(_) | Kind::VpnChange(_))
+                }) =>
+            {
+                let id = self.alerts.pop().and_then(|card| card.event);
+                return self.open_notification(id);
             }
             Link::Alert
                 if matches!(
@@ -2432,6 +2483,20 @@ impl App {
         let settings = &mut self.settings;
         match action {
             Action::Jump(_) => unreachable!(),
+            Action::OpenQuality => {
+                if self.page.as_ref().and_then(|p| p.report) != Some(Action::Health) {
+                    return Response::Nothing;
+                }
+                self.page = None;
+                self.stream = None;
+                self.resume_map = None;
+                self.leave_range();
+                self.frozen = None;
+                self.show(View::Quality);
+                self.select(None);
+                self.links.clear();
+                return Response::Redraw;
+            }
             Action::Fleet
             | Action::FleetConnect
             | Action::FleetSave
@@ -2621,6 +2686,7 @@ impl App {
                     self.travel.save();
                 }
                 settings.privacy = on;
+                self.map_buffer = None;
                 self.insights = insights::Insights::default();
                 self.health = health::Health::default();
                 self.network_watch = network_watch::Watch::default();
@@ -2639,6 +2705,7 @@ impl App {
                     return Response::Nothing;
                 }
                 settings.monitor_outages = on;
+                self.smart = smart::Watch::default();
             }
             Action::KeepEvents(on) => {
                 settings.keep_events = on && self.host.remote.is_none();
@@ -2646,10 +2713,11 @@ impl App {
                     open.timeline = timeline::Filter::default();
                 }
             }
-            Action::EventType(_) | Action::EventPeriod(_) | Action::EventApp(_) => {
+            Action::EventType(_) | Action::EventPeriod(_) | Action::EventApp(_) | Action::EventMinute(_) => {
                 return self.timeline_action(action);
             }
             Action::ClearEvents => {
+                self.smart = smart::Watch::default();
                 self.outages.clear();
                 self.events.clear();
                 self.alerts.clear();
@@ -2662,6 +2730,7 @@ impl App {
             Action::HistoryDays(days) => settings.history_days = days,
             Action::ReportDays(_)
             | Action::HistoryHour(..)
+            | Action::HistoryRefresh
             | Action::HistoryBack
             | Action::HistoryAll
             | Action::HistoryApp(_)
@@ -2707,6 +2776,8 @@ impl App {
                 self.leave_range();
                 self.restore_connections();
                 self.insights = insights::Insights::default();
+                self.map_buffer = None;
+                self.smart = smart::Watch::default();
                 self.live.reset();
                 self.health = health::Health::default();
                 self.events.forget_samples();
@@ -2760,6 +2831,17 @@ impl App {
             Action::PanelToday(on) => settings.panel_today = on,
             Action::PanelPins(on) => settings.panel_pins = on,
             Action::FlowMotion(on) => settings.flow_motion = on,
+            Action::MenuLatency(on) => settings.menu_latency = on,
+            Action::MenuQuality(on) => settings.menu_quality = on,
+            Action::MenuVpn(on) => settings.menu_vpn = on,
+            Action::SmartAlerts(on) => settings.smart_alerts = on,
+            Action::MapBuffer(on) => {
+                if self.host.remote.is_some() || self.sharing || (on && settings.privacy) {
+                    return Response::Nothing;
+                }
+                settings.map_buffer = on;
+                self.map_buffer = None;
+            }
             Action::PanelApps(on) => settings.panel_apps = on,
             Action::PanelIp(on) => settings.panel_ip = on,
             Action::NetworkProfile(id, profile) => return self.assign_profile(id, profile),
@@ -2922,9 +3004,32 @@ impl App {
         // The letters are too small for other scripts.
         let units = Format { bits: self.settings.bits, ..crate::units::PLAIN };
         let samples = self.settings.menu_bar_chart.then(|| self.live.overall.minute_bars(24));
+        let allow = !self.settings.privacy && !self.sharing && !self.is_remote();
+        let series = &self.live.overall;
+        let latency = self.settings.menu_latency.then(|| {
+            series
+                .recent(0., 1)
+                .first()
+                .and_then(|(_, s)| s.latency)
+                .map_or_else(|| "– ms".to_owned(), |s| format!("{:.0} ms", (s * 1000.).clamp(0., 9999.)))
+        });
+        let bars = self.settings.menu_quality.then(|| match series.quality.rating() {
+            Some(crate::model::Rating::Good) => 3,
+            Some(crate::model::Rating::Fair) => 2,
+            Some(crate::model::Rating::Poor) => 1,
+            None => 0,
+        });
+        let vpn = (self.settings.menu_vpn && allow).then(|| self.live.uses_vpn());
         icon::status(
             &mut self.status_canvas,
-            Status { rate, warning: warning.as_deref(), samples: samples.as_deref() },
+            Status {
+                rate,
+                warning: warning.as_deref(),
+                samples: samples.as_deref(),
+                latency: latency.as_deref(),
+                bars,
+                vpn,
+            },
             &units,
             scale,
         )
@@ -3048,7 +3153,12 @@ impl App {
             if let Some(trace) = &mut stream.trace {
                 trace.poll();
             }
-            frame.stream_screen(stream, layer, self.ip.iter().any(|v| matches!(v, IpCheck::Waiting(_))));
+            frame.stream_screen(
+                stream,
+                layer,
+                self.ip.iter().any(|v| matches!(v, IpCheck::Waiting(_))),
+                self.full_screen,
+            );
             self.links = frame.links;
             return;
         }

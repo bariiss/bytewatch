@@ -23,6 +23,12 @@ pub fn alert_text(alert: &Alert, language: Language, units: &Format, privacy: bo
     let detail = |text: &str| if privacy { texts.privacy_hidden.to_owned() } else { text.to_owned() };
     match &alert.kind {
         Kind::NewApp => fill(texts.new_app, &[app]),
+        Kind::UploadSpike(label) => detail(label),
+        Kind::BackgroundUpload(sent) => {
+            detail(&format!("{app} · {} ≈ ↑ {}", texts.in_background, amount(*sent)))
+        }
+        Kind::RepeatedOutages(count) => format!("{} · {count}", texts.hour_outages),
+        Kind::VpnChange(count) => detail(&format!("{} · {} {count}", texts.outage_vpn_off, texts.apps)),
         Kind::UnusualUpload { sent, usual } => {
             fill(texts.unusual_upload, &[app, &amount(*sent), &amount(*usual)])
         }

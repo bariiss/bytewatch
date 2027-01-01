@@ -68,7 +68,36 @@ struct Bucket {
     limited: bool,
 }
 
+/// Strip app names, ports and quality before passing a single hour to History.
+/// Compacted minutes still count towards total bytes and missing coverage.
+pub(in crate::ui) struct OverviewHour {
+    pub date: Date,
+    pub limited: bool,
+    pub vpn_minutes: u32,
+    pub rows: Vec<(Option<std::net::IpAddr>, Option<Route>, Traffic)>,
+}
+
 impl Bucket {
+    fn overview(&self, date: Date) -> OverviewHour {
+        let mut rows = Vec::with_capacity(self.rows.len() + self.summaries.len());
+        let mut vpn = 0_u64;
+        for ((minute, (_, peer, route)), amount) in &self.rows {
+            if *route == Some(Route::Vpn) && *minute < 60 && !amount.traffic.is_zero() {
+                vpn |= 1_u64 << *minute;
+            }
+            rows.push((peer.map(|r| r.address), *route, amount.traffic));
+        }
+        for &traffic in self.summaries.values() {
+            rows.push((None, None, traffic));
+        }
+        OverviewHour {
+            date,
+            vpn_minutes: vpn.count_ones(),
+            limited: self.limited || !self.summaries.is_empty(),
+            rows,
+        }
+    }
+
     fn summarize(&mut self, minute: u32, app: String, traffic: Traffic) {
         let mut key = (minute, Some(app));
         if self.summaries.len() >= SUMMARY_LIMIT && !self.summaries.contains_key(&key) {
@@ -239,6 +268,26 @@ pub(in crate::ui) struct Store {
 }
 
 impl Store {
+    /// Copy only the active hour on the UI thread. The caller consumes this
+    /// iterator off-thread, with at most one saved hour in memory at a time.
+    pub(in crate::ui) fn overview_hours(
+        &self,
+        from: i64,
+        through: i64,
+    ) -> impl Iterator<Item = Option<OverviewHour>> + use<> {
+        let hours: Vec<_> =
+            self.hours.iter().copied().filter(|&h| (from..=through).contains(&start(h))).collect();
+        let folder = self.folder.clone();
+        let current = self.current;
+        let mut active = current.filter(|h| hours.contains(h)).map(|h| self.active.overview(h.0));
+        hours.into_iter().map(move |hour| {
+            if current == Some(hour) {
+                return active.take();
+            }
+            Some(Bucket::read(folder.0.as_ref()?, hour).ok()?.overview(hour.0))
+        })
+    }
+
     pub(super) fn days_enabled(&self) -> bool {
         self.days > 0
     }

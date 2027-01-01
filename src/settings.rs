@@ -67,6 +67,11 @@ pub struct Settings {
     pub panel_apps: bool,
     pub panel_pins: bool,
     pub flow_motion: bool,
+    pub map_buffer: bool,
+    pub smart_alerts: bool,
+    pub menu_latency: bool,
+    pub menu_quality: bool,
+    pub menu_vpn: bool,
     pub saved_filters: Vec<String>,
     pub panel_ip: bool,
     pub small_snap: bool,
@@ -140,6 +145,11 @@ impl Default for Settings {
             panel_apps: true,
             panel_pins: true,
             flow_motion: true,
+            map_buffer: false,
+            smart_alerts: false,
+            menu_latency: false,
+            menu_quality: false,
+            menu_vpn: false,
             saved_filters: Vec::new(),
             panel_ip: true,
             small_snap: false,
@@ -208,6 +218,11 @@ impl Settings {
                 "panel_today" => this.panel_today = value != "no",
                 "panel_pins" => this.panel_pins = value != "no",
                 "flow_motion" => this.flow_motion = value != "no",
+                "map_buffer" => this.map_buffer = value == "yes",
+                "smart_alerts" => this.smart_alerts = value == "yes",
+                "menu_latency" => this.menu_latency = value == "yes",
+                "menu_quality" => this.menu_quality = value == "yes",
+                "menu_vpn" => this.menu_vpn = value == "yes",
                 "filter"
                     if this.saved_filters.len() < 12
                         && !value.is_empty()
@@ -332,6 +347,11 @@ impl Settings {
         add("panel_today", yes(self.panel_today));
         add("panel_pins", yes(self.panel_pins));
         add("flow_motion", yes(self.flow_motion));
+        add("map_buffer", yes(self.map_buffer));
+        add("smart_alerts", yes(self.smart_alerts));
+        add("menu_latency", yes(self.menu_latency));
+        add("menu_quality", yes(self.menu_quality));
+        add("menu_vpn", yes(self.menu_vpn));
         for filter in &self.saved_filters {
             add("filter", &one_line(filter));
         }
@@ -541,6 +561,11 @@ mod tests {
             panel_apps: false,
             panel_pins: false,
             flow_motion: false,
+            map_buffer: true,
+            smart_alerts: true,
+            menu_latency: true,
+            menu_quality: true,
+            menu_vpn: true,
             saved_filters: vec!["app:curl upload:>=1MB".to_owned()],
             panel_ip: false,
             small_snap: true,

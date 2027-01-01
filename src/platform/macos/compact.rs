@@ -23,7 +23,9 @@ const DISTANCE: f64 = 12.;
 /// screen is too short for the selected number of rows.
 fn fit(mut frame: RectF, screen: RectF, snap: bool) -> RectF {
     let align = |value: f64, start: f64, end: f64| {
-        if snap && value - start <= DISTANCE {
+        // On a close-fitting display both edges can be in range. Keep a
+        // window flush with the edge the user actually placed it against.
+        if snap && value - start <= DISTANCE && value - start <= end - value {
             start
         } else if snap && end - value <= DISTANCE {
             end
@@ -294,5 +296,21 @@ mod tests {
         window.origin = Point { x: -980., y: 705. };
         assert_eq!(fit(window, screen, true).origin.x, -980.);
         assert_eq!(fit(window, screen, true).origin.y, 705.);
+    }
+
+    #[test]
+    fn small_snap_uses_nearest_edge_if_both_are_in_range() {
+        let screen = rect(302., 160.);
+        let mut window = rect(290., 154.);
+        window.origin = Point { x: 11., y: 5. };
+        let snapped = fit(window, screen, true);
+        assert_eq!(snapped.origin.x, 12.);
+        assert_eq!(snapped.origin.y, 6.);
+        let still = fit(snapped, screen, true);
+        assert_eq!(still.origin.x, 12.);
+        assert_eq!(still.origin.y, 6.);
+        let free = fit(window, screen, false);
+        assert_eq!(free.origin.x, 11.);
+        assert_eq!(free.origin.y, 5.);
     }
 }

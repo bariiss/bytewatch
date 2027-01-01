@@ -1,21 +1,27 @@
 //! Aggregate only app and address coverage. Do not store new endpoint history.
 use super::App;
-use crate::model::{Reading, Traffic, UNATTRIBUTED};
+use crate::model::{Reading, Route, Traffic, UNATTRIBUTED};
+use crate::units::Format;
 use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct Insights {
+    pub physical: u64,
     pub seen: u64,
     pub named: u64,
+    /// Part of named traffic explicitly observed on a VPN route.
+    pub vpn: u64,
     pub addressed: u64,
     pub foreground: Option<u32>,
     pub background: HashMap<String, Traffic>,
     pub spike: Option<String>,
+    pub(super) spike_app: Option<String>,
     next: f64,
 }
 
 impl Insights {
     pub fn record(&mut self, reading: &Reading) {
+        self.physical += reading.total.sum();
         let mut measured = 0;
         for usage in &reading.apps {
             let bytes = usage.traffic.sum();
@@ -25,6 +31,9 @@ impl Insights {
                 continue;
             }
             self.named += bytes;
+            if usage.route == Some(Route::Vpn) {
+                self.vpn += bytes;
+            }
             if usage.remote.is_some() {
                 self.addressed += bytes;
             }
@@ -46,6 +55,14 @@ impl Insights {
     }
 }
 
+pub(super) fn upload_change(units: Format, recent: f64, prior: f64) -> String {
+    let sign = if recent >= prior { "+" } else { "−" };
+    let delta = (recent - prior).abs();
+    // A percentage is undefined at zero and misleading for tiny baselines.
+    let amount = if prior < 100_000. { units.bytes(delta) } else { units.share(delta / prior) };
+    format!("{sign}{amount}")
+}
+
 impl App {
     pub(super) fn update_spike(&mut self) {
         let now = self.live.measured;
@@ -54,33 +71,33 @@ impl App {
         }
         self.insights.next = now + 10.;
         self.insights.spike = None;
+        self.insights.spike_app = None;
         let Some((recent, prior)) = self.live.overall.upload_windows() else { return };
-        if prior < 100_000. || recent < 5_000_000. || recent < prior * 2. {
+        if recent.round() < 5_000_000. || recent.round() < prior.round() * 2. {
             return;
         }
-        let mut amounts = HashMap::<&str, f64>::new();
+        // Combine launchers before ranking so a process changing its parent
+        // cannot make an otherwise steady app look like a new uploader.
+        let mut changes = HashMap::<&str, f64>::new();
         for (id, app) in &self.live.apps {
-            *amounts.entry(&id.name).or_default() += app.series.rate_during(0., 300.).tx;
+            if id.name == UNATTRIBUTED || id.name.is_empty() {
+                continue;
+            }
+            let (current, previous) = app.series.observed_uploads();
+            *changes.entry(&id.name).or_default() += current - previous;
         }
-        let total: f64 = amounts.values().sum();
-        let Some((name, amount)) = amounts
+        let units = self.units();
+        let mut label = format!("↑ {} {}", self.texts().last_five, upload_change(units, recent, prior));
+        if let Some((name, increase)) = changes
             .into_iter()
-            .filter(|(n, _)| *n != UNATTRIBUTED)
+            .map(|(name, delta)| (name, delta.round()))
+            .filter(|(_, increase)| *increase > 0.)
             .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(a.0)))
-        else {
-            return;
-        };
-        if amount <= 0. {
-            return;
+        {
+            label.push_str(&format!(" · {name} +{}", units.bytes(increase)));
+            self.insights.spike_app = Some(name.to_owned());
         }
-        let u = self.units();
-        self.insights.spike = Some(format!(
-            "↑ {} +{} · {} {}",
-            self.texts().last_five,
-            u.share(recent / prior - 1.),
-            name,
-            u.share(amount / total)
-        ));
+        self.insights.spike = Some(label);
     }
 
     #[cfg(target_os = "macos")]
@@ -96,24 +113,80 @@ mod tests {
     use crate::model::{Owner, Protocol, Remote, Usage};
     use std::sync::Arc;
 
+    fn upload(name: &str, tx: u64) -> Usage {
+        Usage { owner: Arc::new(Owner::from(name)), traffic: Traffic { tx, rx: 0 }, ..Usage::default() }
+    }
+
+    fn window(app: &mut App, tx: u64, apps: Vec<Usage>) {
+        let reading = Reading { total: Traffic { tx, rx: 0 }, apps, ..Reading::default() };
+        app.live.apply(reading, 300.);
+        app.update_spike();
+    }
+
     #[test]
     fn upload_comparison_requires_two_complete_windows_and_rejects_gaps() {
         let mut app = App::new(crate::gfx::Font::system().unwrap(), crate::ui::Host::default());
-        for tx in [1_000_000, 8_000_000] {
-            let traffic = Traffic { tx, rx: 0 };
-            let reading = Reading {
-                total: traffic,
-                complete: true,
-                apps: vec![Usage { owner: Arc::new(Owner::from("Drive")), traffic, ..Usage::default() }],
-                ..Reading::default()
-            };
-            app.live.apply(reading, 300.);
-            app.update_spike();
-            assert_eq!(app.insights.spike.is_some(), tx == 8_000_000);
-        }
+        window(&mut app, 1_000_000, vec![upload("Drive", 1_000_000)]);
+        assert!(app.insights.spike.is_none());
+        window(&mut app, 8_000_000, vec![upload("Drive", 8_000_000)]);
         assert!(app.insights.spike.as_ref().unwrap().contains("Drive"));
         app.live.gap(10.);
+        window(&mut app, 32_000_000, vec![upload("Drive", 32_000_000)]);
         assert!(app.live.overall.upload_windows().is_none());
+        assert!(app.insights.spike.is_none() && app.insights.spike_app.is_none());
+    }
+
+    #[test]
+    fn spike_ranks_growth_across_launchers_including_new_apps() {
+        let mut app = App::new(crate::gfx::Font::system().unwrap(), crate::ui::Host::default());
+        let mut old = upload("Steady", 6_000_000);
+        Arc::make_mut(&mut old.owner).app.via.push("Terminal".into());
+        window(&mut app, 6_000_000, vec![old]);
+        window(
+            &mut app,
+            12_000_000,
+            vec![upload("Steady", 6_000_000), upload("Drive", 4_000_000), upload("Chat", 2_000_000)],
+        );
+        assert_eq!(app.insights.spike_app.as_deref(), Some("Drive"));
+        let label = app.insights.spike.as_deref().unwrap();
+        assert!(label.contains("+100%") && label.contains(&format!("Drive +{}", app.units().bytes(4e6))));
+        // Unattributed growth can trigger a warning, but cannot implicate a steady app.
+        window(&mut app, 24_000_000, vec![upload("Steady", 6_000_000)]);
+        assert!(app.insights.spike.is_some() && app.insights.spike_app.is_none());
+    }
+
+    #[test]
+    fn spike_from_a_quiet_baseline_uses_bytes_and_respects_both_thresholds() {
+        for prior in [0, 1, 99_999] {
+            let mut app = App::new(crate::gfx::Font::system().unwrap(), crate::ui::Host::default());
+            window(&mut app, prior, vec![upload("Drive", prior)]);
+            window(&mut app, 5_000_000, vec![upload("Drive", 5_000_000)]);
+            assert_eq!(app.insights.spike_app.as_deref(), Some("Drive"));
+            let label = app.insights.spike.as_deref().unwrap();
+            assert!(!label.contains('%') && label.contains(&app.units().bytes((5_000_000 - prior) as f64)));
+            window(&mut app, 9_999_999, vec![upload("Drive", 9_999_999)]);
+            assert!(app.insights.spike.is_none() && app.insights.spike_app.is_none());
+        }
+        let mut app = App::new(crate::gfx::Font::system().unwrap(), crate::ui::Host::default());
+        window(&mut app, 0, vec![]);
+        window(&mut app, 4_999_999, vec![upload("Drive", 4_999_999)]);
+        assert!(app.insights.spike.is_none());
+    }
+
+    #[test]
+    fn vpn_bytes_are_a_subset_of_app_traffic_independent_of_physical_bytes() {
+        let mut stats = Insights::default();
+        stats.record(&Reading {
+            total: Traffic { tx: 110, rx: 0 },
+            apps: vec![
+                Usage { route: Some(Route::Vpn), ..upload("Mail", 100) },
+                Usage { route: Some(Route::WiFi), ..upload("Tunnel", 110) },
+            ],
+            ..Reading::default()
+        });
+        stats.record(&Reading { total: Traffic { tx: 50, rx: 0 }, ..Reading::default() });
+        assert_eq!((stats.physical, stats.named, stats.vpn), (160, 210, 100));
+        assert_eq!(stats.seen, 260);
     }
 
     #[test]

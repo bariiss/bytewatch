@@ -73,7 +73,7 @@ pub(super) struct Monitor {
     dns_sample: Option<(Moment, Option<f64>)>,
     down_since: Option<Moment>,
     dns_since: Option<Moment>,
-    tunnel: Option<bool>,
+    pub(super) tunnel: Option<bool>,
     pub days: Days,
     store: store::Store,
 }
@@ -243,6 +243,9 @@ impl App {
         if let Some((at, Some(online))) = Job::poll(&mut monitor.tcp, now)
             && let Some(mut message) = monitor.internet(at, online, t)
         {
+            if !online && self.settings.smart_alerts && !self.sharing {
+                self.smart.outage(at);
+            }
             let finding = self.live.diagnosis.finding();
             if !online && finding.is_problem() {
                 message.push_str(" · ");

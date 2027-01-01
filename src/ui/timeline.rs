@@ -78,7 +78,7 @@ impl App {
             let name = if matches!(alert.kind, super::Kind::Call(_)) {
                 self.live.calls.app().map(|id| id.name.as_str())
             } else {
-                Some(alert.app.as_str())
+                (!alert.app.is_empty()).then_some(alert.app.as_str())
             };
             self.events.record(now, Category::Alert, message.clone(), name, sample);
         }
@@ -87,10 +87,63 @@ impl App {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn notification_event(&self, message: &str) -> Option<u64> {
+        self.events
+            .rows
+            .iter()
+            .find(|entry| entry.message == message && entry.sample == Some(self.live.measured))
+            .map(|entry| entry.id)
+    }
+
+    pub(crate) fn open_notification(&mut self, id: Option<u64>) -> Response {
+        if self.sharing || self.is_remote() {
+            return Response::Nothing;
+        }
+        self.finish_editing();
+        self.leave_range();
+        self.frozen = None;
+        self.page = None;
+        self.stream = None;
+        self.resume_map = None;
+        self.show_report(Action::Events);
+        if !self.settings.privacy
+            && let Some(id) = id
+            && self.events.rows.iter().any(|entry| entry.id == id)
+        {
+            let action =
+                if self.settings.travel_days > 0 { Action::EventMinute(id) } else { Action::EventApp(id) };
+            self.timeline_action(action);
+        }
+        Response::Redraw
+    }
+
     pub(super) fn timeline_action(&mut self, action: Action) -> Response {
         let Some(open) = self.page.as_mut().filter(|p| p.report == Some(Action::Events)) else {
             return Response::Nothing;
         };
+        if let Action::EventMinute(id) = action {
+            if self.settings.privacy
+                || self.sharing
+                || self.host.remote.is_some()
+                || self.settings.travel_days == 0
+            {
+                return Response::Nothing;
+            }
+            let Some(entry) = self.events.rows.iter().find(|e| e.id == id) else {
+                return Response::Nothing;
+            };
+            let (at, app) = (entry.at.number(), entry.app.clone());
+            // Preserve the exact filter and scroll on Back, including from a chart marker.
+            let timeline = self.page.take();
+            let response = self.open_travel_interval(at, at + 1, app.as_deref());
+            if let Some(report) = &mut self.page {
+                report.parent = timeline.map(Box::new);
+            } else {
+                self.page = timeline;
+            }
+            return response;
+        }
         open.scroll = 0.;
         match action {
             Action::EventType(category) => open.timeline.category = category,

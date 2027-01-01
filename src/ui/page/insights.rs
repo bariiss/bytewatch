@@ -1,7 +1,9 @@
 //! Local traffic report. Opening this page does not start any probes or recording.
 use super::{Action, Builder, Shape};
 use crate::gfx::Rect;
+use crate::i18n::Language;
 use crate::model::{Destination, Grouping, Model, SortBy, UNATTRIBUTED};
+use crate::ui::insights::upload_change;
 use crate::ui::{App, Choice, destination_name};
 use std::collections::BTreeMap;
 
@@ -36,6 +38,18 @@ impl Builder<'_> {
         if can_save {
             self.filters(app, true);
         }
+        let (physical, via_vpn, observed) = match app.language {
+            Language::English => ("Physical interfaces", "Of which via VPN", "Observed bytes"),
+            Language::Turkish => ("Fiziksel arayüzler", "VPN üzerinden", "Gözlenen veri"),
+            _ => (t.net_interface, t.vpn, t.coverage),
+        };
+        self.open_card(t.session_total);
+        self.detail(physical, &bytes(stats.physical));
+        self.detail(t.apps, &bytes(stats.named));
+        let vpn = if stats.vpn > 0 { bytes(stats.vpn) } else { t.unknown_value.to_owned() };
+        self.detail(&format!("↳ {via_vpn}"), &vpn);
+        self.close_card();
+
         self.open_card(t.coverage);
         self.detail(t.apps, &share(stats.named, stats.seen));
         if stats.seen > 0 {
@@ -46,7 +60,7 @@ impl Builder<'_> {
             self.proportion(stats.addressed as f64 / stats.named as f64, false);
         }
         self.detail(t.unknown_address, &bytes(stats.named.saturating_sub(stats.addressed)));
-        self.row(&format!("{} · {}", t.session_total, bytes(stats.seen)), Some(t.coverage_help), 0.);
+        self.row(&format!("{observed} · {}", bytes(stats.seen)), Some(t.coverage_help), 0.);
         self.close_card();
 
         let selected = app.selected.as_ref().map(Choice::name).filter(|n| *n != UNATTRIBUTED);
@@ -59,12 +73,12 @@ impl Builder<'_> {
         }
         let series = program.as_ref().map_or(&app.live.overall, |(_, a)| &a.series);
         self.open_card(selected.unwrap_or(t.traffic));
-        if let Some((recent, prior)) = series.upload_windows() {
+        if let Some(overall) = app.live.overall.upload_windows() {
+            let (recent, prior) = if program.is_some() { series.observed_uploads() } else { overall };
             self.detail(t.last_five, &format!("↑ {}", units.bytes(recent)));
             self.detail(t.previous_five, &format!("↑ {}", units.bytes(prior)));
-            if prior > 0. {
-                let sign = if recent >= prior { "+" } else { "−" };
-                self.detail(t.upload, &format!("{sign}{}", units.share((recent / prior - 1.).abs())));
+            if prior > 0. || recent > 0. {
+                self.detail(t.upload, &upload_change(units, recent, prior));
             }
         } else {
             let rate = series.rate_during(0., 300.);
@@ -176,6 +190,12 @@ impl Builder<'_> {
             self.filters(app, false);
         }
         self.open_card(t.flow_map);
+        self.toggle(
+            t.map_buffer,
+            Some(t.map_buffer_help),
+            app.settings.map_buffer,
+            Action::MapBuffer(!app.settings.map_buffer),
+        );
         self.toggle(
             t.flow_motion,
             None,

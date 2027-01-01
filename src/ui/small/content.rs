@@ -8,11 +8,6 @@ use crate::units::Format;
 
 type Program<'a> = (Rate, &'a str, &'a str);
 
-#[derive(Default)]
-pub(in crate::ui) struct List {
-    painted: Vec<String>,
-}
-
 impl List {
     pub(super) fn index(at: (f32, f32), height: f32, scroll: f32) -> Option<usize> {
         let area = list_area(height);
@@ -60,6 +55,15 @@ impl List {
     }
 }
 
+/// The same executable can appear under several launchers. Sum in display
+/// units, without risking an integer overflow on accumulated byte counters.
+fn direction_totals(model: &Model, name: &str) -> (f64, f64) {
+    model.apps.iter().filter(|(id, _)| id.name == name).fold((0., 0.), |(rx, tx), (_, app)| {
+        let bytes = app.series.total;
+        (rx + bytes.rx as f64, tx + bytes.tx as f64)
+    })
+}
+
 // This is the result of the explicit gateway test. TCP retransmission bytes
 // are not a measurement of packet loss. Never run a test just to draw a frame.
 fn ping_line(test: &IpCheck<Diagnostics>, texts: &Texts, units: Format) -> String {
@@ -87,24 +91,25 @@ impl Frame<'_> {
     /// Use the chart space, leaving every control, row and drag target in place.
     pub(super) fn small_detail(&mut self, chart: Rect, model: &Model, name: &str, speed: Rate) {
         let t = self.theme;
-        let total = model
-            .apps
-            .iter()
-            .filter(|(id, _)| id.name == name)
-            .map(|(_, app)| app.series.total.sum() as f64)
-            .sum::<f64>();
-        let total = self.units.bytes(total);
+        let (rx, tx) = direction_totals(model, name);
+        let total = self.units.bytes(rx + tx);
         let room = chart.w - self.canvas.text_width(&total, 12.) - 10.;
         let label = self.canvas.elide(self.app_name(name), bold(12.), room);
         self.label(&label, (chart.x, chart.y + 10.), bold(12.), t.text, Align::Left);
         self.label(&total, (chart.right(), chart.y + 10.), 12., t.muted, Align::Right);
-        for (x, arrow, rate, color, align) in [
-            (chart.x, "↓", speed.rx, t.download, Align::Left),
-            (chart.right(), "↑", speed.tx, t.upload, Align::Right),
+        let room = chart.w / 2. - 4.;
+        for (x, arrow, rate, bytes, color, align) in [
+            (chart.x, "↓", speed.rx, rx, t.download, Align::Left),
+            (chart.right(), "↑", speed.tx, tx, t.upload, Align::Right),
         ] {
             let value = format!("{arrow} {}", self.units.rate(rate));
-            let value = self.canvas.elide(&value, 12., chart.w / 2. - 4.);
-            self.label(&value, (x, chart.y + 30.), 12., color, align);
+            let both = format!("{value} · {}", self.units.bytes(bytes));
+            if self.canvas.text_width(&both, 11.) <= room {
+                self.label(&both, (x, chart.y + 30.), 11., color, align);
+            } else {
+                let value = self.canvas.elide(&value, 12., room);
+                self.label(&value, (x, chart.y + 30.), 12., color, align);
+            }
         }
     }
 }
@@ -125,6 +130,18 @@ mod tests {
 
     fn names<'a>(programs: &[Program<'a>]) -> Vec<&'a str> {
         programs.iter().map(|p| p.1).collect()
+    }
+
+    #[test]
+    fn small_summary_combines_launchers_in_each_direction() {
+        use crate::model::{AppId, Traffic};
+        let mut model = Model::default();
+        for (name, via, rx, tx) in [("mail", "a", 10, 7), ("mail", "b", 3, 2), ("web", "b", 9, 1)] {
+            let id = AppId { name: name.into(), via: vec![via.into()] };
+            model.apps.entry(id).or_default().series.total = Traffic { rx, tx };
+        }
+        assert_eq!(direction_totals(&model, "mail"), (13., 9.));
+        assert_eq!(direction_totals(&model, "idle"), (0., 0.));
     }
 
     #[test]

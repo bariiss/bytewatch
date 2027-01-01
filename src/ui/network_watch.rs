@@ -63,6 +63,9 @@ impl App {
                     if self.settings.monitor_outages
                         && let Some(message) = self.outages.route(interface, self.language.texts())
                     {
+                        if self.settings.smart_alerts && !self.sharing {
+                            self.smart.route((self.host.now)(), self.outages.tunnel == Some(false));
+                        }
                         self.events.record(
                             (self.host.now)(),
                             super::events::Category::Network,

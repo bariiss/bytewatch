@@ -43,6 +43,12 @@ pub enum Action {
     ForgetFilter(usize),
     PanelPins(bool),
     FlowMotion(bool),
+    MapBuffer(bool),
+    SmartAlerts(bool),
+    MenuLatency(bool),
+    MenuQuality(bool),
+    MenuVpn(bool),
+    OpenQuality,
     PanelTraffic(bool),
     PanelQuality(bool),
     MovePanel(crate::settings::Section, bool),
@@ -75,6 +81,7 @@ pub enum Action {
     ReportDays(u8),
     HistoryHour(Date, u32),
     HistoryBack,
+    HistoryRefresh,
     HistoryAll,
     HistoryApp(usize),
     HistoryUploads(bool),
@@ -118,6 +125,7 @@ pub enum Action {
     EventType(Option<super::events::Category>),
     EventPeriod(super::timeline::Period),
     EventApp(u64),
+    EventMinute(u64),
     Privacy(bool),
     KeepEvents(bool),
     MonitorOutages(bool),
@@ -364,6 +372,24 @@ impl Page {
             if cfg!(target_os = "macos") {
                 let on = settings.menu_bar_chart;
                 page.toggle(texts.menu_bar_chart, None, on, Action::MenuBarChart(!on));
+                page.toggle(
+                    texts.latency,
+                    None,
+                    settings.menu_latency,
+                    Action::MenuLatency(!settings.menu_latency),
+                );
+                page.toggle(
+                    texts.quality,
+                    Some(texts.help_quality),
+                    settings.menu_quality,
+                    Action::MenuQuality(!settings.menu_quality),
+                );
+                page.toggle(
+                    texts.vpn,
+                    Some(texts.traffic),
+                    settings.menu_vpn,
+                    Action::MenuVpn(!settings.menu_vpn),
+                );
                 page.close_card();
                 page.open_card(texts.quick_panel);
                 page.panel_sections(state);
@@ -1123,6 +1149,15 @@ impl Builder<'_> {
         let (texts, alerts) = (state.texts, &state.settings.alerts);
         let on = state.settings.keep_events;
         self.toggle(texts.keep_events, Some(texts.keep_events_help), on, Action::KeepEvents(!on));
+        if !state.is_remote {
+            let smart = state.settings.smart_alerts;
+            self.toggle(
+                texts.smart_alerts,
+                Some(texts.smart_alerts_help),
+                smart,
+                Action::SmartAlerts(!smart),
+            );
+        }
         let on = alerts.quiet_calls;
         self.toggle(texts.quiet_calls, None, on, Action::QuietCalls(!on));
         let on = alerts.quiet_nights;
@@ -1173,7 +1208,7 @@ impl Builder<'_> {
             let remove = Rect::new(area.right() - CONTROL, area.y, CONTROL, CONTROL);
             self.add(remove, Shape::Button("×".into()), Some(Action::RemoveAppLimit(index)));
         }
-        if state.notifications_off && alerts.any() {
+        if state.notifications_off && (alerts.any() || state.settings.smart_alerts) {
             let x = self.left + PADDING;
             let inner = self.width - 2.0 * PADDING;
             self.add(Rect::new(x, self.y, inner, 1.0), Shape::Line, None);

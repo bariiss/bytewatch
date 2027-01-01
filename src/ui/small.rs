@@ -1,6 +1,7 @@
 //! The small window, which stays on top of all others.
 
 mod content;
+mod reorder;
 
 use super::rows::program_rates;
 use super::view::{Field, Frame, bold};
@@ -8,7 +9,12 @@ use super::{Action, App, Diagnostics, Event, IpCheck, Key, OpenPage, Response};
 use crate::gfx::{Align, Rect};
 use crate::model::Model;
 use crate::settings::{MAX_SMALL_ROWS, Settings};
-pub(super) use content::List;
+
+#[derive(Default)]
+pub(super) struct List {
+    painted: Vec<String>,
+    drag: Option<reorder::Drag>,
+}
 
 /// In logical points, before the text size of the user.
 pub const WIDTH: f32 = 290.;
@@ -99,7 +105,10 @@ impl App {
     pub(super) fn hovering_small_app(&self) -> bool {
         self.settings.small_window
             && !self.settings.small_rates_only
-            && self.pointer.is_some_and(|at| self.small_list.contains(at, self.size.1, self.small_scroll))
+            && (self.reordering_small()
+                || self
+                    .pointer
+                    .is_some_and(|at| self.small_list.contains(at, self.size.1, self.small_scroll)))
     }
 
     pub(super) fn picker_input(&mut self, event: Event) -> Option<Response> {
@@ -184,18 +193,6 @@ impl App {
         {
             *to = order;
         }
-    }
-
-    pub(super) fn finish_reorder(&mut self) -> Option<Response> {
-        let (from, to) = self.page.as_mut()?.picker.drag.take()?;
-        let apps = &mut self.settings.small_apps;
-        if from == to || from >= apps.len() || to >= apps.len() {
-            return Some(Response::Redraw);
-        }
-        let app = apps.remove(from);
-        apps.insert(to, app);
-        self.small_scroll = 0.;
-        Some(self.change_settings())
     }
 }
 
@@ -341,8 +338,11 @@ impl Frame<'_> {
         let hover = self.pointer.and_then(|at| List::index(at, height, scroll));
 
         let live = program_rates(model, |app| app.series.rate);
+        let dragging = list.drag.map(|drag| drag.from);
+        let selected = reorder::draggable(settings);
+        let drop_row = list.drag.and_then(|drag| drag.target(self.pointer, height, scroll, selected));
         let apps = list.refresh(settings, &live, rows(height), hover);
-        if let Some(&(speed, name, _)) = hover.and_then(|i| apps.get(i)) {
+        if let Some(&(speed, name, _)) = dragging.or(hover).and_then(|i| apps.get(i)) {
             self.small_detail(chart, model, name, speed);
         } else {
             let h = if let Some(test) = ping {
@@ -360,15 +360,32 @@ impl Frame<'_> {
         self.canvas.clip(area);
         let first = (scroll / ROW).floor() as usize;
         let count = usize::from(rows(height)) + 1;
+        let left = if selected > 0 { 18. } else { PADDING };
         for (index, (speed, name, path)) in apps.into_iter().enumerate().skip(first).take(count) {
             let y = area.y + ROW / 2. + index as f32 * ROW - scroll;
-            if hover == Some(index) {
+            if dragging == Some(index) {
+                self.canvas.rounded_rect(Rect::new(6., y - ROW / 2., WIDTH - 12., ROW), 5., t.tint, 1.);
+            } else if hover == Some(index) && dragging.is_none() {
                 self.canvas.rounded_rect(Rect::new(6., y - ROW / 2., WIDTH - 12., ROW), 5., t.raised, 1.);
             }
-            if !settings.small_custom && settings.small_pin_selected && index < settings.small_apps.len() {
+            if index < selected {
+                let color = if hover == Some(index) || dragging == Some(index) || !settings.small_custom {
+                    t.accent
+                } else {
+                    t.neutral
+                };
+                for x in [8., 12.] {
+                    for dy in [-4., 0., 4.] {
+                        self.canvas.circle((x, y + dy), 1., color);
+                    }
+                }
+            } else if !settings.small_custom
+                && settings.small_pin_selected
+                && index < settings.small_apps.len()
+            {
                 self.canvas.circle((8., y), 2., t.accent);
             }
-            self.app_icon(Rect::new(PADDING, y - 8.0, 16.0, 16.0), name, path);
+            self.app_icon(Rect::new(left, y - 8.0, 16.0, 16.0), name, path);
             let end = WIDTH - PADDING;
             let width = if settings.small_split_rates {
                 let down = format!("↓ {}", units.rate(speed.rx));
@@ -385,9 +402,15 @@ impl Frame<'_> {
                 self.label(&speed, (end, y), 12.0, t.muted, Align::Right);
                 self.canvas.text_width(&speed, 12.0)
             };
-            let room = chart.w - 24.0 - width - 10.0;
+            let room = end - left - 24.0 - width - 10.0;
             let name = self.canvas.elide(self.app_name(name), 12.5, room);
-            self.label(&name, (PADDING + 24.0, y), 12.5, t.text, Align::Left);
+            self.label(&name, (left + 24.0, y), 12.5, t.text, Align::Left);
+        }
+        if let (Some(from), Some(to)) = (dragging, drop_row) {
+            let boundary = if to < from { to } else { to + 1 };
+            let line = area.y + boundary as f32 * ROW - scroll - 1.;
+            let y = line.min(area.bottom() - 2.).max(area.y);
+            self.canvas.rect(Rect::new(6., y, WIDTH - 12., 2.), t.accent, 1.);
         }
         self.canvas.clip_none();
         self.scrollbar(Rect { w: WIDTH - 9., ..area }, max_scroll(settings, height), scroll);

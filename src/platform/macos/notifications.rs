@@ -102,8 +102,65 @@ pub fn ask() {
     }
 }
 
+// The delegate is the window's long-lived content view. Do not ask for
+// permission here; the user may only be opening a previous notification.
+pub(super) fn listen(view: Id) {
+    if let Some(center) = center() {
+        // SAFETY: the window owns view on the main thread.
+        unsafe { send!(center, c"setDelegate:", view => Id; ()) };
+    }
+}
+
+fn session() -> &'static str {
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let nanos =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        format!("bytewatch-{}-{nanos}-", std::process::id())
+    })
+}
+
+unsafe extern "C" {
+    fn dispatch_async(queue: *const c_void, block: Id);
+}
+
+extern "C" fn open_on_main(context: Id) {
+    // SAFETY: clicked transfers one boxed Option<u64> to this dispatch.
+    let id = unsafe { *Box::from_raw(context.cast::<Option<u64>>()) };
+    if super::app().as_mut().is_some_and(|a| a.open_notification(id) != crate::ui::Response::Nothing) {
+        super::open_window(null_mut(), std::ptr::null(), null_mut());
+    }
+}
+
+pub(super) extern "C" fn clicked(_: Id, _: Sel, _: Id, response: Id, done: Id) {
+    // SAFETY: UNNotificationResponse owns the notification through this
+    // callback. Copy only the ID. Dispatch retains the void completion block.
+    unsafe {
+        let note = send!(response, c"notification"; Id);
+        let request = send!(note, c"request"; Id);
+        let identifier = send!(request, c"identifier"; Id);
+        let ptr = send!(identifier, c"UTF8String"; *const c_char);
+        let id: Option<u64> = if ptr.is_null() {
+            None
+        } else {
+            CStr::from_ptr(ptr)
+                .to_str()
+                .ok()
+                .and_then(|s| s.strip_prefix(session()))
+                .and_then(|s| s.parse().ok())
+                .filter(|&v| v != 0)
+        };
+        super::dispatch_async_f(
+            &raw const super::_dispatch_main_q,
+            Box::into_raw(Box::new(id)).cast(),
+            open_on_main,
+        );
+        dispatch_async(&raw const super::_dispatch_main_q, done);
+    }
+}
+
 /// Can be called from any thread.
-pub fn show(message: &str) {
+pub fn show(message: &str, event: Option<u64>) {
     let Some(center) = center() else { return };
     // SAFETY: object construction with matching signatures; the center retains
     // the request, which retains its content.
@@ -113,7 +170,7 @@ pub fn show(message: &str) {
         send!(content, c"setTitle:", string(TITLE) => Id; ());
         send!(content, c"setBody:", string(message) => Id; ());
         let request = send!(class(c"UNNotificationRequest"), c"requestWithIdentifier:content:trigger:",
-            string(message) => Id, content => Id, null_mut() => Id; Id);
+            string(&format!("{}{}",session(), event.unwrap_or_default())) => Id, content => Id, null_mut() => Id; Id);
         send!(center, c"addNotificationRequest:withCompletionHandler:",
             request => Id, (&raw const ADDED).cast() => *const c_void; ());
         objc_autoreleasePoolPop(pool);

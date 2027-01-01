@@ -165,7 +165,20 @@ impl App {
             if data.is_empty() {
                 return Response::Nothing;
             }
-            return self.replay_hour(data, limited, scope);
+            let event_minute = (report.to - report.from == 60
+                && self
+                    .page
+                    .as_ref()
+                    .and_then(|open| open.parent.as_ref())
+                    .is_some_and(|p| p.report == Some(Action::Events)))
+            .then_some((report.from / 60 % 60) as u32);
+            let response = self.replay_hour(data, limited, scope);
+            if let Some(minute) = event_minute
+                && let Some(stream) = self.stream.as_mut().filter(|s| s.archive.is_some())
+            {
+                stream.seek_minute(minute);
+            }
+            return response;
         }
         if action == Action::Travel {
             self.show_travel();
@@ -251,6 +264,43 @@ mod tests {
         };
         let reading = Reading { apps: vec![usage, other], complete: true, ..Reading::default() };
         Update { reading, seconds: 1., notice: None }
+    }
+
+    #[test]
+    fn event_opens_matching_minute_and_app_and_handles_a_recording_gap() {
+        let mut app = App::new(Font::system().unwrap(), Host::default());
+        app.act(Action::Travel);
+        app.act(Action::TravelDays(1));
+        for seconds in [0, 180, 540] {
+            app.record_travel(&update().reading, Moment { seconds, ..Moment::default() });
+        }
+        for (seconds, expected) in [(195, 1), (250, 0)] {
+            let at = Moment { seconds, ..Moment::default() };
+            app.events.record(
+                at,
+                crate::ui::events::Category::Alert,
+                "Spike".into(),
+                Some("Mail"),
+                Some(42.),
+            );
+            let id = app.events.rows.front().unwrap().id;
+            app.open_notification(Some(id));
+            let report = &app.page.as_ref().unwrap().travel;
+            assert_eq!(report.from, i64::from(seconds / 60 * 60));
+            assert_eq!(report.app.as_deref(), Some("Mail"));
+            assert_eq!(report.rows().len(), expected);
+            assert_eq!(app.act(Action::TravelReplay), Response::Redraw);
+            let s = app.stream.as_ref().unwrap();
+            assert!(!s.playing);
+            assert_eq!(s.minute, Some(seconds / 60 * 60));
+            assert_eq!(s.filtered(Language::English).0.len(), expected);
+            app.handle(Event::Key(Key::Escape));
+            app.close_page();
+            assert_eq!(app.page.as_ref().unwrap().report, Some(Action::Events));
+        }
+        app.events.clear();
+        app.open_notification(Some(1));
+        assert_eq!(app.page.as_ref().unwrap().report, Some(Action::Events));
     }
 
     #[test]

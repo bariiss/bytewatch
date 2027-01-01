@@ -88,6 +88,12 @@ impl Events {
                 Ok(rows) => {
                     events.retained = rows.len();
                     events.rows = rows;
+                    // Stored records do not carry session IDs. Give each row
+                    // its own target so an old event never opens a newer minute.
+                    for entry in events.rows.iter_mut().rev() {
+                        events.next_id += 1;
+                        entry.id = events.next_id;
+                    }
                 }
                 Err(error) => {
                     events.read_failed = true;
@@ -233,6 +239,8 @@ mod tests {
         }
         events.save();
         let stored = Events::local(&folder, true);
+        assert!(stored.rows.iter().all(|row| row.id > 0));
+        assert!(stored.rows.iter().zip(stored.rows.iter().skip(1)).all(|(a, b)| a.id > b.id));
         assert!(
             stored
                 .rows

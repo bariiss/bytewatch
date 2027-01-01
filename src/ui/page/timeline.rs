@@ -111,7 +111,32 @@ impl Builder<'_> {
                 );
                 let text = if app.settings.privacy { t.privacy_hidden } else { &entry.message };
                 let start = self.y;
-                if !app.settings.privacy && entry.app.as_deref().is_some_and(|name| apps.contains(name)) {
+                let live =
+                    !app.settings.privacy && entry.app.as_deref().is_some_and(|name| apps.contains(name));
+                let recorded =
+                    !app.settings.privacy && !app.sharing && !app.is_remote() && app.settings.travel_days > 0;
+                if recorded && live {
+                    let first = self.canvas.text_width(t.travel, 12.) + 28.;
+                    let second = self.canvas.text_width(t.show_connections, 12.) + 28.;
+                    if first + second + 8. <= self.width - 2. * super::PADDING {
+                        let area = self.row(&label, Some(text), first + second + 8.);
+                        self.add(
+                            Rect { w: first, ..area },
+                            Shape::Button(t.travel.to_string()),
+                            Some(Action::EventMinute(entry.id)),
+                        );
+                        self.add(
+                            Rect { x: area.x + first + 8., w: second, ..area },
+                            Shape::Button(t.show_connections.to_string()),
+                            Some(Action::EventApp(entry.id)),
+                        );
+                    } else {
+                        self.button(&label, Some(text), t.travel, Action::EventMinute(entry.id));
+                        self.button(t.flow_live, None, t.show_connections, Action::EventApp(entry.id));
+                    }
+                } else if recorded {
+                    self.button(&label, Some(text), t.travel, Action::EventMinute(entry.id));
+                } else if live {
                     self.button(&label, Some(text), t.show_connections, Action::EventApp(entry.id));
                 } else {
                     self.row(&label, Some(text), 0.);
