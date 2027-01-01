@@ -1888,7 +1888,10 @@ impl App {
 
     fn click(&mut self, at: (f32, f32)) -> Response {
         let link = self.links.iter().rev().find(|(area, link)| {
-            area.contains(at) && !(self.notice.is_some() && matches!(link, Link::Insights))
+            area.contains(at)
+                && !(self.notice.is_some()
+                    && matches!(link, Link::Insights | Link::Settings)
+                    && self.layout().footer.contains(at))
         });
         let link = link.map(|(_, link)| link.clone());
         if self.about {
@@ -5435,6 +5438,10 @@ mod tests {
         assert_eq!(app.query(), "app:mail country:US");
         assert!(app.page.is_none());
         app.select(Some("mail".into()));
+        app.render(900, 640, 1., true);
+        let insights = app.links.iter().find(|(_, l)| *l == Link::Insights).unwrap().0;
+        let offer = app.links.iter().find(|(_, l)| *l == Link::Settings).unwrap().0;
+        assert!(offer.right() < insights.x);
         app.act(Action::Insights);
         for language in Language::ALL {
             app.language = language;

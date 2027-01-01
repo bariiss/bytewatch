@@ -1583,22 +1583,23 @@ impl Frame<'_> {
         let Some(notice) = notice else {
             self.label(left, (MARGIN, y), 12.0, t.muted, Align::Left);
             let start = MARGIN + self.canvas.text_width(left, 12.0) + 16.0;
+            let mut end = end;
+            if insights {
+                let button = self.layout.footer_button(self.button_width(self.texts.insights));
+                if button.x > start {
+                    self.button(button, self.texts.insights);
+                    self.links.push((button, Link::Insights));
+                    end = button.x - 12.;
+                }
+            }
             if let Some(offer) = offer {
-                let button = self.layout.footer_button(self.button_width(offer));
+                let mut button = self.layout.footer_button(self.button_width(offer));
+                button.x = end - button.w;
                 if button.x > start {
                     self.button(button, offer);
                     self.links.push((button, Link::Settings));
                 }
                 return;
-            }
-            let mut end = end;
-            if insights {
-                let button = self.layout.footer_button(self.button_width(self.texts.insights));
-                if button.x > start + 40. {
-                    self.button(button, self.texts.insights);
-                    self.links.push((button, Link::Insights));
-                    end = button.x - 12.;
-                }
             }
             let right = self.canvas.elide(right, 12.0, (end - start).max(0.));
             self.label(&right, (end, y), 12.0, t.muted, Align::Right);
