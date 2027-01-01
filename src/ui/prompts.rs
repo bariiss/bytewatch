@@ -10,6 +10,11 @@ struct Prompt {
     confirm: Rect,
 }
 
+pub(super) fn control((w, h): (f32, f32), at: (f32, f32)) -> Option<Rect> {
+    let p = prompt(w, h);
+    [p.confirm, p.cancel].into_iter().find(|r| r.contains(at))
+}
+
 fn prompt(width: f32, height: f32) -> Prompt {
     let w = 430_f32.min(width - 28.);
     let card = Rect::new((width - w) / 2., (height - 166.) / 2., w, 166.);

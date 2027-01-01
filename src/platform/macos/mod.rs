@@ -792,7 +792,7 @@ extern "C" fn open_window(_: Id, _: Sel, _: Id) {
 extern "C" fn hiding(view: Id, _: Sel, _: Id) {
     schedule_paint(view, None);
     if let Some(app) = app().as_mut() {
-        app.cancel_transition();
+        app.window_hidden();
     }
 }
 
@@ -961,7 +961,7 @@ fn dispatch(view: Id, event: Event) {
         }
         Response::ResizeSmall => {
             let Some(objects) = OBJECTS.get() else { return };
-            if matches!(event, Event::Click(..)) && app().as_ref().is_some_and(App::resizing_small) {
+            if matches!(event, Event::Press(..)) && app().as_ref().is_some_and(App::resizing_small) {
                 // On the grip, keep the window still until the first real drag.
                 return redraw(view);
             }
@@ -1074,7 +1074,7 @@ extern "C" fn mouse_down(view: Id, selector: Sel, event: Id) {
         return right_mouse_down(view, selector, event);
     }
     let (x, y) = position(view, event);
-    dispatch(view, Event::Click(x, y));
+    dispatch(view, Event::Press(x, y));
     let resizing = app().as_ref().is_some_and(App::resizing_small);
     if !resizing && let Some(objects) = OBJECTS.get() {
         compact::collapse(objects.window);
@@ -1083,7 +1083,8 @@ extern "C" fn mouse_down(view: Id, selector: Sel, event: Id) {
 
 extern "C" fn mouse_up(view: Id, _: Sel, event: Id) {
     let resizing = app().as_ref().is_some_and(App::resizing_small);
-    dispatch(view, Event::Release(position(view, event).0));
+    let (x, y) = position(view, event);
+    dispatch(view, Event::Lift(x, y));
     if resizing && let Some(objects) = OBJECTS.get() {
         compact::settle(objects.window);
         compact::edge::refresh(objects);

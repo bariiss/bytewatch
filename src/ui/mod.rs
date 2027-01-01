@@ -18,6 +18,7 @@ mod notes;
 mod notifications;
 mod outages;
 mod page;
+mod pointer;
 mod power;
 mod profiles;
 mod prompts;
@@ -167,6 +168,8 @@ impl Group {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {
+    Press(f32, f32),
+    Lift(f32, f32),
     Release(f32),
     PointerMoved(f32, f32),
     PointerLeft,
@@ -479,6 +482,7 @@ pub struct App {
     /// Daily limit of the shown app while it is being typed.
     typed_limit: Option<String>,
     scroll: f32,
+    press: Option<pointer::Press>,
     pointer: Option<(f32, f32)>,
     size: (f32, f32),
 }
@@ -618,6 +622,7 @@ impl App {
             searching: false,
             typed_limit: None,
             scroll: 0.0,
+            press: None,
             pointer: None,
             size: DEFAULT_SIZE,
         };
@@ -990,6 +995,7 @@ impl App {
     }
 
     fn apply_settings(&mut self) {
+        self.press = None;
         self.cancel_transition();
         if self.settings.privacy || self.is_remote() {
             self.stream = None;
@@ -1105,8 +1111,13 @@ impl App {
         self.pointer = Some(self.locate(x, y));
     }
 
+    pub(crate) fn window_hidden(&mut self) {
+        self.press = None;
+        self.cancel_transition();
+    }
+
     pub fn handle(&mut self, event: Event) -> Response {
-        let response = self.handle_event(event);
+        let response = self.pointer_event(event);
         self.transition.dirty |= response != Response::Nothing;
         response
     }
@@ -1279,7 +1290,7 @@ impl App {
                     return Response::Nothing;
                 }
             }
-            Event::Release(_) => {}
+            Event::Press(..) | Event::Lift(..) | Event::Release(_) => {}
         }
         match event {
             Event::PointerMoved(x, y) => {
@@ -1296,7 +1307,7 @@ impl App {
                     self.scroll_by(by);
                 }
             }
-            Event::Release(_) => return Response::Nothing,
+            Event::Press(..) | Event::Lift(..) | Event::Release(_) => return Response::Nothing,
             Event::Key(Key::ScreenSharing) => return Response::Nothing,
             Event::Key(Key::Commands) => return self.commands(),
             Event::Key(Key::Space | Key::Escape) if self.range.is_some() => self.leave_range(),
@@ -2259,7 +2270,11 @@ impl App {
                 }
             }
             Event::Key(Key::Small) => return self.show_small(true),
-            Event::Release(_) | Event::RightClick(..) | Event::Key(_) => return Response::Nothing,
+            Event::Press(..)
+            | Event::Lift(..)
+            | Event::Release(_)
+            | Event::RightClick(..)
+            | Event::Key(_) => return Response::Nothing,
         }
         Response::Redraw
     }
@@ -2870,6 +2885,11 @@ impl App {
     }
 
     fn draw_frame(&mut self, width: usize, height: usize, scale: f32, system_dark: bool) {
+        self.draw_contents(width, height, scale, system_dark);
+        self.draw_press();
+    }
+
+    fn draw_contents(&mut self, width: usize, height: usize, scale: f32, system_dark: bool) {
         self.poll_install();
         if self.copy_result.is_some_and(|(at, _)| at.elapsed() >= Duration::from_secs(2)) {
             self.copy_result = None;
@@ -2897,6 +2917,7 @@ impl App {
         };
         let size = (size.0 / self.zoom, size.1 / self.zoom);
         if size != self.size {
+            self.press = None;
             self.menu = None; // Its place was chosen for the size before.
         }
         self.size = size;
@@ -4175,6 +4196,92 @@ mod tests {
         let second = row(&app, 1);
         click(&mut app, second);
         assert_eq!((app.view, &app.selected), (View::Traffic, &Some("server".into())));
+    }
+
+    #[test]
+    fn native_buttons_commit_only_on_release_inside_the_same_target() {
+        let mut app = app(&["mail", "server"]);
+        app.render(860, 640, 1., true);
+        let (x, y) = center(app.layout().tab(1));
+        let (other, _) = center(app.layout().tab(2));
+        app.handle(Event::Press(x, y));
+        app.render(860, 640, 1., true);
+        assert_eq!(app.view, View::Traffic);
+        app.handle(Event::Lift(other, y));
+        assert_eq!(app.view, View::Traffic);
+        app.handle(Event::Press(x, y));
+        app.handle(Event::PointerLeft);
+        app.handle(Event::Lift(x, y));
+        assert_eq!(app.view, View::Traffic);
+        app.handle(Event::Press(x, y));
+        app.handle(Event::Lift(x + 2., y));
+        assert_eq!(app.view, View::Quality);
+        app.render(860, 640, 1., true);
+        let (x, y) = center(app.layout().settings_button());
+        app.handle(Event::Press(x, y));
+        assert!(app.page.is_none());
+        app.handle(Event::Lift(x, y));
+        let (x, y) = center(app.page().unwrap().area_of(Action::Privacy(true)).unwrap());
+        app.handle(Event::Press(x, y));
+        assert!(!app.settings.privacy);
+        app.handle(Event::Lift(x, y + 48.));
+        assert!(!app.settings.privacy);
+        app.handle(Event::Press(x, y));
+        app.handle(Event::Lift(x, y));
+        assert!(app.settings.privacy);
+    }
+
+    #[test]
+    fn native_clicks_preserve_rows_and_chart_drag() {
+        let mut app = app(&["mail", "server"]);
+        app.render(860, 640, 1., true);
+        let (x, y) = center(app.layout().row(0, ROW, 0.));
+        app.handle(Event::Press(x, y));
+        assert!(app.selected.is_none());
+        app.handle(Event::Lift(x, y + ROW));
+        assert!(app.selected.is_none());
+        app.handle(Event::Press(x, y));
+        app.handle(Event::Lift(x, y));
+        assert!(app.selected.is_some());
+        key(&mut app, Key::Escape);
+        let (x, y) = center(app.layout().plot);
+        app.handle(Event::Press(x, y));
+        assert!(app.drag.is_some());
+        app.handle(Event::Lift(x + 80., y));
+        assert!(app.drag.is_none());
+        app.show_small(true);
+        app.render(290, 154, 1., true);
+        let (x, y) = center(small::settings_button());
+        app.handle(Event::Press(x, y));
+        assert!(!app.small_options());
+        app.handle(Event::Lift(x, y));
+        assert!(app.small_options());
+        let (x, y) = center(small::grip(app.size.1));
+        app.handle(Event::Press(x, y));
+        assert!(app.resizing_small());
+        app.handle(Event::Lift(x, y));
+        assert!(!app.resizing_small());
+    }
+
+    #[test]
+    fn native_map_buttons_wait_for_release_and_drags_do_not_open_countries() {
+        let mut app = app_with_countries(&[("mail", "8.8.8.8", 15, 50)]);
+        app.group(Group::Countries);
+        let (x, y) = center(link(&mut app, &Link::CountryMap(true)));
+        app.handle(Event::Press(x, y));
+        assert!(!app.country_map);
+        app.handle(Event::Lift(x, y));
+        assert!(app.country_map);
+        app.render(860, 640, 1., true);
+        let (x, y) = open_point(&app, Country::by_code(*b"US").unwrap()).unwrap();
+        app.handle(Event::Press(x, y));
+        assert!(app.map_drag.is_some());
+        app.handle(Event::Lift(x, y + 15.));
+        assert!(app.map_delay().is_none());
+        app.handle(Event::Press(x, y));
+        app.handle(Event::Lift(x, y));
+        finish_map_action(&mut app);
+        assert_eq!(app.group, Group::Apps);
     }
 
     fn press_back(app: &mut App) {

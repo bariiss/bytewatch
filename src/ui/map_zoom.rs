@@ -158,7 +158,7 @@ impl App {
             && self.menu.is_none()
     }
 
-    fn on_map(&self, at: Point) -> bool {
+    pub(super) fn on_map(&self, at: Point) -> bool {
         self.map_visible() && self.layout().plot.contains(at)
     }
 

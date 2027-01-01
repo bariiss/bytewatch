@@ -487,6 +487,8 @@ the selected direction's share. The destination percentages describe the
 remote endpoints regardless of the chosen origin.
 
 Switching tabs keeps each view’s search, ordering and position for this session.
+Buttons and rows activate when you release the mouse on the original target.
+Move off the control before releasing to cancel. Dragging still starts on press.
 A brief fade softens screen changes. It stops when the new screen is in place
 and skips the small window, privacy mode, screen sharing and very large windows.
 Bytewatch respects reduced motion on macOS and Windows.

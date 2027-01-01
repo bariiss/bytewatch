@@ -50,9 +50,13 @@ impl Menu {
         Rect::new(x + PADDING, y + PADDING + index as f32 * ROW, w - 2.0 * PADDING, ROW)
     }
 
+    pub(super) fn hit(&self, at: (f32, f32)) -> Option<(usize, Rect)> {
+        (0..self.items.len()).map(|i| (i, self.item(i))).find(|(_, r)| r.contains(at))
+    }
+
     /// Follows the pointer.
     pub fn point_at(&mut self, at: (f32, f32)) {
-        self.chosen = (0..self.items.len()).find(|index| self.item(*index).contains(at));
+        self.chosen = self.hit(at).map(|(i, _)| i);
     }
 
     /// Goes to the next or the previous item, and from the end back to the start.

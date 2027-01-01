@@ -520,12 +520,18 @@ impl Page {
     }
 
     /// What is at a point, which must be inside the visible part of the page.
-    pub fn action_at(&self, (x, y): (f32, f32), scroll: f32) -> Option<Action> {
-        let hit = self.parts.iter().rev().find(|part| {
-            let y = if matches!(part.shape, Shape::Shortcut(_)) { y } else { y + scroll };
-            part.action.is_some() && part.area.contains((x, y))
-        });
-        hit?.action
+    pub fn action_at(&self, at: (f32, f32), scroll: f32) -> Option<Action> {
+        self.hit(at, scroll).map(|(action, _)| action)
+    }
+
+    pub(super) fn hit(&self, at: (f32, f32), scroll: f32) -> Option<(Action, Rect)> {
+        self.parts.iter().rev().find_map(|part| {
+            let mut r = part.area;
+            if !matches!(part.shape, Shape::Shortcut(_)) {
+                r.y -= scroll;
+            }
+            r.contains(at).then_some((part.action?, r))
+        })
     }
 
     #[cfg(test)]

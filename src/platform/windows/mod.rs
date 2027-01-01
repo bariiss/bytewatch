@@ -1358,7 +1358,7 @@ unsafe extern "system" fn window_procedure(
         WM_SIZE if wparam == 1 => {
             // SIZE_MINIMIZED. A restored window starts with fresh pixels.
             if let Some(app) = app().as_mut() {
-                app.cancel_transition();
+                app.window_hidden();
             }
             // SAFETY: cancel our own timer and forward the unmodified arguments.
             return unsafe {
@@ -1410,7 +1410,8 @@ unsafe extern "system" fn window_procedure(
         }
         WM_MOUSELEAVE => dispatch(window, Event::PointerLeft),
         WM_LBUTTONUP => {
-            dispatch(window, Event::Release(point().0));
+            let (x, y) = point();
+            dispatch(window, Event::Lift(x, y));
             // SAFETY: only release capture owned by this window.
             unsafe {
                 if GetCapture() == window {
@@ -1421,7 +1422,7 @@ unsafe extern "system" fn window_procedure(
         WM_CAPTURECHANGED if SMALL.load(Ordering::Relaxed) => dispatch(window, Event::Release(0.)),
         WM_LBUTTONDOWN => {
             let (x, y) = point();
-            dispatch(window, Event::Click(x, y));
+            dispatch(window, Event::Press(x, y));
         }
         WM_RBUTTONUP => {
             let (x, y) = point();

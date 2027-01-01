@@ -78,7 +78,7 @@ pub fn picker_mode(layout: super::Layout, compact: bool, custom: bool) -> Rect {
     Rect { x: list_left(layout.width, false) + button.x - 10., y: layout.search.y, ..button }
 }
 
-fn picker_split(layout: super::Layout, compact: bool) -> Rect {
+pub(super) fn picker_split(layout: super::Layout, compact: bool) -> Rect {
     if compact {
         return split_rates();
     }

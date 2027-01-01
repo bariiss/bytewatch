@@ -493,8 +493,8 @@ impl Window {
                     },
                 }
             }
-            (4, 1) => Event::Click(point().0, point().1),
-            (5, 1) => Event::Release(point().0),
+            (4, 1) => Event::Press(point().0, point().1),
+            (5, 1) => Event::Lift(point().0, point().1),
             (4, 3) => Event::RightClick(point().0, point().1),
             (4, button @ (4 | 5)) => {
                 let (x, y) = point();
@@ -538,7 +538,7 @@ impl Window {
             (12, _) => return Ok(Next::Redraw),
             (18 | 19, _) => {
                 // Forget the previous screen across UnmapNotify/MapNotify.
-                self.app.cancel_transition();
+                self.app.window_hidden();
                 return Ok(Next::Wait);
             }
             (22, _) => {
