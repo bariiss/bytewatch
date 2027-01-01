@@ -187,6 +187,35 @@ The summary shows up to three leading apps for today and the last seven
 days when the selected period covers multiple days. Comparisons use
 matching recorded hours. The current partial hour is excluded from comparisons.
 
+### Traffic insights
+
+Click **Traffic insights** in the Traffic footer, use the commands menu, or
+open Settings. The report runs locally. It shows two session coverage ratios:
+bytes with an app divided by observed bytes, then bytes with a peer IP divided
+by app bytes. Observed bytes use the higher of the physical interface and
+app counters for each reading, including any unmatched system traffic.
+A VPN can count a transfer on two paths. These ratios describe measurement
+coverage, not unique bytes on the wire. Hover over the speeds for a shortcut
+to the ratios. Opening live connections from a chart selection marks the
+scope as **Live · Session total**.
+
+After ten continuous minutes the report compares uploaded bytes in the
+last five minutes with the previous five. The Apps footer calls out an
+increase of at least 2× when the last window reached 5 MB and the previous
+one reached 100 KB. The leading app's percentage is its share of current
+app uploads. It does not establish the cause of the increase.
+
+Open an app first to see its leading countries and networks by retained
+bytes and recent ASNs with their earliest retained observations. The
+report combines launchers by app name. With summary history enabled it
+also shows an average over recorded prior days and a comparison with
+yesterday over matching completed hours when available. On macOS the
+background estimate counts bytes for observed process trees that did not
+include the last sampled foreground PID. Rapid app switching and helper
+processes can affect this estimate. These extra counters stay in memory.
+The report is unavailable in privacy mode, during screen sharing and on
+remote monitors.
+
 ### Time Travel
 
 Open **Settings → Time Travel** or the commands menu. Detailed recording
@@ -211,6 +240,12 @@ Privacy mode pauses recording
 and hides the report. Remote windows do not record these details.
 Reducing retention, clearing records and turning recording off require
 confirmation. Turning it off deletes its files. Clearing leaves recording on.
+
+**Replay** opens a map of the selected local hour and app from Time Travel.
+Each step represents one recorded minute with endpoint detail. Missing
+minutes are skipped. Pause or step with the arrows. Done restores the
+report. Summaries without connection detail are excluded and partial
+coverage is marked. Replay never enables recording or runs a trace.
 
 ### Network health
 
@@ -364,6 +399,10 @@ other, and shows no latency for them. The traffic of Podman without root belongs
 `pasta` or `slirp4netns`, the programs that carry it. On macOS and Windows, containers run
 in a virtual machine, whose traffic belongs to the program that runs it.
 
+On macOS, **Pinned apps first** prioritizes active pinned apps in the
+menu without reordering items under the pointer while it is open. The VPN
+line can show an observed interface or gateway change for one minute.
+
 ### Small window
 
 Choose Home, Work, VPN or Hotspot under the small window settings. Home
@@ -437,6 +476,24 @@ narrow the result, and accents do not matter. You can search for:
 - an address or port: `192.168`, `443`
 - the way to the network: `vpn`, `wi-fi`, `cable`
 
+In Apps and Connections you can combine field filters. For example:
+
+- `app:Chrome country:US`
+- `protocol:udp upload:>1MB`
+- `asn:13335 route:vpn port:443`
+- `status:unknown`, `status:known`, `status:local` or `status:active`
+
+All peer conditions must match the same connection. Upload and download
+compare per-connection byte totals using decimal units. The app overview
+still shows the app's own totals. On the live traffic map, conditions apply
+to each sample. A mixed row without peer addresses cannot match a UDP-only
+query. Use `status:unknown` to inspect its UDP share.
+
+To save a search, open **Traffic insights** with a query active and choose
+**Save**. Up to 12 queries are stored locally in plain text in settings.
+They may contain IP addresses or app names. Use **Saved filters** in the
+same report to restore or delete them.
+
 ### Countries and networks
 
 ![A world map of the countries traffic goes to, and the list of countries with their share (sample data)](docs/countries.png)
@@ -463,9 +520,9 @@ that program. Pick a country to see just its connections, or choose **Chart**
 to restore your previous search. Clicking a country or network filters by
 its identity. Typing in the search box switches back to word matching.
 
-Your local network has a row of its own. In **Countries**, **Unknown address**
-also includes IPs missing from the country database. Open the app's connections
-to see any known IPs.
+Your local network has a row of its own. Known public IPs with missing
+country or ASN data have separate rows in Countries and Networks.
+**Unknown address** is reserved for missing peer information.
 
 In an app's connections, **Unknown address** groups bytes for which the system
 did not report a usable peer. If only the port is missing, macOS still shows
@@ -513,6 +570,15 @@ A plus sign indicates limited coverage. Pausing or inspecting a peer freezes
 that snapshot. Hiding the window discards the log. Reopening the window
 restores the map with a fresh log. **Done** closes the map. Privacy mode, screen sharing
 and remote windows disable the log.
+
+The footer shows the time range of retained, matching samples. Switch
+between samples, apps and networks with the left footer control. Expand
+the map with the right control. Blue dots travel toward the origin for
+downloads and orange dots travel outward for uploads. They indicate
+activity at the last sample, not individual packets. Animation needs a
+known or manually chosen origin and stops when paused or idle. It respects
+reduced motion and battery saver and skips surfaces over 3 million pixels.
+Turn it off under **Traffic insights**.
 
 Selecting a country groups the retained samples by app. Expand an app to
 see traffic per IP, combining repeated samples and different ports for the

@@ -65,6 +65,9 @@ pub struct Settings {
     pub panel_reveal_ip: bool,
     pub panel_today: bool,
     pub panel_apps: bool,
+    pub panel_pins: bool,
+    pub flow_motion: bool,
+    pub saved_filters: Vec<String>,
     pub panel_ip: bool,
     pub small_snap: bool,
     pub small_auto_hide: bool,
@@ -135,6 +138,9 @@ impl Default for Settings {
             panel_reveal_ip: false,
             panel_today: true,
             panel_apps: true,
+            panel_pins: true,
+            flow_motion: true,
+            saved_filters: Vec::new(),
             panel_ip: true,
             small_snap: false,
             small_auto_hide: false,
@@ -200,6 +206,17 @@ impl Settings {
                 "panel_limit" => this.panel_limit = value != "no",
                 "panel_reveal_ip" => this.panel_reveal_ip = value == "yes",
                 "panel_today" => this.panel_today = value != "no",
+                "panel_pins" => this.panel_pins = value != "no",
+                "flow_motion" => this.flow_motion = value != "no",
+                "filter"
+                    if this.saved_filters.len() < 12
+                        && !value.is_empty()
+                        && value.chars().count() <= 100
+                        && !value.chars().any(char::is_control)
+                        && !this.saved_filters.iter().any(|f| f == value) =>
+                {
+                    this.saved_filters.push(value.to_owned())
+                }
                 "panel_apps" => this.panel_apps = value != "no",
                 "panel_ip" => this.panel_ip = value != "no",
                 "small_auto_hide" => this.small_auto_hide = value == "yes",
@@ -313,6 +330,11 @@ impl Settings {
         add("panel_limit", yes(self.panel_limit));
         add("panel_reveal_ip", yes(self.panel_reveal_ip));
         add("panel_today", yes(self.panel_today));
+        add("panel_pins", yes(self.panel_pins));
+        add("flow_motion", yes(self.flow_motion));
+        for filter in &self.saved_filters {
+            add("filter", &one_line(filter));
+        }
         add("panel_apps", yes(self.panel_apps));
         add("panel_ip", yes(self.panel_ip));
         add("small_snap", yes(self.small_snap));
@@ -517,6 +539,9 @@ mod tests {
             panel_reveal_ip: true,
             panel_today: false,
             panel_apps: false,
+            panel_pins: false,
+            flow_motion: false,
+            saved_filters: vec!["app:curl upload:>=1MB".to_owned()],
             panel_ip: false,
             small_snap: true,
             small_auto_hide: true,

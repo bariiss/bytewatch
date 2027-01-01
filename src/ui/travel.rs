@@ -151,6 +151,22 @@ impl App {
         if self.settings.privacy || self.is_remote() {
             return Response::Nothing;
         }
+        if action == Action::TravelReplay && !self.sharing {
+            let Some(report) =
+                self.page.as_ref().filter(|p| p.report == Some(Action::Travel)).map(|p| &p.travel)
+            else {
+                return Response::Nothing;
+            };
+            let Some(hour) = report.hour else { return Response::Nothing };
+            let Some((data, limited)) = self.travel.replay(hour, report.app.as_deref()) else {
+                return Response::Nothing;
+            };
+            let scope = report.app.clone();
+            if data.is_empty() {
+                return Response::Nothing;
+            }
+            return self.replay_hour(data, limited, scope);
+        }
         if action == Action::Travel {
             self.show_travel();
             self.latest_travel();
@@ -235,6 +251,36 @@ mod tests {
         };
         let reading = Reading { apps: vec![usage, other], complete: true, ..Reading::default() };
         Update { reading, seconds: 1., notice: None }
+    }
+
+    #[test]
+    fn hour_playback_preserves_gaps_and_returns_to_the_original_report() {
+        let mut app = App::new(Font::system().unwrap(), Host::default());
+        app.act(Action::Travel);
+        app.act(Action::TravelDays(1));
+        for seconds in [0, 180, 540] {
+            app.record_travel(&update().reading, Moment { seconds, ..Moment::default() });
+        }
+        app.open_travel_interval(0, 60, Some("Mail"));
+        assert_eq!(app.act(Action::TravelReplay), Response::Redraw);
+        app.render(800, 650, 1., true);
+        let stream = app.stream.as_mut().unwrap();
+        assert_eq!(stream.minute, Some(0));
+        assert!(stream.playing && stream.paused);
+        assert_eq!(stream.filtered(Language::English).0.len(), 1);
+        stream.step_minute(true);
+        assert_eq!(stream.minute, Some(180));
+        stream.step_minute(false);
+        assert_eq!(stream.minute, Some(0));
+        app.update(update());
+        assert_eq!(app.stream.as_ref().unwrap().records.len(), 3);
+        app.handle(Event::Key(Key::Escape));
+        assert!(app.stream.is_none());
+        let report = &app.page.as_ref().unwrap().travel;
+        assert_eq!(report.app.as_deref(), Some("Mail"));
+        assert_eq!(report.rows().len(), 1);
+        app.act(Action::Privacy(true));
+        assert_eq!(app.act(Action::TravelReplay), Response::Nothing);
     }
 
     #[test]

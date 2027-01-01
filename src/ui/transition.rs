@@ -86,7 +86,9 @@ impl App {
     }
 
     pub(crate) fn paint_delay(&self) -> Option<Duration> {
-        let map = self.map_delay();
+        let map = self
+            .map_delay()
+            .or_else(|| if self.stream_visible() { self.stream.as_ref()?.delay() } else { None });
         let Some(fade) = &self.transition.fade else { return map };
         let remaining = DURATION.saturating_sub(fade.start.elapsed());
         let frame = frame_interval(fade.pixels.len()).min(remaining);
@@ -102,6 +104,15 @@ impl App {
         animate: bool,
     ) -> &[u32] {
         self.resume_map_if_visible();
+        if self.stream_visible()
+            && let Some(s) = &mut self.stream
+        {
+            let motion = animate
+                && self.settings.flow_motion
+                && !self.power.battery
+                && width.saturating_mul(height) <= 3_000_000;
+            s.animate(Instant::now(), motion);
+        }
         let moving = self.map_moving();
         self.advance_map(Instant::now());
         if !animate

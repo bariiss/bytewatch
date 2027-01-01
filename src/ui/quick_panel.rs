@@ -77,7 +77,10 @@ impl App {
                     apps.push(line(name, rate));
                 }
             } else {
-                let rates = rows::program_rates(&self.live, |app| app.series.rate);
+                let mut rates = rows::program_rates(&self.live, |app| app.series.rate);
+                if self.settings.panel_pins && !self.settings.pinned.is_empty() {
+                    rates.sort_by_key(|(_, name, _)| !self.settings.pinned.contains(*name));
+                }
                 // An idle opening has only one disabled label. It may show
                 // traffic later, but must not turn into a clickable item.
                 if rates.is_empty() || kept.is_some() {
@@ -256,7 +259,14 @@ impl App {
                 }
                 Vpn => {
                     let observed = if self.live.uses_vpn() { t.traffic } else { t.no_latency };
-                    (t.vpn.to_owned(), observed.to_owned())
+                    let change = self
+                        .network_watch
+                        .route_change
+                        .as_ref()
+                        .filter(|(when, _)| when.elapsed().as_secs() < 60);
+                    let value = change
+                        .map_or_else(|| observed.to_owned(), |(_, route)| format!("{observed} · {route}"));
+                    (t.vpn.to_owned(), value)
                 }
                 Today => {
                     let total = self.history.day_total((self.host.now)().date);
@@ -405,6 +415,11 @@ mod tests {
         let t = menu.texts;
         assert_eq!(menu.heading.as_deref(), Some(t.apps));
         assert_eq!(menu.apps[0].0, "busy");
+        app.settings.pinned.insert("small".into());
+        let pinned = app.status_menu(None, false, None);
+        assert_eq!(pinned.apps[0].0, "small");
+        app.settings.panel_pins = false;
+        assert_eq!(app.status_menu(None, false, None).apps[0].0, "busy");
         assert!(menu.apps[0].1.contains(&app.units().rate(1000.)));
         assert!(menu.apps[0].1.contains(&app.units().rate(50.)));
         let card = menu.panel().expect("traffic and quality");

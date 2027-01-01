@@ -1,6 +1,6 @@
 //! Arm controls on mouse-down. Only commit on mouse-up over the same
 //! control. Drag surfaces still need the original down event and position.
-use super::{Action, App, Event, Group, Link, Rect, Response, Target, View, small, stream};
+use super::{Action, App, Event, Group, Link, Rect, Response, Target, View, small};
 
 #[derive(PartialEq)]
 enum Hit {
@@ -45,10 +45,7 @@ impl App {
             {
                 return (Hit::Link(link.clone()), Some(*rect));
             }
-            if !s.confirm
-                && !s.inspecting()
-                && (stream::plot(l, s.picking).contains(at) || l.title_bar().contains(at))
-            {
+            if !s.confirm && !s.inspecting() && (s.area(l).contains(at) || l.title_bar().contains(at)) {
                 return drag;
             }
             return background;
@@ -106,6 +103,12 @@ impl App {
                 return (Hit::Setting(action), Some(r));
             }
             return background;
+        }
+        if let Some(action) = self.notice.and_then(|n| n.action(self.texts())) {
+            let button = l.footer_button(self.button_width(action));
+            if button.contains(at) {
+                return control(button);
+            }
         }
         if self.on_map(at) && link.is_none_or(|(_, link)| matches!(link, Link::Destination(_))) {
             return drag;

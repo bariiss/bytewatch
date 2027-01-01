@@ -10,6 +10,8 @@ pub(super) struct Watch {
     stale: bool,
     manual_snapshot: bool,
     changed: bool,
+    #[cfg(any(target_os = "macos", test))]
+    pub route_change: Option<(Instant, String)>,
 }
 
 impl Watch {
@@ -20,6 +22,10 @@ impl Watch {
     pub(super) fn restart(&mut self) {
         self.last = None;
         self.route = None;
+        #[cfg(any(target_os = "macos", test))]
+        {
+            self.route_change = None;
+        }
     }
 }
 
@@ -67,6 +73,15 @@ impl App {
                         self.events.save();
                     }
                     let changed = self.network_watch.route.as_ref().is_some_and(|old| old != &route);
+                    #[cfg(any(target_os = "macos", test))]
+                    if changed && let Some((old, _)) = &self.network_watch.route {
+                        let summary = if *old == route.0 {
+                            format!("↻ {}", route.0)
+                        } else {
+                            format!("{old} → {}", route.0)
+                        };
+                        self.network_watch.route_change = Some((Instant::now(), summary));
+                    }
                     self.network_watch.route = Some(route);
                     if changed && !manual {
                         self.diagnostics = IpCheck::Idle;

@@ -30,6 +30,13 @@ impl Search {
         Self { words: fold(query).split_whitespace().map(str::to_owned).collect(), language, exact: None }
     }
 
+    pub(super) fn for_program(mut self, name: &str) -> Self {
+        let name = fold(name);
+        self.words
+            .retain(|word| !word.strip_prefix("app:").is_some_and(|v| !v.is_empty() && name.contains(v)));
+        self
+    }
+
     pub fn exact(grouping: Grouping, destination: Destination, language: Language) -> Self {
         Self { words: Vec::new(), language, exact: Some((grouping, destination)) }
     }
@@ -44,13 +51,22 @@ impl Search {
             return Some(Match::Connection(remote, destination_query(&destination, self.language)));
         }
         let name = fold(&id.to_string());
-        let rest: Vec<_> = self.words.iter().filter(|word| !contains(&name, word)).collect();
+        let mut rest = Vec::new();
+        for word in &self.words {
+            if let Some(pattern) = word.strip_prefix("app:") {
+                if pattern.is_empty() || !name.contains(pattern) {
+                    return None;
+                }
+            } else if word.contains(':') || !contains(&name, word) {
+                rest.push(word);
+            }
+        }
         if rest.is_empty() {
             return Some(Match::Name);
         }
         let found = app.connections.iter().filter(|(remote, connection)| {
             let text = self.connection_text(**remote, connection);
-            rest.iter().all(|word| contains(&text, word))
+            rest.iter().all(|word| matches_word(word, &text, **remote, connection))
         });
         let (remote, _) = found.max_by_key(|(remote, connection)| (connection.total.sum(), **remote))?;
         let words: Vec<_> = rest.into_iter().map(String::as_str).collect();
@@ -63,8 +79,19 @@ impl Search {
         }
         self.words.is_empty() || {
             let text = self.connection_text(remote, connection);
-            self.words.iter().all(|word| contains(&text, word))
+            self.words.iter().all(|word| matches_word(word, &text, remote, connection))
         }
+    }
+
+    pub(super) fn sample(&self, app: &str, remote: Option<Remote>, c: &Connection) -> bool {
+        let text = self.connection_text(remote, c);
+        self.words.iter().all(|word| {
+            if let Some(pattern) = word.strip_prefix("app:") {
+                !pattern.is_empty() && fold(app).contains(pattern)
+            } else {
+                matches_word(word, &text, remote, c)
+            }
+        })
     }
 
     pub fn port(&self, open: &OpenPort) -> bool {
@@ -84,16 +111,24 @@ impl Search {
                 format!("{} {}", country.code(), country.name(Language::English))
             }
             Destination::Network(network) => format!("AS{}", network.number),
-            Destination::LocalNetwork | Destination::Unknown => String::new(),
+            Destination::NoCountry
+            | Destination::NoNetwork
+            | Destination::LocalNetwork
+            | Destination::Unknown => String::new(),
         };
         let text = fold(&format!("{} {detail}", destination_name(destination, self.language)));
-        self.words.iter().all(|word| contains(&text, word))
+        self.words.iter().all(|word| match word.split_once(':') {
+            Some(("country", code)) => matches!(destination, Destination::Country(c) if c.code().eq_ignore_ascii_case(code)),
+            Some(("asn", value)) => matches!(destination, Destination::Network(n) if value.trim_start_matches("as").parse().ok()==Some(n.number)),
+            Some(("status", "unknown")) => *destination == Destination::Unknown,
+            _ => contains(&text, word),
+        })
     }
 
     fn connection_text(&self, remote: Option<Remote>, connection: &Connection) -> String {
         let texts = self.language.texts();
         let Some(remote) = remote else {
-            let protocol = if connection.udp_without_peer.is_zero() { "" } else { "UDP" };
+            let protocol = if exclusively_udp(connection) { "UDP" } else { "" };
             return fold(&format!("{} {} {protocol}", texts.unknown_address, texts.peer_unavailable));
         };
         let country = geo::place(remote.address).country;
@@ -115,8 +150,66 @@ impl Search {
     }
 }
 
+fn exclusively_udp(c: &Connection) -> bool {
+    !c.udp_without_peer.is_zero() && c.udp_without_peer == c.total
+}
+
+fn threshold(value: u64, expression: &str) -> bool {
+    let (op, input) = [">=", "<=", ">", "<", "="]
+        .into_iter()
+        .find_map(|op| expression.strip_prefix(op).map(|input| (op, input)))
+        .unwrap_or(("=", expression));
+    let Some(bytes) = crate::units::PLAIN.parse_bytes(input) else { return false };
+    match op {
+        ">" => value > bytes,
+        "<" => value < bytes,
+        ">=" => value >= bytes,
+        "<=" => value <= bytes,
+        _ => value == bytes,
+    }
+}
+
+/// Require all peer predicates on the same connection. In particular a
+/// mixed missing-address row must not be presented as entirely UDP.
+fn matches_word(word: &str, text: &str, remote: Option<Remote>, c: &Connection) -> bool {
+    let Some((key, value)) = word.split_once(':') else { return contains(text, word) };
+    match key {
+        "app" => false,
+        "protocol" => remote.map_or_else(
+            || value == "udp" && exclusively_udp(c),
+            |r| r.protocol.to_string().eq_ignore_ascii_case(value),
+        ),
+        "country" => remote
+            .and_then(|r| geo::place(r.address).country)
+            .is_some_and(|country| country.code().eq_ignore_ascii_case(value)),
+        "asn" => remote
+            .and_then(|r| geo::place(r.address).network)
+            .is_some_and(|n| value.trim_start_matches("as").parse().ok() == Some(n.number)),
+        "route" => matches!(
+            (value, c.route),
+            ("vpn", Some(Route::Vpn))
+                | ("wifi" | "wi-fi", Some(Route::WiFi))
+                | ("mobile", Some(Route::Mobile))
+                | ("cable" | "ethernet", Some(Route::Cable))
+        ),
+        "port" => remote.is_some_and(|r| r.port != 0 && value.parse().ok() == Some(r.port)),
+        "upload" => threshold(c.total.tx, value),
+        "download" => threshold(c.total.rx, value),
+        "status" => match value {
+            "unknown" => remote.is_none(),
+            "known" => remote.is_some(),
+            "active" => c.rate.rx + c.rate.tx > 0.,
+            "local" => remote.is_some_and(|r| geo::is_local(r.address)),
+            _ => false,
+        },
+        _ => contains(text, word), // Includes IPv6 literals.
+    }
+}
+
 pub fn destination_name(destination: &Destination, language: Language) -> &'static str {
     match destination {
+        Destination::NoCountry => language.texts().no_country,
+        Destination::NoNetwork => language.texts().no_asn,
         Destination::Unknown => language.texts().unknown_address,
         Destination::LocalNetwork => language.texts().local_network,
         Destination::Country(country) => country.name(language),
@@ -197,6 +290,29 @@ mod tests {
         named.route = Some(Route::Vpn);
         app.connections.insert(remote("9.9.9.9"), named);
         Search::new(query, Language::Turkish).app(&id, &app)
+    }
+
+    #[test]
+    fn structured_queries_match_one_peer_and_never_inflate_udp() {
+        let mut c = Connection::default();
+        c.route = Some(Route::Vpn);
+        c.total.tx = 1_500_000;
+        let matches = |query: &str, r, c: &Connection| Search::new(query, Language::English).connection(r, c);
+        assert!(matches(
+            "country:US asn:AS15169 protocol:tcp route:vpn upload:>1MB port:443",
+            remote("8.8.8.8"),
+            &c
+        ));
+        assert!(!matches("upload:>1.5MB", remote("8.8.8.8"), &c));
+        assert!(!matches("upload:>oops", None, &c));
+        assert!(matches("status:unknown", None, &c));
+        assert!(find("app:curl country:TR").is_some());
+        assert!(find("app:mail country:TR").is_none());
+        c.udp_without_peer.tx = 1;
+        assert!(!matches("protocol:udp", None, &c));
+        assert!(!matches("udp", None, &c));
+        c.udp_without_peer = c.total;
+        assert!(matches("protocol:udp", None, &c));
     }
 
     #[test]

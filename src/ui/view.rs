@@ -263,7 +263,7 @@ impl Frame<'_> {
     }
 
     /// Physical interface counters and app attribution measure different things.
-    pub fn coverage(&mut self, model: &crate::model::Model) {
+    pub fn coverage(&mut self, model: &crate::model::Model, stats: Option<&super::insights::Insights>) {
         let (t, texts) = (self.theme, self.texts);
         let header = Rect::new(MARGIN, self.layout.rates_y - 18., self.figures_end, 62.);
         if !self.hovers(header) {
@@ -288,6 +288,17 @@ impl Frame<'_> {
             )
         };
         lines.push(amounts(texts.apps, apps));
+        if let Some(stats) = stats
+            && stats.named > 0
+        {
+            lines.push(format!(
+                "{} {} · {} {}",
+                texts.apps,
+                self.units.share(stats.named as f64 / stats.seen as f64),
+                texts.address,
+                self.units.share(stats.addressed as f64 / stats.named as f64)
+            ));
+        }
         if !other.is_zero() {
             lines.push(amounts(texts.unattributed, other));
         }
@@ -1113,7 +1124,9 @@ impl Frame<'_> {
                     self.app_icon(Rect::new(row.x + 9.0, y - 11.0, 22.0, 22.0), name, "");
                 }
                 Destination::LocalNetwork => self.no_flag(flag, true),
-                Destination::Unknown => self.no_flag(flag, false),
+                Destination::NoCountry | Destination::NoNetwork | Destination::Unknown => {
+                    self.no_flag(flag, false)
+                }
             }
             let part = flow.total.sum() as f64 / sum.max(1) as f64;
             let share = self.units.share(part);
@@ -1544,7 +1557,14 @@ impl Frame<'_> {
     }
 
     /// `offer` is the label of a button that opens the settings.
-    pub fn footer(&mut self, notice: Option<Notice>, left: &str, right: &str, offer: Option<&str>) {
+    pub fn footer(
+        &mut self,
+        notice: Option<Notice>,
+        left: &str,
+        right: &str,
+        offer: Option<&str>,
+        insights: bool,
+    ) {
         let (t, footer) = (self.theme, self.layout.footer);
         self.settings_button();
         self.small_window_button();
@@ -1571,7 +1591,16 @@ impl Frame<'_> {
                 }
                 return;
             }
-            let right = self.canvas.elide(right, 12.0, end - start);
+            let mut end = end;
+            if insights {
+                let button = self.layout.footer_button(self.button_width(self.texts.insights));
+                if button.x > start + 40. {
+                    self.button(button, self.texts.insights);
+                    self.links.push((button, Link::Insights));
+                    end = button.x - 12.;
+                }
+            }
+            let right = self.canvas.elide(right, 12.0, (end - start).max(0.));
             self.label(&right, (end, y), 12.0, t.muted, Align::Right);
             return;
         };

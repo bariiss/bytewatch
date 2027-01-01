@@ -63,6 +63,14 @@ impl Builder<'_> {
         let at = Moment { date, seconds: hour * 3600 }.number();
         let selected = format!("{} – {}", clock(report.from), clock(report.to));
         self.button(&selected, Some(t.travel_minutes), t.refresh_ip, Action::TravelRefresh);
+        if report.rows().iter().any(|r| !r.summary) {
+            self.button(
+                &format!("{} · {hour:02}:00 – {hour:02}:59", t.flow_map),
+                None,
+                t.playback,
+                Action::TravelReplay,
+            );
+        }
         let minutes = (0..60u32).filter(|minute| report.minutes() & (1u64 << minute) != 0).map(|minute| {
             let stamp = at + i64::from(minute) * 60;
             (

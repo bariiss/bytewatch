@@ -32,6 +32,20 @@ impl Frame<'_> {
                 );
                 (*traffic, Some(Control::Expand(entry.app.clone())), if *expanded { "−" } else { "+" })
             }
+            LogRow::Network { destination, traffic } => {
+                let x = r.x + 20.;
+                let name = crate::ui::destination_name(destination, self.language);
+                let title = self.canvas.elide(name, bold(13.), right - x - 100.);
+                self.label(&title, (x, y - 8.), bold(13.), theme.text, Align::Left);
+                let amount = self.units.bytes(traffic.sum() as f64);
+                let detail = if let crate::model::Destination::Network(n) = destination {
+                    format!("AS{} · {amount}", n.number)
+                } else {
+                    amount
+                };
+                self.label(&detail, (x, y + 8.), 11.5, theme.muted, Align::Left);
+                (*traffic, None, "")
+            }
             LogRow::Peer(p) => {
                 self.canvas.rect(Rect::new(r.x + 28., r.y, 1.5, r.h), theme.accent, 0.36);
                 self.canvas.circle((r.x + 29., y), 3., theme.accent);

@@ -5,7 +5,7 @@ use std::time::Instant;
 #[derive(Default)]
 pub(super) struct Watch {
     checked: Option<Instant>,
-    battery: bool,
+    pub(super) battery: bool,
 }
 
 impl App {

@@ -389,6 +389,8 @@ impl Screen {
 /// What a country or network is called.
 pub fn destination(to: &Destination) -> String {
     match to {
+        Destination::NoCountry => ENGLISH.no_country.into(),
+        Destination::NoNetwork => ENGLISH.no_asn.into(),
         Destination::Unknown => ENGLISH.unknown_address.into(),
         Destination::LocalNetwork => ENGLISH.local_network.into(),
         Destination::Country(country) => country.name(Language::English).into(),

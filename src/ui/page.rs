@@ -5,6 +5,7 @@
 
 mod health;
 pub(super) mod history;
+mod insights;
 mod inspector;
 pub(super) mod monitors;
 pub(super) mod processes;
@@ -36,6 +37,12 @@ pub enum Action {
     StartInBackground(bool),
     MenuBarSpeeds(bool),
     MenuBarChart(bool),
+    Insights,
+    SaveFilter,
+    UseFilter(usize),
+    ForgetFilter(usize),
+    PanelPins(bool),
+    FlowMotion(bool),
     PanelTraffic(bool),
     PanelQuality(bool),
     MovePanel(crate::settings::Section, bool),
@@ -63,6 +70,7 @@ pub enum Action {
     TravelPage(usize),
     TravelClear,
     TravelRefresh,
+    TravelReplay,
     HistoryDays(u8),
     ReportDays(u8),
     HistoryHour(Date, u32),
@@ -179,6 +187,7 @@ pub struct State<'a> {
 
 enum Shape {
     Shortcut(String),
+    Proportion(f32, bool),
     HistoryCell(Option<f32>),
     HistoryChart(Vec<Option<u64>>),
     HealthScore(Option<u8>, bool),
@@ -238,6 +247,8 @@ impl Page {
             page.transfer_editor(app);
         } else if report == Action::PublicIp {
             page.ip_report(app);
+        } else if report == Action::Insights {
+            page.insight_report(app);
         } else if report == Action::Health {
             page.health_report(app);
         } else if report == Action::Fleet {
@@ -275,6 +286,7 @@ impl Page {
             }
             reports.push((texts.my_ip, Action::PublicIp));
             if !settings.privacy {
+                reports.push((texts.insights, Action::Insights));
                 reports.push((texts.health, Action::Health));
             }
         }
@@ -586,6 +598,9 @@ impl Builder<'_> {
                 }
             }
             self.add(Rect::new(area.right() - 42., area.y + 2., 42., 24.), Shape::Toggle(on), Some(action));
+        }
+        if s.panel_apps {
+            self.toggle(t.panel_pins, None, s.panel_pins, Action::PanelPins(!s.panel_pins));
         }
         self.toggle(t.panel_reveal_ip, None, s.panel_reveal_ip, Action::PanelRevealIp(!s.panel_reveal_ip));
     }
@@ -1323,6 +1338,13 @@ impl Frame<'_> {
                 self.canvas.circle((middle, y), 4., category.color(t));
             }
             Shape::Card => self.canvas.rounded_rect(area, 14.0, t.sheet, 1.0),
+            Shape::Proportion(part, upload) => {
+                self.canvas.rounded_rect(area, 2., t.grid, 0.8);
+                if *part > 0. {
+                    let filled = Rect { w: (area.w * part.clamp(0., 1.)).max(2.), ..area };
+                    self.canvas.rounded_rect(filled, 2., if *upload { t.upload } else { t.download }, 1.);
+                }
+            }
             Shape::Line => self.canvas.rect(area, t.grid, 0.6),
             Shape::Title(text) => self.label(text, (area.x, y), bold(TEXT), t.text, Align::Left),
             Shape::Label(text) => self.label(text, (area.x, y), TEXT, t.text, Align::Left),

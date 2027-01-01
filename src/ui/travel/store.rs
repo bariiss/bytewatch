@@ -343,6 +343,36 @@ impl Store {
         }
     }
 
+    /// Load one bounded hour once, never read files on frame ticks.
+    pub(super) fn replay(&self, hour: Hour, app: Option<&str>) -> Option<(Vec<(Moment, Row)>, bool)> {
+        let saved;
+        let bucket = if self.current == Some(hour) {
+            &self.active
+        } else {
+            saved = Bucket::read(self.folder.0.as_ref()?, hour).ok()?;
+            &saved
+        };
+        let mut entries = Vec::new();
+        for ((minute, (name, remote, route)), amount) in bucket.rows.iter().rev() {
+            if app.is_some_and(|a| a != name) {
+                continue;
+            }
+            let at = Moment { date: hour.0, seconds: hour.1 * 3600 + minute * 60 };
+            entries.push((
+                at,
+                Row {
+                    app: Some(name.clone()),
+                    summary: false,
+                    remote: *remote,
+                    route: *route,
+                    traffic: amount.traffic,
+                    quality: amount.quality,
+                },
+            ));
+        }
+        Some((entries, bucket.limited || !bucket.summaries.is_empty()))
+    }
+
     pub(super) fn query(&self, from: i64, to: i64, app: Option<&str>) -> Snapshot {
         let mut sums = BTreeMap::<Key, Amount>::new();
         let mut result = Snapshot::default();

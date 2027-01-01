@@ -743,9 +743,24 @@ extern "C" fn always_no(_: Id, _: Sel) -> i8 {
 extern "C" fn redraw_on_main(_: Id) {
     const SCALE: f32 = 2.0;
     let Some(objects) = OBJECTS.get() else { return };
+    // Read only the foreground PID on AppKit's main thread. Never retain
+    // foreground app names or poll when the sampler is stopped.
+    // SAFETY: NSWorkspace owns the current application object throughout this call.
+    let pid = unsafe {
+        let workspace = send!(class(c"NSWorkspace"), c"sharedWorkspace"; Id);
+        let front = send!(workspace, c"frontmostApplication"; Id);
+        u32::try_from(send!(front, c"processIdentifier"; i32)).ok().filter(|p| *p > 0)
+    };
+    if let Some(app) = app().as_mut() {
+        app.observe_foreground(pid);
+    }
     // A closed window is ordered out. open_window requests a fresh frame.
     // SAFETY: on the main thread with the retained NSWindow.
-    if unsafe { send!(objects.window, c"isVisible"; i8) } != 0 {
+    if unsafe {
+        send!(objects.window, c"isVisible"; i8) != 0
+            && send!(objects.window, c"isMiniaturized"; i8) == 0
+            && send!(objects.window, c"occlusionState"; usize) & 2 != 0
+    } {
         compact::edge::refresh(objects);
         redraw(objects.view);
     }

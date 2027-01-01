@@ -491,6 +491,14 @@ impl Series {
         rate
     }
 
+    /// Two contiguous, equal-length periods. Missing data is not silence.
+    pub(crate) fn upload_windows(&self) -> Option<(f64, f64)> {
+        if self.recorded < 600. || self.interval(0., 600.).any(|sample| sample.gap) {
+            return None;
+        }
+        Some((self.rate_during(0., 300.).tx * 300., self.rate_during(300., 300.).tx * 300.))
+    }
+
     fn crop(&mut self, from: f64, until: f64, duration: f64) {
         let mut history = VecDeque::new();
         let (mut rx, mut tx) = (0., 0.);
@@ -819,8 +827,10 @@ pub enum Grouping {
 /// One row of such a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Destination {
-    /// The system or the database does not tell.
+    /// No remote IP was reported.
     Unknown,
+    NoCountry,
+    NoNetwork,
     LocalNetwork,
     Country(Country),
     Network(Network),
@@ -835,7 +845,10 @@ impl End {
             Grouping::Countries => country.map(Destination::Country),
             Grouping::Networks => network.map(Destination::Network),
         };
-        found.unwrap_or(Destination::Unknown)
+        found.unwrap_or(match by {
+            Grouping::Countries => Destination::NoCountry,
+            Grouping::Networks => Destination::NoNetwork,
+        })
     }
 }
 

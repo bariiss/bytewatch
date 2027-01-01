@@ -2,7 +2,7 @@
 //!
 //! Usage: cargo run --example preview -- OUT.png [light|dark] [WIDTHxHEIGHT] [VIEW] [LANGUAGE]
 //!
-//! VIEW is one of: apps app app-map app-inspector quality app-quality search about settings languages limit
+//! VIEW is one of: apps app app-map app-inspector insights app-insights quality app-quality search about settings languages limit
 //! alerts alert slow small ports vpn vpn-app countries countries-map countries-zoom paths stream pin pick groups peers peer cables trace networks call ways menu version remote
 //! version-notice version-settings
 //! zoom history health travel sharing rates events commands processes fleet ip ip-start ip-button small-options small-selected small-empty idle settings-search
@@ -357,7 +357,16 @@ fn main() {
     }
     if matches!(
         view.as_str(),
-        "history" | "health" | "travel" | "events" | "commands" | "fleet" | "ip" | "ip-start"
+        "insights"
+            | "app-insights"
+            | "history"
+            | "health"
+            | "travel"
+            | "events"
+            | "commands"
+            | "fleet"
+            | "ip"
+            | "ip-start"
     ) {
         app.render(width, height, 1., dark);
         app.handle(Event::Key(Key::Commands));
@@ -367,6 +376,7 @@ fn main() {
                 "events" => texts.events,
                 "fleet" => texts.fleet,
                 "history" => texts.history,
+                "insights" | "app-insights" => texts.insights,
                 "health" => texts.health,
                 "travel" => texts.travel,
                 _ => texts.my_ip,

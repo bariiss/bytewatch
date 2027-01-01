@@ -528,7 +528,27 @@ impl Frame<'_> {
                 let node = &nodes[i];
                 let width = 1.3 + 13. * node.part.clamp(0., 1.).sqrt() as f32;
                 if let Some([a, b]) = visible_line(plot, source, node.center) {
-                    spoke(self.canvas, a, b, ink, width, Some(i) == focus_node, direction);
+                    let flow = rows[node.row].1;
+                    let band = if direction == Direction::Both && flow.total.rx >= flow.total.tx {
+                        theme.download
+                    } else {
+                        ink
+                    };
+                    spoke(self.canvas, a, b, band, width, Some(i) == focus_node, direction);
+                    if node.active
+                        && let Some(phase) = view.layer.and_then(|l| l.pulse)
+                    {
+                        for (position, color, active) in [
+                            (phase, theme.upload, direction != Direction::Download && flow.rate.tx > 0.),
+                            (1. - phase, theme.download, direction != Direction::Upload && flow.rate.rx > 0.),
+                        ] {
+                            if active {
+                                let p = (a.0 + (b.0 - a.0) * position, a.1 + (b.1 - a.1) * position);
+                                self.canvas.circle(p, 4., theme.surface);
+                                self.canvas.circle(p, 2.7, color);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -690,7 +710,10 @@ impl Frame<'_> {
         match shown {
             Destination::Country(country) => self.canvas.image(flag, &country.flag()),
             Destination::LocalNetwork => self.no_flag(flag, true),
-            Destination::Unknown | Destination::Network(_) => self.no_flag(flag, false),
+            Destination::NoCountry
+            | Destination::NoNetwork
+            | Destination::Unknown
+            | Destination::Network(_) => self.no_flag(flag, false),
         }
         let mut x = area.x + icon;
         self.label(&name, (x, y), name_style, theme.text, Align::Left);

@@ -9,6 +9,7 @@ use crate::model::{Protocol, Reading, Remote, Route, Traffic};
 use crate::platform::trace::{self, Trace};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
 const LIMIT: usize = 400;
 pub(super) const LINE: f32 = 46.;
@@ -19,6 +20,7 @@ pub(super) struct Layer {
     pub exit: Option<Country>,
     pub pin: Option<(f32, f32)>,
     pub expanded: bool,
+    pub pulse: Option<f32>,
 }
 
 impl Layer {
@@ -55,6 +57,9 @@ pub(super) enum Control {
     Back,
     Done,
     Pause,
+    Cycle,
+    Focus,
+    Step(bool),
     Clear,
     Search,
     Erase,
@@ -72,11 +77,13 @@ pub(super) struct Entry {
     pub destination: Destination,
     pub route: Option<Route>,
     pub traffic: Traffic,
+    pub udp_without_peer: Traffic,
     pub seconds: f64,
 }
 
 pub(super) enum LogRow<'a> {
     Sample(&'a Entry),
+    Network { destination: Destination, traffic: Traffic },
     App { entry: &'a Entry, traffic: Traffic, ips: usize, expanded: bool },
     Peer(Peer<'a>),
 }
@@ -118,8 +125,25 @@ pub(super) fn peers<'a>(entries: &[&'a Entry], name: &str) -> Vec<Peer<'a>> {
     peers.into_values().collect()
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum LogMode {
+    #[default]
+    Samples,
+    Apps,
+    Networks,
+}
+
 #[derive(Default)]
 pub(super) struct Stream {
+    pub focus: bool,
+    pub grouping: LogMode,
+    pub archive: Option<Box<super::OpenPage>>,
+    pub minute: Option<u32>,
+    pub playing: bool,
+    pub active_motion: bool,
+    frame: Option<Instant>,
+    pub motion_ok: bool,
+    limited_until: Option<i64>,
     pub trace: Option<Trace>,
     pub expanded: Option<String>,
     pub inspected_app: String,
@@ -161,6 +185,56 @@ pub(super) fn plot(layout: Layout, picking: bool) -> Rect {
 }
 
 impl Stream {
+    pub fn area(&self, layout: Layout) -> Rect {
+        let mut rect = plot(layout, self.picking);
+        if self.focus && !self.picking && self.trace.is_none() {
+            rect.h = (layout.footer.y - rect.y - 44.).max(1.);
+        }
+        rect
+    }
+
+    pub fn grouped(&self) -> bool {
+        self.country.is_some() || self.grouping != LogMode::Samples
+    }
+
+    pub fn step_minute(&mut self, forward: bool) {
+        let Some(current) = self.minute else { return };
+        let times = self.records.iter().map(|e| e.at.seconds);
+        let next =
+            if forward { times.filter(|v| *v > current).min() } else { times.filter(|v| *v < current).max() };
+        self.minute = next.or_else(|| {
+            if forward { self.records.back() } else { self.records.front() }.map(|e| e.at.seconds)
+        });
+        self.last = self.records.iter().find(|e| Some(e.at.seconds) == self.minute).map(|e| e.at);
+        self.scroll = 0.;
+        self.expanded = None;
+    }
+
+    pub fn animate(&mut self, now: Instant, allowed: bool) {
+        self.motion_ok = allowed;
+        if self.playing && self.trace.is_none() && !self.confirm && !self.picking {
+            let previous = *self.frame.get_or_insert(now);
+            if now.saturating_duration_since(previous) >= Duration::from_secs(1) {
+                if self.records.front().map(|e| e.at.seconds) == self.minute {
+                    self.playing = false;
+                } else {
+                    self.step_minute(true);
+                }
+                self.frame = Some(now);
+            }
+        }
+    }
+
+    pub fn delay(&self) -> Option<Duration> {
+        if self.trace.is_some() || self.confirm || self.picking || self.drag.is_some() {
+            return None;
+        }
+        if self.motion_ok && self.active_motion && (!self.paused || self.playing) {
+            return Some(Duration::from_millis(125));
+        }
+        self.playing.then_some(Duration::from_millis(250))
+    }
+
     pub(super) fn pick(&mut self, from_overview: bool) {
         self.picking = true;
         self.from_overview = from_overview;
@@ -185,7 +259,29 @@ impl Stream {
 
     // Expand a single application, retaining a stable top row as new samples arrive.
     pub fn rows<'a>(&self, entries: &[&'a Entry]) -> Vec<LogRow<'a>> {
-        if self.country.is_none() {
+        if self.grouping == LogMode::Networks {
+            let mut sums = HashMap::<Destination, Traffic>::new();
+            for e in entries {
+                *sums.entry(Destination::for_remote(e.remote, Grouping::Networks)).or_default() += e.traffic;
+            }
+            let mut grouped: Vec<_> = sums.into_iter().collect();
+            grouped.sort_by_key(|(d, total)| {
+                (
+                    std::cmp::Reverse(self.direction.bytes(Flow { total: *total, ..Flow::default() })),
+                    match d {
+                        Destination::Network(n) => n.number,
+                        Destination::LocalNetwork => 1,
+                        Destination::NoNetwork => 2,
+                        _ => 0,
+                    },
+                )
+            });
+            return grouped
+                .into_iter()
+                .map(|(destination, traffic)| LogRow::Network { destination, traffic })
+                .collect();
+        }
+        if !self.grouped() {
             return entries.iter().copied().map(LogRow::Sample).collect();
         }
         let mut apps = HashMap::new();
@@ -241,7 +337,9 @@ impl Stream {
             self.records.pop_back();
         }
         self.last = Some(now);
-        self.limited |= !reading.complete;
+        if self.limited_until.is_some_and(|until| now.number() >= until || now.number() < until - 60) {
+            self.limited_until = None;
+        }
         let mut incoming = reading
             .apps
             .iter()
@@ -254,12 +352,14 @@ impl Stream {
                     }
             })
             .collect::<Vec<_>>();
+        if !reading.complete || self.records.len() + incoming.len() > LIMIT {
+            self.limited_until = Some(now.number() + 60);
+        }
+        self.limited = self.limited_until.is_some();
         if incoming.len() > LIMIT {
-            self.limited = true;
             incoming.select_nth_unstable_by_key(LIMIT, |u| std::cmp::Reverse(u.traffic.sum()));
             incoming.truncate(LIMIT);
         }
-        self.limited |= self.records.len() + incoming.len() > LIMIT;
         incoming.sort_by_key(|u| u.traffic.sum());
         for usage in incoming {
             self.records.push_front(Entry {
@@ -269,6 +369,7 @@ impl Stream {
                 remote: usage.remote,
                 route: usage.route,
                 traffic: usage.traffic,
+                udp_without_peer: usage.udp_without_peer,
                 seconds,
                 destination: Destination::for_remote(usage.remote, Grouping::Countries),
             });
@@ -280,14 +381,26 @@ impl Stream {
         let mut rows = Vec::new();
         let mut flows = HashMap::<Destination, Flow>::new();
         let query = self.query.trim().to_lowercase();
+        let structured = query.contains(':').then(|| super::Search::new(&query, language));
         for e in &self.records {
-            if (self.direction == Direction::Download && e.traffic.rx == 0)
+            if self.minute.is_some_and(|minute| minute != e.at.seconds)
+                || (self.direction == Direction::Download && e.traffic.rx == 0)
                 || (self.direction == Direction::Upload && e.traffic.tx == 0)
                 || self.country.is_some_and(|c| e.destination != Destination::Country(c))
             {
                 continue;
             }
-            if !query.is_empty()
+            if let Some(search) = &structured {
+                let mut connection = crate::model::Connection::default();
+                connection.route = e.route;
+                connection.total = e.traffic;
+                connection.udp_without_peer = e.udp_without_peer;
+                connection.rate.rx = e.traffic.rx as f64 / e.seconds;
+                connection.rate.tx = e.traffic.tx as f64 / e.seconds;
+                if !search.sample(&e.app, e.remote, &connection) {
+                    continue;
+                }
+            } else if !query.is_empty()
                 && !e.app.to_lowercase().contains(&query)
                 && !super::destination_name(&e.destination, language).to_lowercase().contains(&query)
                 && !e.remote.is_some_and(|peer| peer.to_string().to_lowercase().contains(&query))
@@ -343,6 +456,16 @@ impl App {
             enabled: self.paths || self.stream.is_some(),
             exit,
             expanded: self.stream.is_some(),
+            pulse: self
+                .stream
+                .as_ref()
+                .filter(|s| {
+                    s.motion_ok && (!s.paused || s.playing) && s.trace.is_none() && !s.confirm && !s.picking
+                })
+                .map(|_| {
+                    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+                    (START.get_or_init(Instant::now).elapsed().as_secs_f32() / 2.5).fract()
+                }),
         })
     }
 
@@ -372,7 +495,12 @@ impl App {
     pub(super) fn suspend_map(&mut self) {
         if let Some(s) = self.stream.take() {
             self.links.clear();
-            if !s.from_overview && !self.settings.privacy && !self.is_remote() && !self.sharing {
+            if s.archive.is_none()
+                && !s.from_overview
+                && !self.settings.privacy
+                && !self.is_remote()
+                && !self.sharing
+            {
                 self.resume_map = Some((s.saved_zoom.unwrap_or(s.zoom), s.direction));
             }
         }
@@ -403,6 +531,46 @@ impl App {
         }
     }
 
+    pub(super) fn replay_hour(
+        &mut self,
+        data: Vec<(Moment, super::travel::Row)>,
+        limited: bool,
+        scope: Option<String>,
+    ) -> Response {
+        if self.is_remote() || self.settings.privacy || self.sharing || self.is_small() {
+            return Response::Nothing;
+        }
+        let records: VecDeque<_> = data
+            .into_iter()
+            .map(|(at, row)| Entry {
+                at,
+                app: row.app.unwrap_or_default(),
+                path: String::new(),
+                remote: row.remote,
+                route: row.route,
+                destination: Destination::for_remote(row.remote, Grouping::Countries),
+                traffic: row.traffic,
+                udp_without_peer: Traffic::default(),
+                seconds: 60.,
+            })
+            .collect();
+        let Some(last) = records.back().map(|e| e.at) else { return Response::Nothing };
+        self.stream = Some(Stream {
+            archive: self.page.take().map(Box::new),
+            scope: scope.map(Choice::Program),
+            last: Some(last),
+            minute: Some(last.seconds),
+            playing: records.front().is_some_and(|e| e.at != last),
+            paused: true,
+            records,
+            limited,
+            ..Stream::default()
+        });
+        self.links.clear();
+        self.pointer = None;
+        Response::Redraw
+    }
+
     pub(super) fn open_stream(&mut self) -> Response {
         if self.is_remote() || self.settings.privacy || self.is_small() || self.sharing {
             return Response::Nothing;
@@ -427,7 +595,7 @@ impl App {
 
     pub(super) fn stream_zoom(&mut self, at: (f32, f32), ratio: f32) -> bool {
         let mut layout = self.layout();
-        layout.plot = plot(layout, self.stream.as_ref().is_some_and(|s| s.picking));
+        layout.plot = self.stream.as_ref().map_or_else(|| plot(layout, false), |s| s.area(layout));
         if !layout.plot.contains(at) {
             return false;
         }
@@ -442,7 +610,7 @@ impl App {
 
     pub(super) fn handle_stream(&mut self, event: Event) -> Response {
         let mut layout = self.layout();
-        layout.plot = plot(layout, self.stream.as_ref().is_some_and(|s| s.picking));
+        layout.plot = self.stream.as_ref().map_or_else(|| plot(layout, false), |s| s.area(layout));
         let rtl = self.is_rtl();
         let point = |x, y| if rtl { (layout.width - x, y) } else { (x, y) };
         let Some(s) = &mut self.stream else { return Response::Nothing };
@@ -517,6 +685,8 @@ impl App {
                     Control::Erase
                 } else if let Some(app) = &s.expanded {
                     Control::Expand(app.clone())
+                } else if s.focus {
+                    Control::Focus
                 } else if s.country.is_some() {
                     Control::Unfilter
                 } else {
@@ -532,12 +702,16 @@ impl App {
                         trace.scroll = (trace.scroll + by).max(0.);
                         return Response::Redraw;
                     }
+                    if s.focus {
+                        return Response::Nothing;
+                    }
                     s.scroll = (s.scroll + by).max(0.);
                     if s.scroll > 0.
                         && s.rows(&s.filtered(self.language).0).len() as f32 * LINE
                             > layout.footer.y - layout.plot.bottom() - 44.
                     {
                         s.paused = true;
+                        s.playing = false;
                     }
                 }
             }
@@ -591,7 +765,7 @@ impl App {
                         s.extra = IpCheck::start(self.host.now, move || geo::fiber::load(&folder));
                     }
                 }
-                Control::Expand(name) if s.country.is_some() => {
+                Control::Expand(name) if s.grouped() => {
                     if s.expanded.is_none() {
                         s.group_scroll = s.scroll;
                     }
@@ -630,9 +804,37 @@ impl App {
                     self.links.clear();
                 }
                 Control::Done => {
+                    self.page = s.archive.take().map(|page| *page);
                     self.stream = None;
                     self.pointer = None;
                     self.links.clear();
+                }
+                Control::Cycle => {
+                    s.grouping = match s.grouping {
+                        LogMode::Samples if s.country.is_none() => LogMode::Apps,
+                        LogMode::Samples | LogMode::Apps => LogMode::Networks,
+                        LogMode::Networks => LogMode::Samples,
+                    };
+                    s.expanded = None;
+                    s.scroll = 0.;
+                    self.links.clear();
+                }
+                Control::Focus => {
+                    s.focus = !s.focus;
+                    s.scroll = 0.;
+                    self.links.clear();
+                }
+                Control::Step(forward) => {
+                    s.playing = false;
+                    s.step_minute(forward);
+                    self.links.clear();
+                }
+                Control::Pause if s.archive.is_some() => {
+                    s.playing = !s.playing;
+                    if s.playing && s.records.front().map(|e| e.at.seconds) == s.minute {
+                        s.step_minute(true);
+                    }
+                    s.frame = None;
                 }
                 Control::Pause => {
                     s.paused = !s.paused;
@@ -646,6 +848,7 @@ impl App {
                     s.country = None;
                     s.scroll = 0.;
                     s.limited = false;
+                    s.limited_until = None;
                     s.unfiltered_scroll = 0.;
                     s.group_scroll = 0.;
                     self.links.clear();

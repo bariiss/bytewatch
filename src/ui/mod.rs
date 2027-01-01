@@ -8,6 +8,7 @@ mod events;
 mod health;
 mod host;
 pub mod icon;
+mod insights;
 mod layout;
 mod map_zoom;
 mod navigation;
@@ -263,6 +264,7 @@ enum Link {
     Timeline(u64, u64),
     PublicIp,
     ShowAllApps,
+    Insights,
     Settings,
     App(AppId),
     /// Shows or hides the ways a program was started.
@@ -426,6 +428,7 @@ pub struct App {
     network_watch: network_watch::Watch,
     outages: outages::Monitor,
     health: health::Health,
+    insights: insights::Insights,
     network: IpCheck<Network>,
     diagnostics: IpCheck<Diagnostics>,
     speeds: speed::Results,
@@ -581,6 +584,7 @@ impl App {
             network_watch: network_watch::Watch::default(),
             outages,
             health: health::Health::default(),
+            insights: insights::Insights::default(),
             network: IpCheck::Idle,
             diagnostics: IpCheck::Idle,
             speeds: speed::Results::default(),
@@ -720,7 +724,14 @@ impl App {
             self.health.record(now, &update.reading);
         }
         let was_slow = self.live.diagnosis.finding().is_problem();
+        let analyze = !self.is_remote() && !self.settings.privacy && !self.sharing;
+        if analyze {
+            self.insights.record(&update.reading);
+        }
         self.live.apply_at(update.reading, update.seconds, Some(now));
+        if analyze {
+            self.update_spike();
+        }
         self.refresh_inspector();
         self.follow_profile();
         self.quality_transition(now, was_slow);
@@ -1433,6 +1444,7 @@ impl App {
         items.push(Item { name: texts.events, command: Command::Action(Action::Events) });
         if !self.is_remote() {
             if !self.settings.privacy {
+                items.push(Item { name: texts.insights, command: Command::Action(Action::Insights) });
                 items.push(Item { name: texts.flow_map, command: Command::Stream });
                 items.push(Item { name: texts.health, command: Command::Action(Action::Health) });
                 items.push(Item { name: texts.travel, command: Command::Action(Action::Travel) });
@@ -1750,6 +1762,7 @@ impl App {
                     open.timeline.period = timeline::Period::Marker(first, last);
                 }
             }
+            Link::Insights => return self.act(Action::Insights),
             Link::Settings => return self.show_settings(),
             Link::PublicIp => return self.act(Action::PublicIp),
             Link::ShowAllApps => return self.act(Action::ActiveOnly(false)),
@@ -1874,7 +1887,9 @@ impl App {
     }
 
     fn click(&mut self, at: (f32, f32)) -> Response {
-        let link = self.links.iter().rev().find(|(area, _)| area.contains(at));
+        let link = self.links.iter().rev().find(|(area, link)| {
+            area.contains(at) && !(self.notice.is_some() && matches!(link, Link::Insights))
+        });
         let link = link.map(|(_, link)| link.clone());
         if self.about {
             return match link {
@@ -2122,7 +2137,8 @@ impl App {
         if let Some((grouping, destination)) = self.exact_filter() {
             return Search::exact(grouping, destination, self.language);
         }
-        Search::new(self.query(), self.language)
+        let search = Search::new(self.query(), self.language);
+        if let Some(choice) = &self.selected { search.for_program(choice.name()) } else { search }
     }
 
     fn button_width(&self, label: &str) -> f32 {
@@ -2428,6 +2444,7 @@ impl App {
             | Action::TravelApp(_)
             | Action::TravelPage(_)
             | Action::TravelClear
+            | Action::TravelReplay
             | Action::TravelRefresh => return self.travel_action(action),
             Action::Processes | Action::PauseProcesses => return self.process_action(action),
             Action::Inspect(remote) => {
@@ -2548,8 +2565,45 @@ impl App {
                 return Response::Redraw;
             }
             Action::CopyIp(ip) => return self.hand_over(ip.to_string(), Response::Copy),
+            Action::Insights | Action::SaveFilter | Action::UseFilter(_) | Action::ForgetFilter(_)
+                if self.host.remote.is_some() || settings.privacy || self.sharing =>
+            {
+                return Response::Nothing;
+            }
+            Action::SaveFilter => {
+                let query = self.query().trim().to_owned();
+                let filters = &mut self.settings.saved_filters;
+                if !query.is_empty()
+                    && query.chars().count() <= LONGEST_QUERY
+                    && !filters.contains(&query)
+                    && filters.len() < 12
+                {
+                    filters.push(query);
+                }
+            }
+            Action::UseFilter(index) => {
+                let Some(query) = settings.saved_filters.get(index).cloned() else {
+                    return Response::Nothing;
+                };
+                self.page = None;
+                self.leave_range();
+                self.restore_connections();
+                if self.selected.is_none() {
+                    self.show(View::Traffic);
+                    self.group(Group::Apps);
+                }
+                *self.query_mut() = query;
+                self.start_list();
+                self.searching = false;
+                return Response::Redraw;
+            }
+            Action::ForgetFilter(index) => {
+                if index < settings.saved_filters.len() {
+                    settings.saved_filters.remove(index);
+                }
+            }
             Action::History if self.host.remote.is_some() => return Response::Nothing,
-            Action::Events | Action::History | Action::PublicIp | Action::Health => {
+            Action::Insights | Action::Events | Action::History | Action::PublicIp | Action::Health => {
                 if matches!(action, Action::PublicIp | Action::Health) {
                     self.refresh_network();
                 }
@@ -2564,6 +2618,7 @@ impl App {
                     self.travel.save();
                 }
                 settings.privacy = on;
+                self.insights = insights::Insights::default();
                 self.health = health::Health::default();
                 self.network_watch = network_watch::Watch::default();
                 self.network = IpCheck::Idle;
@@ -2648,6 +2703,7 @@ impl App {
             Action::ResetTotals => {
                 self.leave_range();
                 self.restore_connections();
+                self.insights = insights::Insights::default();
                 self.live.reset();
                 self.health = health::Health::default();
                 self.events.forget_samples();
@@ -2699,6 +2755,8 @@ impl App {
             Action::PanelLimit(on) => settings.panel_limit = on,
             Action::PanelRevealIp(on) => settings.panel_reveal_ip = on,
             Action::PanelToday(on) => settings.panel_today = on,
+            Action::PanelPins(on) => settings.panel_pins = on,
+            Action::FlowMotion(on) => settings.flow_motion = on,
             Action::PanelApps(on) => settings.panel_apps = on,
             Action::PanelIp(on) => settings.panel_ip = on,
             Action::NetworkProfile(id, profile) => return self.assign_profile(id, profile),
@@ -2978,6 +3036,10 @@ impl App {
             cursor,
             newer,
         };
+        let can_analyze = self.host.remote.is_none()
+            && !self.settings.privacy
+            && !self.sharing
+            && self.view == View::Traffic;
         if let (Some(stream), Some(layer)) = (&mut self.stream, layer) {
             stream.extra.poll(self.host.now);
             if let Some(trace) = &mut stream.trace {
@@ -3025,6 +3087,7 @@ impl App {
                 Some(Action::History) => texts.history,
                 Some(Action::Travel) => texts.travel,
                 Some(Action::PublicIp) => texts.my_ip,
+                Some(Action::Insights) => texts.insights,
                 Some(Action::Health) => texts.health,
                 Some(Action::Fleet) => texts.fleet,
                 Some(Action::Workloads) => texts.workloads,
@@ -3104,7 +3167,7 @@ impl App {
                 nothing_found(&mut frame, text);
             }
             let count = count(texts, texts.country_count, named_places(&rows), named_places(&all));
-            frame.footer(self.notice, &count, texts.show_connections, None);
+            frame.footer(self.notice, &count, texts.show_connections, None, can_analyze);
         } else if let Some((id, app)) = &selected {
             let text = frame.mask_query(&self.connection_query);
             let mut rows = found_connections(app, &search, sort);
@@ -3140,7 +3203,12 @@ impl App {
                 unnamed.for_each(|address| lookup.ask(&address));
             }
             let count = count(texts, texts.connection_count, rows.len(), app.connections.len());
-            frame.footer(self.notice, &count, origin.as_deref().unwrap_or(geo::CREDIT), offer);
+            let count = if self.saved_range.is_some() {
+                format!("{} · {} · {count}", texts.flow_live, texts.session_total)
+            } else {
+                count
+            };
+            frame.footer(self.notice, &count, origin.as_deref().unwrap_or(geo::CREDIT), offer, can_analyze);
         } else {
             let text = frame.mask_query(&self.app_query);
             if returning {
@@ -3237,7 +3305,18 @@ impl App {
                 frame.empty_list(texts.no_traffic_yet, texts.no_traffic_help);
             }
             let help = doubt.map_or(help.to_owned(), |origin| notes::origin_text(&origin, texts));
-            frame.footer(self.notice, &count(texts, counted, shown, all), &help, None);
+            let help = if !self.settings.privacy
+                && !self.sharing
+                && self.view == View::Traffic
+                && self.group == Group::Apps
+                && self.frozen.is_none()
+                && self.app_query.is_empty()
+            {
+                self.insights.spike.as_deref().unwrap_or(&help)
+            } else {
+                &help
+            };
+            frame.footer(self.notice, &count(texts, counted, shown, all), help, None, can_analyze);
         }
         let over_switch = can_switch && frame.pointer.is_some_and(|point| frame.on_country_switch(point));
         if !mapping && !over_switch && !over_marker {
@@ -3254,7 +3333,7 @@ impl App {
             }
         }
         if self.view == View::Traffic && selected.is_none() {
-            frame.coverage(model);
+            frame.coverage(model, (can_analyze && self.frozen.is_none()).then_some(&self.insights));
         }
         if let Some(card) = self.alerts.last() {
             let alert = &card.alert;
@@ -5340,6 +5419,74 @@ mod tests {
     }
 
     #[test]
+    fn insights_and_saved_queries_use_the_current_context_and_hide_private_data() {
+        let mut app = app_with_countries(&[("mail", "8.8.8.8", 100, 500)]);
+        app.app_query = "app:mail country:US".into();
+        app.render(800, 640, 1., true);
+        let button = app.links.iter().find(|(_, link)| *link == Link::Insights).unwrap().0;
+        click(&mut app, button);
+        assert_eq!(app.page.as_ref().unwrap().report, Some(Action::Insights));
+        assert!(app.page().unwrap().area_of(Action::SaveFilter).is_some());
+        app.act(Action::SaveFilter);
+        app.act(Action::SaveFilter);
+        assert_eq!(app.settings.saved_filters.len(), 1);
+        app.clear_search();
+        app.act(Action::UseFilter(0));
+        assert_eq!(app.query(), "app:mail country:US");
+        assert!(app.page.is_none());
+        app.select(Some("mail".into()));
+        app.act(Action::Insights);
+        for language in Language::ALL {
+            app.language = language;
+            app.render(560, 460, 1., false);
+            assert!(app.page().unwrap().area_of(Action::UseFilter(0)).is_some());
+        }
+        app.act(Action::ForgetFilter(0));
+        assert!(app.settings.saved_filters.is_empty());
+        app.close_page();
+        app.act(Action::Privacy(true));
+        assert_eq!(app.act(Action::Insights), Response::Nothing);
+        assert!(app.insights.background.is_empty());
+    }
+
+    #[test]
+    fn map_groups_and_focus_do_not_move_the_pause_target_or_lose_samples() {
+        let mut app = app(&["mail"]);
+        app.open_stream();
+        let mut reading = Reading { complete: true, ..Reading::default() };
+        for name in ["mail", "chat"] {
+            reading.apps.push(Usage {
+                owner: Arc::new(Owner::from(name)),
+                remote: Some(Remote { address: [8, 8, 8, 8].into(), port: 443, protocol: Protocol::Tcp }),
+                traffic: Traffic { rx: 42, tx: 2 },
+                ..Usage::default()
+            });
+        }
+        app.record_stream(Moment::default(), &reading, 1.);
+        let tap = |app: &mut App, control: stream::Control| {
+            app.render(800, 650, 1., true);
+            let area =
+                app.links.iter().find(|(_, link)| *link == Link::StreamButton(control.clone())).unwrap().0;
+            click(app, area);
+        };
+        tap(&mut app, stream::Control::Cycle);
+        let s = app.stream.as_ref().unwrap();
+        assert_eq!(s.rows(&s.filtered(app.language).0).len(), 2);
+        tap(&mut app, stream::Control::Cycle);
+        let s = app.stream.as_ref().unwrap();
+        let entries = s.filtered(app.language).0;
+        let rows = s.rows(&entries);
+        assert!(matches!(rows.as_slice(), [stream::LogRow::Network{traffic,..}] if traffic.rx==84));
+        tap(&mut app, stream::Control::Focus);
+        assert!(app.stream.as_ref().unwrap().focus);
+        key(&mut app, Key::Escape);
+        assert!(!app.stream.as_ref().unwrap().focus);
+        tap(&mut app, stream::Control::Pause);
+        assert!(app.stream.as_ref().unwrap().paused);
+        assert_eq!(app.stream.as_ref().unwrap().records.len(), 2);
+    }
+
+    #[test]
     fn traffic_log_is_bounded_filterable_and_frozen_on_inspection() {
         use crate::platform::trace::{Hop, State};
         use stream::Control;
@@ -6309,6 +6456,17 @@ mod tests {
         assert_eq!(app.scroll, app.layout().max_scroll(60, ROW));
         app.handle(Event::Scroll(-1e9));
         assert_eq!(app.scroll, 0.0);
+    }
+
+    #[test]
+    fn a_new_notice_must_not_turn_an_insights_click_into_a_permission_request() {
+        let mut app = app(&["mail"]);
+        app.render(860, 640, 1., true);
+        let (x, y) = center(app.links.iter().find(|(_, l)| *l == Link::Insights).unwrap().0);
+        app.handle(Event::Press(x, y));
+        app.notice = Some(Notice::WindowsNeedsAdmin);
+        assert_eq!(app.handle(Event::Lift(x, y)), Response::Redraw);
+        assert!(app.page.is_none());
     }
 
     #[test]
