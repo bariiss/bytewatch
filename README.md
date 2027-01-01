@@ -396,7 +396,8 @@ else on the body to move the window. The header and app rows use the latest
 sample, just like the menu bar. The menu bar shows upload above download.
 The small window shows download on the left and upload on the right.
 
-Click the gear in the small window or go to **Settings → Choose apps**.
+Click the gear in the small window for the compact picker. **Settings → Choose apps**
+opens the same controls inside the main window and keeps its size and position.
 Type to search, drag the handles to reorder your selection, and use ↓↑
 to show downloads and uploads separately. The counter shows how many of
 the 20 slots are in use.
@@ -485,13 +486,18 @@ Use **Paths** on the country map to toggle the lines. Their width reflects
 the selected direction's share. The destination percentages describe the
 remote endpoints regardless of the chosen origin.
 
+Switching tabs keeps each view’s search, ordering and position for this session.
+Select a country on the map, then an app. Use the back button or Esc to return
+one level at a time, including the map’s zoom and traffic direction.
+
 Open **Traffic map** from the map or the commands menu. A new log starts
 when you open it. Each row is a sample of transferred bytes, with a time,
 app, interface type and peer where available. Search the log, click a country
 to filter, or press Space to pause. Scrolling down freezes the list.
 The live view keeps up to 400 rows from the last 60 seconds in memory.
 A plus sign indicates limited coverage. Pausing or inspecting a peer freezes
-that snapshot. Closing the view discards it. Privacy mode, screen sharing
+that snapshot. Hiding the window discards the log. Reopening the window
+restores the map with a fresh log. **Done** closes the map. Privacy mode, screen sharing
 and remote windows disable the log.
 
 Selecting a country groups the retained samples by app. Expand an app to
@@ -727,7 +733,10 @@ menu does not start an IP lookup. See [performance measurements](docs/performanc
   Portuguese, Russian, Indonesian, Urdu, German, Japanese, Marathi, Vietnamese and
   Turkish. Bytewatch starts in the language of your system.
 - **Appearance** and **text size**
-- **Open at login**, and what happens when the window is closed
+- **Open at login** starts Bytewatch in the background when you sign in.
+  **Start in the background** also hides the window on a normal launch.
+  Use the Bytewatch menu bar or tray icon to open it. **When the window is closed**
+  controls whether monitoring continues after you close the window.
 - **Update every** 0.5, 1, 2 or 5 seconds. Longer intervals use less power.
 - **Chart shows** 1, 2, 5 or 10 minutes
 - **Speed** in bytes (MB/s) or bits (Mbps) per second

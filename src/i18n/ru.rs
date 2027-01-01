@@ -170,6 +170,8 @@ pub const TEXTS: Texts = Texts {
     larger: "Очень крупный",
     open_at_login: "Открывать при входе",
     when_window_closes: "При закрытии окна",
+    start_in_background: "Запускать в фоновом режиме",
+    start_background_help: "Нажмите значок Bytewatch, чтобы открыть окно.",
     keep_running: "Работать дальше",
     quit_app: "Завершить",
     menu_bar_speeds: "Показывать скорость в строке меню",

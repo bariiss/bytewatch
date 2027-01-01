@@ -175,12 +175,12 @@ impl App {
         self.show_panel_details();
         self.leave_range();
         self.frozen = None;
-        self.select(None);
-        self.show(super::View::Traffic);
-        self.app_query.clear();
-        self.links.clear();
         if self.live.apps.keys().any(|id| id.name == name) {
-            self.select(Some(super::Choice::Program(name.to_owned())));
+            self.open_shortcut(super::Choice::Program(name.to_owned()));
+        } else {
+            self.show(super::View::Traffic);
+            self.group(super::Group::Apps);
+            self.clear_search();
         }
     }
 

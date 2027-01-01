@@ -287,6 +287,16 @@ pub fn run(mut state: App, hidden: bool) -> Result<(), String> {
         send!(ns_app, c"setDelegate:", view => Id; ());
         let (status_button, status_menu) =
             if is_remote { (null_mut(), null_mut()) } else { status_item(view) };
+        let hidden = if hidden && status_button.is_null() {
+            // A hidden window needs a way to get back to it.
+            send!(ns_app, c"setActivationPolicy:", REGULAR => isize; i8);
+            if let Some(app) = app().as_mut() {
+                app.set_status_item(false);
+            }
+            false
+        } else {
+            hidden
+        };
         let _ = OBJECTS.set(Objects { view, window, toolbar, status_button, status_menu });
         apply_settings();
         if !hidden {
@@ -570,6 +580,7 @@ fn apply_settings() {
 }
 
 /// Titled, closable, miniaturizable, resizable, content below the title bar.
+const FULL_SCREEN: usize = 1 << 14;
 const FULL_STYLE: usize = 1 | 2 | 4 | 8 | 1 << 15;
 /// The same without a way to change the size.
 const SMALL_STYLE: usize = 1 | 2 | 1 << 15;
@@ -584,7 +595,6 @@ static SMALL: AtomicBool = AtomicBool::new(false);
 
 /// Turns the window into the full or the small one, whichever the user wants.
 fn change_window() {
-    const FULL_SCREEN: usize = 1 << 14;
     const NORMAL: isize = 0;
     const FLOATING: isize = 3;
     /// On every desktop, also next to a program in full screen.
@@ -647,6 +657,14 @@ fn change_window() {
     }
 }
 
+// The empty toolbar aligns the traffic lights with our first row in a
+// normal window. In full screen it must overlay the view on rollover rather
+// than reserving a second, blank row above the controls.
+extern "C" fn presentation(_: Id, _: Sel, _: Id, options: usize) -> usize {
+    const AUTO_HIDE_TOOLBAR: usize = 1 << 11;
+    options | AUTO_HIDE_TOOLBAR
+}
+
 extern "C" fn left_full_screen(_: Id, _: Sel, _: Id) {
     change_window();
 }
@@ -675,6 +693,7 @@ fn view_class() -> Id {
         add(c"panelIp:", panel::panel_ip as *const c_void, c"v@:@");
         add(c"panelApp:", panel::panel_app as *const c_void, c"v@:@");
         add(c"panelHover:", panel::panel_hover as *const c_void, c"v@:@");
+        add(c"window:willUseFullScreenPresentationOptions:", presentation as *const c_void, c"Q@:@Q");
         add(c"windowDidExitFullScreen:", left_full_screen as *const c_void, c"v@:@");
         add(c"openWindow:", open_window as *const c_void, c"v@:@");
         add(c"showFull:", show_full as *const c_void, c"v@:@");
@@ -1221,10 +1240,14 @@ extern "C" fn draw(view: Id, _: Sel, _: RectF) {
     // SAFETY: `bounds` returns a CGRect.
     let area = unsafe { rect_of(view, c"bounds") };
     // SAFETY: inside drawRect: the view has a window and a current context.
-    let (scale, context) = unsafe {
+    let (scale, context, full_screen) = unsafe {
         let window = send!(view, c"window"; Id);
         let current = send!(class(c"NSGraphicsContext"), c"currentContext"; Id);
-        (send!(window, c"backingScaleFactor"; f64), send!(current, c"CGContext"; Id))
+        (
+            send!(window, c"backingScaleFactor"; f64),
+            send!(current, c"CGContext"; Id),
+            send!(window, c"styleMask"; usize) & FULL_SCREEN != 0,
+        )
     };
     let width = (area.size.x * scale).round() as usize;
     let height = (area.size.y * scale).round() as usize;
@@ -1234,6 +1257,7 @@ extern "C" fn draw(view: Id, _: Sel, _: RectF) {
     let dark = is_dark(view);
     let mut app = app();
     let Some(app) = app.as_mut() else { return };
+    app.full_screen = full_screen;
     let pixels = if compact::edge::hidden() {
         app.edge_handle(width, height, scale as f32, dark)
     } else {

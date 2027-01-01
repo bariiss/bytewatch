@@ -162,6 +162,8 @@ pub const TEXTS: Texts = Texts {
     larger: "আরও বড়",
     open_at_login: "লগইনের সময় খুলুন",
     when_window_closes: "উইন্ডো বন্ধ করলে",
+    start_in_background: "ব্যাকগ্রাউন্ডে চালু করুন",
+    start_background_help: "উইন্ডো খুলতে Bytewatch আইকনে ক্লিক করুন।",
     keep_running: "চলতে থাকবে",
     quit_app: "বন্ধ হবে",
     menu_bar_speeds: "মেনু বারে গতি দেখান",

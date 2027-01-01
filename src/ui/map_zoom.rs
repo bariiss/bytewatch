@@ -201,10 +201,12 @@ impl App {
 
     /// Native windows request one more paint only while the map needs it.
     pub(crate) fn map_delay(&self) -> Option<Duration> {
-        if self.stream.as_ref().is_some_and(|s| {
-            matches!(s.extra, super::IpCheck::Waiting(_))
-                || s.trace.as_ref().is_some_and(|t| t.state == crate::platform::trace::State::Running)
-        }) {
+        if self.stream_visible()
+            && self.stream.as_ref().is_some_and(|s| {
+                matches!(s.extra, super::IpCheck::Waiting(_))
+                    || s.trace.as_ref().is_some_and(|t| t.state == crate::platform::trace::State::Running)
+            })
+        {
             return Some(Duration::from_millis(180));
         }
         if self.navigation.motion.is_some() {
@@ -253,7 +255,7 @@ impl App {
         if self.map_drag.is_some() {
             return false;
         }
-        if self.stream.is_some() {
+        if self.stream_visible() {
             return !self.sharing && self.stream_zoom(self.locate(x, y), ratio);
         }
         self.zoom_map(self.locate(x, y), ratio)

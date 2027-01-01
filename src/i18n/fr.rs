@@ -167,6 +167,8 @@ pub const TEXTS: Texts = Texts {
     larger: "Très grande",
     open_at_login: "Ouvrir à la connexion",
     when_window_closes: "À la fermeture de la fenêtre",
+    start_in_background: "Démarrer en arrière-plan",
+    start_background_help: "Cliquez sur l’icône Bytewatch pour ouvrir la fenêtre.",
     keep_running: "Rester actif",
     quit_app: "Quitter",
     menu_bar_speeds: "Afficher le débit dans la barre des menus",

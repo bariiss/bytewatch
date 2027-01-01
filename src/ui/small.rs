@@ -59,6 +59,32 @@ pub fn split_rates() -> Rect {
     Rect::new(242., 39., 38., 24.)
 }
 
+// Both pickers share the model and hit testing. Only the floating window
+// needs two rows of controls and a resize grip.
+pub fn list_left(width: f32, compact: bool) -> f32 {
+    if compact { 8. } else { (width - (width - 40.).min(640.)) / 2. }
+}
+
+pub fn full_search(width: f32) -> Rect {
+    let left = list_left(width, false);
+    Rect::new(left + 238., 54., width - 2. * left - 238. - 100., 30.)
+}
+
+pub fn picker_mode(layout: super::Layout, compact: bool, custom: bool) -> Rect {
+    let button = mode(custom);
+    if compact {
+        return button;
+    }
+    Rect { x: list_left(layout.width, false) + button.x - 10., y: layout.search.y, ..button }
+}
+
+fn picker_split(layout: super::Layout, compact: bool) -> Rect {
+    if compact {
+        return split_rates();
+    }
+    Rect { x: layout.width - list_left(layout.width, false) - 38., y: layout.search.y + 3., ..split_rates() }
+}
+
 pub const HANDLE: f32 = 30.;
 
 #[derive(Debug, Default)]
@@ -77,6 +103,8 @@ impl App {
     }
 
     pub(super) fn picker_input(&mut self, event: Event) -> Option<Response> {
+        let layout = self.layout();
+        let split = picker_split(layout, self.is_small());
         let open = self.page.as_mut()?;
         let picker = &mut open.picker;
         if picker.drag.is_some() {
@@ -111,16 +139,16 @@ impl App {
                     open.scroll = 0.;
                 }
             }
-            Event::Click(x, y) if search().contains((x, y)) => {
+            Event::Click(x, y) if layout.search.contains((x, y)) => {
                 picker.active = true;
-                if !picker.query.is_empty() && x >= search().right() - search().h {
+                if !picker.query.is_empty() && x >= layout.search.right() - layout.search.h {
                     picker.query.clear();
                     open.scroll = 0.;
                 }
             }
             Event::Click(x, y) => {
                 picker.active = false;
-                if split_rates().contains((x, y)) {
+                if split.contains((x, y)) {
                     return Some(self.act(Action::SmallSplitRates));
                 }
                 return None;
@@ -149,7 +177,7 @@ impl App {
         let Some(page) = self.page() else { return };
         let Some(open) = &mut self.page else { return };
         let y = y.clamp(list.y, (list.bottom() - 1.).max(list.y));
-        if let Some(Action::SmallApp(index)) = page.action_at((WIDTH / 2., y), open.scroll)
+        if let Some(Action::SmallApp(index)) = page.action_at((list.w / 2., y), open.scroll)
             && let Some((_, to)) = &mut open.picker.drag
             && let Some(order) =
                 self.settings.small_apps.iter().position(|name| name == &open.small_choices[index])
@@ -182,11 +210,17 @@ impl Frame<'_> {
     pub(super) fn small_options_bar(&mut self, settings: &Settings, open: &OpenPage) {
         let t = self.theme;
         let (selected, needs_app) = (settings.small_custom, open.needs_app);
-        let track = Rect { w: 2. * mode(false).w, ..mode(false) };
+        let compact = settings.small_window;
+        if !compact {
+            let title = format!("{} · {}", self.texts.small_window, self.texts.pick_apps);
+            self.page_toolbar_enabled(&title, self.texts.done, None, !needs_app);
+        }
+        let first = picker_mode(self.layout, compact, false);
+        let track = Rect { w: 2. * first.w, ..first };
         self.canvas.rounded_rect(track, 16., t.raised, 1.);
         let selected_label = if needs_app { self.texts.pick_apps } else { self.texts.small_selected };
         for (custom, label) in [(false, self.texts.small_busiest), (true, selected_label)] {
-            let area = mode(custom);
+            let area = picker_mode(self.layout, compact, custom);
             let active = custom == (selected || needs_app);
             if active {
                 self.canvas.rounded_rect(
@@ -207,20 +241,22 @@ impl Frame<'_> {
             let text = self.canvas.elide(label, size, area.w - 10.);
             self.label(&text, (area.x + area.w / 2., area.y + area.h / 2.), size, color, Align::Center);
         }
-        let button = confirm();
-        let fill = if needs_app {
-            t.raised
-        } else if self.hovers(button) {
-            t.grid
-        } else {
-            t.tint
-        };
-        let ink = if needs_app { t.neutral } else { t.on_tint };
-        self.canvas.rounded_rect(button, 16., fill, 1.);
-        self.left_to_right(button, |frame, area| {
-            let (x, y) = (area.x + 15., area.y + 15.);
-            frame.canvas.polyline(&[(x - 6., y), (x - 2., y + 4.), (x + 6., y - 5.)], 2., ink);
-        });
+        if compact {
+            let button = confirm();
+            let fill = if needs_app {
+                t.raised
+            } else if self.hovers(button) {
+                t.grid
+            } else {
+                t.tint
+            };
+            let ink = if needs_app { t.neutral } else { t.on_tint };
+            self.canvas.rounded_rect(button, 16., fill, 1.);
+            self.left_to_right(button, |frame, area| {
+                let (x, y) = (area.x + 15., area.y + 15.);
+                frame.canvas.polyline(&[(x - 6., y), (x - 2., y + 4.), (x + 6., y - 5.)], 2., ink);
+            });
+        }
         self.search(&Field {
             text: &open.picker.query,
             hint: self.texts.small_search,
@@ -228,8 +264,10 @@ impl Frame<'_> {
         });
         let count = settings.small_apps.len();
         let color = if count == usize::from(MAX_SMALL_ROWS) { t.accent } else { t.muted };
-        self.label(&format!("{count}/{MAX_SMALL_ROWS}"), (213., 51.), bold(12.), color, Align::Center);
-        let area = split_rates();
+        let area = picker_split(self.layout, compact);
+        let center = (area.x + self.layout.search.right()) / 2.;
+        let y = area.y + area.h / 2.;
+        self.label(&format!("{count}/{MAX_SMALL_ROWS}"), (center, y), bold(12.), color, Align::Center);
         let fill = if settings.small_split_rates {
             t.accent
         } else if self.hovers(area) {
@@ -239,7 +277,7 @@ impl Frame<'_> {
         };
         let ink = if settings.small_split_rates { t.on_accent } else { t.muted };
         self.canvas.rounded_rect(area, 12., fill, 1.);
-        self.label("↓↑", (area.x + area.w / 2., 51.), bold(14.), ink, Align::Center);
+        self.label("↓↑", (area.x + area.w / 2., y), bold(14.), ink, Align::Center);
     }
 
     pub(super) fn small(

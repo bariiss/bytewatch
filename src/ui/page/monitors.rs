@@ -3,7 +3,7 @@ use super::{Action, Builder, CONTROL, PADDING, Shape, TEXT};
 use crate::fleet::{self, ReadingState};
 use crate::gfx::Rect;
 use crate::model::Traffic;
-use crate::ui::{App, Event, Key, OpenPage, Response};
+use crate::ui::{App, Event, Key, Response};
 use crate::workloads::Group;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
@@ -100,14 +100,12 @@ impl Monitors {
 
 impl App {
     pub fn stop_monitors(&mut self) {
-        if self.stream.take().is_some() {
-            self.links.clear();
-        }
-        self.navigation.cancel_click();
+        self.suspend_map();
+        self.cover_map();
         let Some(open) = &mut self.page else { return };
         open.speed_test = None;
         if matches!(open.report, Some(Action::Fleet | Action::Workloads | Action::Processes)) {
-            self.page = None;
+            self.close_page();
         }
     }
 
@@ -116,8 +114,7 @@ impl App {
             return Response::Nothing;
         }
         if action == Action::Fleet || (cfg!(target_os = "linux") && action == Action::Workloads) {
-            self.show_settings();
-            self.page = Some(OpenPage { report: Some(action), ..OpenPage::default() });
+            self.show_report(action);
             return Response::Redraw;
         }
         let Some(page) = &mut self.page else { return Response::Nothing };

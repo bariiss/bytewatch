@@ -162,6 +162,8 @@ pub const TEXTS: Texts = Texts {
     larger: "Lebih besar",
     open_at_login: "Buka saat masuk",
     when_window_closes: "Saat jendela ditutup",
+    start_in_background: "Mulai di latar belakang",
+    start_background_help: "Klik ikon Bytewatch untuk membuka jendela.",
     keep_running: "Tetap berjalan",
     quit_app: "Keluar",
     menu_bar_speeds: "Tampilkan kecepatan di bilah menu",

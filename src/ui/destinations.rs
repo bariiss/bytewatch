@@ -4,6 +4,7 @@ use super::{
     destination_name, destination_query, found_destinations, map_zoom,
 };
 
+#[derive(Clone)]
 pub(super) struct SavedConnections {
     query: String,
     exact: Option<(Grouping, Destination)>,
@@ -41,6 +42,8 @@ impl App {
             self.country_map = map;
         } else if !map {
             self.restore_connections();
+        } else if self.last_step() == Some(&super::Step::AppCountry) {
+            self.previous();
         } else if self.app_map.is_none() {
             self.app_map = Some(SavedConnections {
                 query: std::mem::take(&mut self.connection_query),

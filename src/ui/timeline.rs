@@ -1,7 +1,7 @@
 //! Associate events with measurements only at collection time. Wall-clock
 //! timestamps are for display and calendar filters, never chart coordinates.
 use super::events::{Category, Entry, Events};
-use super::{Action, Alert, App, Choice, Frame, Link, Moment, Rect, Response, View, notes};
+use super::{Action, Alert, App, Choice, Frame, Link, Moment, Rect, Response, notes};
 use crate::diagnosis::Finding;
 use crate::gfx::Align;
 use crate::model::{Reading, Route};
@@ -107,10 +107,8 @@ impl App {
                     return Response::Nothing;
                 };
                 let choice = Choice::Program(name.clone());
-                self.page = None;
                 self.frozen = None;
-                self.show(View::Traffic);
-                self.select(Some(choice));
+                self.open_shortcut(choice);
             }
             _ => return Response::Nothing,
         }

@@ -162,6 +162,8 @@ pub const TEXTS: Texts = Texts {
     larger: "特大",
     open_at_login: "ログイン時に開く",
     when_window_closes: "ウインドウを閉じたとき",
+    start_in_background: "バックグラウンドで起動",
+    start_background_help: "Bytewatch のアイコンをクリックするとウインドウが開きます。",
     keep_running: "動作を続ける",
     quit_app: "終了",
     menu_bar_speeds: "メニューバーに速度を表示",

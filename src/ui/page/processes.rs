@@ -2,7 +2,7 @@
 use super::{Action, Builder, PADDING, Rect, SMALL, Shape, TEXT, fill};
 use crate::collect::Update;
 use crate::model::{Owner, Rate, Reading, Traffic};
-use crate::ui::{App, OpenPage, Response};
+use crate::ui::{App, Response};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -90,8 +90,7 @@ impl App {
             return Response::Nothing;
         }
         if action == Action::Processes {
-            self.show_settings();
-            self.page = Some(OpenPage { report: Some(action), ..OpenPage::default() });
+            self.show_report(action);
         } else if let Some(open) = self.page.as_mut().filter(|p| p.report == Some(Action::Processes))
             && open.processes.rows.is_some()
         {

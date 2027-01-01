@@ -162,6 +162,8 @@ pub const TEXTS: Texts = Texts {
     larger: "سب سے بڑا",
     open_at_login: "لاگ ان پر کھولیں",
     when_window_closes: "ونڈو بند کرنے پر",
+    start_in_background: "پس منظر میں شروع کریں",
+    start_background_help: "ونڈو کھولنے کے لیے Bytewatch کے آئیکن پر کلک کریں۔",
     keep_running: "چلتا رہے",
     quit_app: "بند ہو جائے",
     menu_bar_speeds: "مینو بار میں رفتار دکھائیں",

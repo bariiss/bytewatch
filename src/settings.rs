@@ -52,6 +52,7 @@ pub struct Settings {
     pub text_size: u32,
     /// Whether measuring continues after the window was closed.
     pub keep_running: bool,
+    pub start_in_background: bool,
     /// With both off the menu bar shows the logo.
     pub menu_bar_speeds: bool,
     pub menu_bar_chart: bool,
@@ -123,6 +124,7 @@ impl Default for Settings {
             appearance: Appearance::System,
             text_size: 100,
             keep_running: true,
+            start_in_background: false,
             menu_bar_speeds: true,
             menu_bar_chart: true,
             panel_traffic: true,
@@ -187,6 +189,7 @@ impl Settings {
                     this.appearance = found.unwrap_or_default();
                 }
                 "text_size" => this.text_size = one_of(&TEXT_SIZES, value, this.text_size),
+                "start_in_background" => this.start_in_background = value == "yes",
                 "keep_running" => this.keep_running = value != "no",
                 "menu_bar_speeds" => this.menu_bar_speeds = value != "no",
                 "menu_bar_chart" => menu_chart = Some(value == "yes"),
@@ -300,6 +303,7 @@ impl Settings {
         add("appearance", self.appearance.name());
         add("text_size", &self.text_size.to_string());
         add("keep_running", yes(self.keep_running));
+        add("start_in_background", yes(self.start_in_background));
         add("menu_bar_speeds", yes(self.menu_bar_speeds));
         add("menu_bar_chart", yes(self.menu_bar_chart));
         add("panel_traffic", yes(self.panel_traffic));
@@ -502,6 +506,7 @@ mod tests {
             appearance: Appearance::Dark,
             text_size: 115,
             keep_running: false,
+            start_in_background: true,
             menu_bar_speeds: false,
             menu_bar_chart: true,
             panel_traffic: false,

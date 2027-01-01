@@ -162,6 +162,8 @@ pub const TEXTS: Texts = Texts {
     larger: "सर्वात मोठा",
     open_at_login: "लॉगिन करताना उघडा",
     when_window_closes: "विंडो बंद केल्यावर",
+    start_in_background: "पार्श्वभूमीत सुरू करा",
+    start_background_help: "विंडो उघडण्यासाठी Bytewatch चिन्हावर क्लिक करा.",
     keep_running: "चालू ठेवा",
     quit_app: "बंद करा",
     menu_bar_speeds: "मेनू बारमध्ये वेग दाखवा",

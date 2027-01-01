@@ -162,6 +162,8 @@ pub const TEXTS: Texts = Texts {
     larger: "Maior",
     open_at_login: "Abrir ao iniciar sessão",
     when_window_closes: "Ao fechar a janela",
+    start_in_background: "Iniciar em segundo plano",
+    start_background_help: "Clique no ícone do Bytewatch para abrir a janela.",
     keep_running: "Continuar ativo",
     quit_app: "Sair",
     menu_bar_speeds: "Mostrar a velocidade na barra de menus",

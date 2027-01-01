@@ -162,6 +162,8 @@ pub const TEXTS: Texts = Texts {
     larger: "Daha büyük",
     open_at_login: "Oturum açılınca başlat",
     when_window_closes: "Pencere kapatılınca",
+    start_in_background: "Arka planda başlat",
+    start_background_help: "Pencereyi açmak için Bytewatch simgesine tıkla.",
     keep_running: "Çalışmaya devam et",
     quit_app: "Çık",
     menu_bar_speeds: "Hızı menü çubuğunda göster",

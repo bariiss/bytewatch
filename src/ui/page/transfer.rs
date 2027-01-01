@@ -84,7 +84,7 @@ impl App {
         self.page = Some(OpenPage {
             transfer_app: Some(name.to_owned()),
             report: Some(Action::Transfer(index)),
-            settings_scroll: self.page.as_ref().map(|open| open.scroll),
+            parent: self.page.take().and_then(OpenPage::settings_parent),
             ..OpenPage::default()
         });
         Response::Redraw

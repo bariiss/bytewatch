@@ -3,7 +3,7 @@
 
 mod store;
 
-use super::{Action, App, OpenPage, Response};
+use super::{Action, App, Response};
 use crate::model::{Quality, Reading, Remote, Route, Traffic};
 use crate::quota::Moment;
 pub(super) use store::Store;
@@ -127,9 +127,7 @@ impl App {
     }
 
     fn show_travel(&mut self) {
-        let settings_scroll = self.page.as_ref().map(|open| open.scroll);
-        self.show_settings();
-        self.page = Some(OpenPage { report: Some(Action::Travel), settings_scroll, ..OpenPage::default() });
+        self.show_report(Action::Travel);
     }
 
     fn latest_travel(&mut self) {

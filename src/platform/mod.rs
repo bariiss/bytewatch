@@ -35,6 +35,7 @@ pub const HIDDEN: &str = "--hidden";
 
 /// Shows the window and blocks until the user quits.
 pub fn run(app: App, hidden: bool) -> Result<(), String> {
+    let hidden = hidden || app.starts_in_background();
     os::run(app, hidden)
 }
 

@@ -162,6 +162,8 @@ pub const TEXTS: Texts = Texts {
     larger: "Lớn hơn",
     open_at_login: "Mở khi đăng nhập",
     when_window_closes: "Khi đóng cửa sổ",
+    start_in_background: "Khởi động trong nền",
+    start_background_help: "Nhấp vào biểu tượng Bytewatch để mở cửa sổ.",
     keep_running: "Tiếp tục chạy",
     quit_app: "Thoát",
     menu_bar_speeds: "Hiện tốc độ trên thanh menu",

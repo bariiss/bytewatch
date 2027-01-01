@@ -331,6 +331,8 @@ texts! {
     larger,
     open_at_login,
     when_window_closes,
+    start_in_background,
+    start_background_help,
     keep_running,
     quit_app,
     menu_bar_speeds,

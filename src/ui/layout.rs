@@ -61,8 +61,9 @@ impl Layout {
         finding: f32,
         rtl: bool,
         zoom: f32,
+        full_screen: bool,
     ) -> Self {
-        let buttons = WINDOW_BUTTONS / zoom;
+        let buttons = if full_screen { 0. } else { WINDOW_BUTTONS / zoom };
         let (before, after) = if rtl { (0.0, buttons) } else { (buttons, 0.0) };
         let toolbar_y = if buttons > 0.0 { TOOLBAR_Y / zoom } else { TOOLBAR_Y };
         let free = width - before - after - tabs.iter().sum::<f32>() - 36.0;

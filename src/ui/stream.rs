@@ -133,6 +133,10 @@ pub(super) struct Stream {
     pub editing: bool,
     pub confirm: bool,
     pub picking: bool,
+    from_overview: bool,
+    saved_zoom: Option<Zoom>,
+    unfiltered_scroll: f32,
+    group_scroll: f32,
     pub scroll: f32,
     drag: Option<((f32, f32), Option<MapClick>)>,
 }
@@ -153,6 +157,28 @@ pub(super) fn plot(layout: Layout, picking: bool) -> Rect {
 }
 
 impl Stream {
+    pub(super) fn pick(&mut self, from_overview: bool) {
+        self.picking = true;
+        self.from_overview = from_overview;
+        self.saved_zoom = Some(self.zoom);
+    }
+
+    fn restore_zoom(&mut self) {
+        if let Some(zoom) = self.saved_zoom.take() {
+            self.zoom = zoom;
+        }
+    }
+
+    fn filter_country(&mut self, country: Option<Country>) {
+        if self.country.is_none() {
+            self.unfiltered_scroll = self.scroll;
+        }
+        self.country = country;
+        self.expanded = None;
+        self.group_scroll = 0.;
+        self.scroll = if country.is_none() { self.unfiltered_scroll } else { 0. };
+    }
+
     // Expand a single application, retaining a stable top row as new samples arrive.
     pub fn rows<'a>(&self, entries: &[&'a Entry]) -> Vec<LogRow<'a>> {
         if self.country.is_none() {
@@ -316,11 +342,59 @@ impl App {
         })
     }
 
+    pub(super) fn stream_visible(&self) -> bool {
+        self.stream.is_some() && self.page.is_none() && !self.about && !self.is_small() && !self.sharing
+    }
+
+    pub(super) fn cover_map(&mut self) {
+        self.links.clear();
+        self.map_drag = None;
+        self.navigation.cancel_click();
+        if let Some(s) = &mut self.stream {
+            s.drag = None;
+            s.confirm = false;
+            s.editing = false;
+            if let Some(trace) = &mut s.trace
+                && trace.state == trace::State::Running
+            {
+                *trace = Trace::new(trace.target);
+                s.restore_zoom();
+            }
+        }
+    }
+
+    // Hiding the window stops the log and drops probes. Only presentation
+    // preferences survive, so reopening can never expose previous samples.
+    pub(super) fn suspend_map(&mut self) {
+        if let Some(s) = self.stream.take() {
+            self.links.clear();
+            if !s.from_overview && !self.settings.privacy && !self.is_remote() && !self.sharing {
+                self.resume_map = Some((s.saved_zoom.unwrap_or(s.zoom), s.direction));
+            }
+        }
+    }
+
+    pub(super) fn resume_map_if_visible(&mut self) {
+        if self.page.is_none()
+            && !self.about
+            && !self.is_small()
+            && let Some((zoom, direction)) = self.resume_map.take()
+        {
+            self.open_stream();
+            if let Some(s) = &mut self.stream {
+                s.zoom = zoom;
+                s.direction = direction;
+            }
+        }
+    }
+
     pub(super) fn record_stream(&mut self, now: Moment, reading: &Reading, seconds: f64) {
         if self.settings.privacy || self.is_remote() {
             self.stream = None;
         }
-        if let Some(stream) = &mut self.stream {
+        if self.stream_visible()
+            && let Some(stream) = &mut self.stream
+        {
             stream.record(now, reading, seconds);
         }
     }
@@ -329,6 +403,7 @@ impl App {
         if self.is_remote() || self.settings.privacy || self.is_small() || self.sharing {
             return Response::Nothing;
         }
+        self.resume_map = None;
         self.stream = Some(Stream {
             scope: self.selected.clone(),
             direction: if self.country_map && self.can_switch_map() {
@@ -414,17 +489,17 @@ impl App {
             }
             Event::Release(_) => match s.drag.take() {
                 Some((_, Some(MapClick::Filter(c)))) => {
-                    s.country = (s.country != Some(c)).then_some(c);
-                    s.expanded = None;
+                    s.filter_country((s.country != Some(c)).then_some(c));
                     self.links.clear();
-                    s.scroll = 0.;
                 }
                 Some((_, Some(MapClick::Pin(unit)))) if s.picking => {
                     self.map_pin = Some(unit);
                     self.paths = true;
                     s.picking = false;
-                    s.zoom = Zoom::default();
-                    self.map_zoom = Zoom::default();
+                    s.restore_zoom();
+                    if s.from_overview {
+                        self.stream = None;
+                    }
                     self.links.clear();
                 }
                 _ => {}
@@ -496,7 +571,7 @@ impl App {
             let Some(s) = self.stream.as_mut() else { return Response::Nothing };
             match c {
                 Control::Pick => {
-                    s.picking = true;
+                    s.pick(false);
                     self.links.clear();
                 }
                 Control::Unpin => {
@@ -513,8 +588,11 @@ impl App {
                     }
                 }
                 Control::Expand(name) if s.country.is_some() => {
+                    if s.expanded.is_none() {
+                        s.group_scroll = s.scroll;
+                    }
                     s.expanded = (s.expanded.as_ref() != Some(&name)).then_some(name);
-                    s.scroll = 0.;
+                    s.scroll = if s.expanded.is_some() { 0. } else { s.group_scroll };
                     self.links.clear();
                 }
                 Control::Inspect(name, ip)
@@ -530,13 +608,21 @@ impl App {
                 }
                 Control::Probe => {
                     if let Some(trace) = &mut s.trace {
+                        s.saved_zoom.get_or_insert(s.zoom);
                         trace.start();
                         self.links.clear();
                     }
                 }
                 Control::Back => {
-                    s.trace = None;
-                    s.inspected_app.clear();
+                    if let Some(t) = &s.trace
+                        && t.state != trace::State::Ready
+                    {
+                        s.trace = Some(Trace::new(t.target));
+                        s.restore_zoom();
+                    } else {
+                        s.trace = None;
+                        s.inspected_app.clear();
+                    }
                     self.links.clear();
                 }
                 Control::Done => {
@@ -556,6 +642,9 @@ impl App {
                     s.country = None;
                     s.scroll = 0.;
                     s.limited = false;
+                    s.unfiltered_scroll = 0.;
+                    s.group_scroll = 0.;
+                    self.links.clear();
                 }
                 Control::Search => s.editing = true,
                 Control::Erase => {
@@ -564,18 +653,23 @@ impl App {
                     s.scroll = 0.;
                 }
                 Control::Unfilter => {
-                    s.expanded = None;
-                    s.country = None;
-                    s.scroll = 0.;
+                    s.filter_country(None);
+                    self.links.clear();
                 }
                 Control::Locate if !self.ip.iter().any(|v| matches!(v, IpCheck::Waiting(_))) => {
                     s.confirm = true;
                     self.links.clear();
                 }
                 Control::Cancel => {
+                    if s.picking {
+                        s.restore_zoom();
+                    }
                     s.picking = false;
                     s.drag = None;
                     s.confirm = false;
+                    if s.from_overview {
+                        self.stream = None;
+                    }
                     self.links.clear();
                 }
                 Control::Confirm if s.confirm => {

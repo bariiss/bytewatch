@@ -33,6 +33,7 @@ pub enum Action {
     NewVersions(bool),
     AutoUpdate(bool),
     KeepRunning(bool),
+    StartInBackground(bool),
     MenuBarSpeeds(bool),
     MenuBarChart(bool),
     PanelTraffic(bool),
@@ -223,8 +224,11 @@ const FLAG: (f32, f32) = (22.0, 14.0);
 impl Page {
     pub fn report(app: &super::App, report: Action) -> Self {
         let (canvas, layout) = (&app.canvas, app.layout());
-        let width =
-            if report == Action::SmallOptions { layout.width - 16. } else { (layout.width - 40.).min(640.) };
+        let width = if report == Action::SmallOptions && app.is_small() {
+            layout.width - 16.
+        } else {
+            (layout.width - 40.).min(640.)
+        };
         let left = (layout.width - width) / 2.;
         let mut page = Builder { canvas, left, width, y: layout.page().y, card: 0, parts: Vec::new() };
         if report == Action::SmallOptions {
@@ -314,13 +318,14 @@ impl Page {
         if let Some(on) = state.open_at_login {
             page.toggle(texts.open_at_login, None, on, Action::OpenAtLogin(!on));
         }
-        if !state.is_remote {
-            let (on, help) = (settings.new_versions, Some(texts.new_versions_help));
-            page.toggle(texts.new_versions, help, on, Action::NewVersions(!on));
-            if on && state.can_auto_update {
-                let auto = settings.auto_update;
-                page.toggle(texts.auto_update, Some(texts.auto_update_help), auto, Action::AutoUpdate(!auto));
-            }
+        if state.has_status_item && !state.is_remote {
+            let on = settings.start_in_background;
+            page.toggle(
+                texts.start_in_background,
+                Some(texts.start_background_help),
+                on,
+                Action::StartInBackground(!on),
+            );
         }
         if state.has_status_item {
             let choices = [true, false];
@@ -332,6 +337,14 @@ impl Page {
                 Action::KeepRunning,
                 |keep| if keep { texts.keep_running } else { texts.quit_app }.to_owned(),
             );
+        }
+        if !state.is_remote {
+            let (on, help) = (settings.new_versions, Some(texts.new_versions_help));
+            page.toggle(texts.new_versions, help, on, Action::NewVersions(!on));
+            if on && state.can_auto_update {
+                let auto = settings.auto_update;
+                page.toggle(texts.auto_update, Some(texts.auto_update_help), auto, Action::AutoUpdate(!auto));
+            }
         }
         if state.has_status_item && state.status_item_has_text {
             let on = settings.menu_bar_speeds;
@@ -1183,6 +1196,16 @@ impl Builder<'_> {
 impl Frame<'_> {
     /// The row above the settings, which leads back.
     pub fn page_toolbar(&mut self, title: &str, done: &str, search: Option<super::Field<'_>>) {
+        self.page_toolbar_enabled(title, done, search, true);
+    }
+
+    pub(super) fn page_toolbar_enabled(
+        &mut self,
+        title: &str,
+        done: &str,
+        search: Option<super::Field<'_>>,
+        enabled: bool,
+    ) {
         let (t, button) = (self.theme, self.layout.done_button(self.button_width(done)));
         let y = button.y + button.h / 2.0;
         let x = self.layout.tab(0).x + 4.0;
@@ -1196,8 +1219,9 @@ impl Frame<'_> {
         let title = self.canvas.elide(title, bold(16.), (right - x - 10.).max(0.));
         self.label(&title, (x, y), bold(16.0), t.text, Align::Left);
         let hover = if self.hovers(button) { 0.85 } else { 1.0 };
-        self.canvas.rounded_rect(button, button.h / 2.0, t.accent, hover);
-        self.label(done, (button.x + button.w / 2.0, y), 12.0, t.on_accent, Align::Center);
+        let (fill, ink) = if enabled { (t.accent, t.on_accent) } else { (t.raised, t.muted) };
+        self.canvas.rounded_rect(button, button.h / 2.0, fill, hover);
+        self.label(done, (button.x + button.w / 2.0, y), 12.0, ink, Align::Center);
     }
 
     pub fn page(&mut self, page: &Page, scroll: f32, searching: bool) {

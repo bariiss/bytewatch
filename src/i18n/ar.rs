@@ -162,6 +162,8 @@ pub const TEXTS: Texts = Texts {
     larger: "أكبر",
     open_at_login: "الفتح عند تسجيل الدخول",
     when_window_closes: "عند إغلاق النافذة",
+    start_in_background: "البدء في الخلفية",
+    start_background_help: "انقر على أيقونة Bytewatch لفتح النافذة.",
     keep_running: "مواصلة العمل",
     quit_app: "إنهاء",
     menu_bar_speeds: "إظهار السرعة في شريط القوائم",

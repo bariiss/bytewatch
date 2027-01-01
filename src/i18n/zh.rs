@@ -162,6 +162,8 @@ pub const TEXTS: Texts = Texts {
     larger: "特大",
     open_at_login: "登录时打开",
     when_window_closes: "关闭窗口时",
+    start_in_background: "在后台启动",
+    start_background_help: "点击 Bytewatch 图标打开窗口。",
     keep_running: "继续运行",
     quit_app: "退出",
     menu_bar_speeds: "在菜单栏显示速度",
