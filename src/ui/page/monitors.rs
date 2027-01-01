@@ -100,6 +100,9 @@ impl Monitors {
 
 impl App {
     pub fn stop_monitors(&mut self) {
+        if self.stream.take().is_some() {
+            self.links.clear();
+        }
         self.navigation.cancel_click();
         let Some(open) = &mut self.page else { return };
         open.speed_test = None;

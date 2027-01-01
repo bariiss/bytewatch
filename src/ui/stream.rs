@@ -1,0 +1,438 @@
+//! In-memory measurements for the dedicated traffic map. Never persisted,
+//! exported or populated from a remote host.
+use super::{
+    App, Choice, Destination, Event, Flow, Grouping, IpCheck, Key, Layout, Link, Moment, Rect, Response,
+    map_zoom::{self, Direction, Zoom},
+};
+use crate::geo::{self, Country};
+use crate::model::{Reading, Remote, Route, Traffic};
+use crate::platform::trace::{self, Trace};
+use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
+
+const LIMIT: usize = 400;
+pub(super) const LINE: f32 = 46.;
+
+#[derive(Clone, Copy)]
+pub(super) struct Layer {
+    pub enabled: bool,
+    pub exit: Option<Country>,
+    pub missing: bool,
+    pub expanded: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Control {
+    Fiber,
+    Inspect(IpAddr),
+    Probe,
+    Back,
+    Done,
+    Pause,
+    Clear,
+    Search,
+    Erase,
+    Unfilter,
+    Locate,
+    Confirm,
+    Cancel,
+}
+
+pub(super) struct Entry {
+    pub at: Moment,
+    pub app: String,
+    pub remote: Option<Remote>,
+    pub destination: Destination,
+    pub route: Option<Route>,
+    pub traffic: Traffic,
+    pub seconds: f64,
+}
+
+#[derive(Default)]
+pub(super) struct Stream {
+    pub trace: Option<Trace>,
+    pub fiber: bool,
+    pub extra: IpCheck<Vec<geo::fiber::Edge>>,
+    pub records: VecDeque<Entry>,
+    last: Option<Moment>,
+    pub scope: Option<Choice>,
+    pub country: Option<Country>,
+    pub direction: Direction,
+    pub zoom: Zoom,
+    pub paused: bool,
+    pub limited: bool,
+    pub query: String,
+    pub editing: bool,
+    pub confirm: bool,
+    pub scroll: f32,
+    drag: Option<((f32, f32), Option<Country>)>,
+}
+
+pub(super) fn plot(layout: Layout) -> Rect {
+    Rect::new(
+        0.,
+        layout.title_bar().bottom(),
+        layout.width,
+        (layout.footer.bottom() * 0.46)
+            .clamp(156., 530.)
+            .min((layout.width - 202.).max(200.) / geo::MAP_ASPECT + 12.),
+    )
+}
+
+impl Stream {
+    pub fn cables(&self) -> Option<&[geo::fiber::Edge]> {
+        self.fiber.then_some(match &self.extra {
+            IpCheck::Finished(Some(lines), _) => lines.as_slice(),
+            _ => &[],
+        })
+    }
+
+    fn record(&mut self, now: Moment, reading: &Reading, seconds: f64) {
+        if self.paused || self.trace.is_some() || !seconds.is_finite() || seconds <= 0. {
+            return;
+        }
+        while self.records.back().is_some_and(|e| !(0..60).contains(&(now.number() - e.at.number()))) {
+            self.records.pop_back();
+        }
+        self.last = Some(now);
+        self.limited |= !reading.complete;
+        let mut incoming = reading
+            .apps
+            .iter()
+            .filter(|u| {
+                !u.traffic.is_zero()
+                    && match &self.scope {
+                        None => true,
+                        Some(Choice::Program(name)) => name == &u.owner.app.name,
+                        Some(Choice::Way(id)) => id == &u.owner.app,
+                    }
+            })
+            .collect::<Vec<_>>();
+        if incoming.len() > LIMIT {
+            self.limited = true;
+            incoming.select_nth_unstable_by_key(LIMIT, |u| std::cmp::Reverse(u.traffic.sum()));
+            incoming.truncate(LIMIT);
+        }
+        self.limited |= self.records.len() + incoming.len() > LIMIT;
+        incoming.sort_by_key(|u| u.traffic.sum());
+        for usage in incoming {
+            self.records.push_front(Entry {
+                at: now,
+                app: usage.owner.app.name.clone(),
+                remote: usage.remote,
+                route: usage.route,
+                traffic: usage.traffic,
+                seconds,
+                destination: Destination::for_remote(usage.remote, Grouping::Countries),
+            });
+        }
+        self.records.truncate(LIMIT);
+    }
+
+    pub(super) fn filtered(&self, language: super::Language) -> (Vec<&Entry>, Vec<(Destination, Flow)>) {
+        let mut rows = Vec::new();
+        let mut flows = HashMap::<Destination, Flow>::new();
+        let query = self.query.trim().to_lowercase();
+        for e in &self.records {
+            if (self.direction == Direction::Download && e.traffic.rx == 0)
+                || (self.direction == Direction::Upload && e.traffic.tx == 0)
+                || self.country.is_some_and(|c| e.destination != Destination::Country(c))
+            {
+                continue;
+            }
+            if !query.is_empty()
+                && !e.app.to_lowercase().contains(&query)
+                && !super::destination_name(&e.destination, language).to_lowercase().contains(&query)
+                && !e.remote.is_some_and(|peer| peer.to_string().to_lowercase().contains(&query))
+                && !e.route.is_some_and(|r| {
+                    super::search::route_name(r, language.texts()).to_lowercase().contains(&query)
+                })
+            {
+                continue;
+            }
+            let flow = flows.entry(e.destination).or_default();
+            flow.total += e.traffic;
+            if self.last == Some(e.at) {
+                flow.rate.rx += e.traffic.rx as f64 / e.seconds;
+                flow.rate.tx += e.traffic.tx as f64 / e.seconds;
+            }
+            rows.push(e);
+        }
+        let mut places = flows.into_iter().collect::<Vec<_>>();
+        places.sort_by(|(a, x), (b, y)| {
+            self.direction
+                .bytes(*y)
+                .cmp(&self.direction.bytes(*x))
+                .then_with(|| super::destination_name(a, language).cmp(super::destination_name(b, language)))
+        });
+        (rows, places)
+    }
+}
+
+impl App {
+    // A public address describes the observed exit, not the device location.
+    // Avoid choosing between conflicting IPv4 and IPv6 observations.
+    pub(super) fn stream_layer(&self) -> Option<Layer> {
+        if self.settings.privacy || self.is_remote() {
+            return None;
+        }
+        let mut exit = None;
+        if !self.ip_is_stale() && !self.ip.iter().any(|v| matches!(v, IpCheck::Waiting(_))) {
+            for check in &self.ip {
+                if let IpCheck::Finished(Some(info), _) = check
+                    && let Some(c) = geo::place(info.public).country
+                    && geo::world().centroid(c).is_some()
+                {
+                    if exit.is_some_and(|old| old != c) {
+                        exit = None;
+                        break;
+                    }
+                    exit = Some(c);
+                }
+            }
+        }
+        let missing = exit.is_none() && self.ip.iter().any(|v| matches!(v, IpCheck::Finished(..)));
+        Some(Layer {
+            missing,
+            enabled: self.paths || self.stream.is_some(),
+            exit,
+            expanded: self.stream.is_some(),
+        })
+    }
+
+    pub(super) fn record_stream(&mut self, now: Moment, reading: &Reading, seconds: f64) {
+        if self.settings.privacy || self.is_remote() {
+            self.stream = None;
+        }
+        if let Some(stream) = &mut self.stream {
+            stream.record(now, reading, seconds);
+        }
+    }
+
+    pub(super) fn open_stream(&mut self) -> Response {
+        if self.is_remote() || self.settings.privacy || self.is_small() || self.sharing {
+            return Response::Nothing;
+        }
+        self.stream = Some(Stream {
+            scope: self.selected.clone(),
+            direction: if self.country_map && self.can_switch_map() {
+                self.navigation.direction
+            } else {
+                Direction::Both
+            },
+            ..Stream::default()
+        });
+        self.menu = None;
+        self.map_drag = None;
+        self.navigation.cancel_click();
+        self.pointer = None;
+        self.links.clear();
+        Response::Redraw
+    }
+
+    pub(super) fn stream_zoom(&mut self, at: (f32, f32), ratio: f32) -> bool {
+        let mut layout = self.layout();
+        layout.plot = plot(layout);
+        if !layout.plot.contains(at) {
+            return false;
+        }
+        let anchor = self.map_point(at);
+        let Some(stream) = &mut self.stream else { return false };
+        if stream.confirm {
+            return false;
+        }
+        stream.zoom.scale(layout, anchor, ratio);
+        true
+    }
+
+    pub(super) fn handle_stream(&mut self, event: Event) -> Response {
+        let mut layout = self.layout();
+        layout.plot = plot(layout);
+        let rtl = self.is_rtl();
+        let point = |x, y| if rtl { (layout.width - x, y) } else { (x, y) };
+        let Some(s) = &mut self.stream else { return Response::Nothing };
+        let mut control = None;
+        match event {
+            Event::Click(x, y) => {
+                let hit = self.links.iter().rev().find(|(r, _)| r.contains((x, y))).map(|(_, l)| l);
+                s.editing = false;
+                s.drag = None;
+                match hit {
+                    Some(Link::StreamButton(c)) => control = Some(*c),
+                    _ if s.confirm => control = Some(Control::Cancel),
+                    Some(Link::MapDirection(direction)) => {
+                        s.direction = *direction;
+                        s.scroll = 0.;
+                    }
+                    Some(Link::MapZoom(action)) => s.zoom.step(layout, *action),
+                    _ if layout.plot.contains((x, y)) => {
+                        let country = match hit {
+                            Some(Link::Destination(Destination::Country(c))) => Some(*c),
+                            _ => None,
+                        };
+                        s.drag = Some((point(x, y), country));
+                    }
+                    None if layout.title_bar().contains((x, y)) => return Response::MoveWindow,
+                    _ => {}
+                }
+            }
+            Event::PointerMoved(x, y) => {
+                self.pointer = Some((x, y));
+                let to = point(x, y);
+                if let Some((last, _)) = s.drag {
+                    let delta = (to.0 - last.0, to.1 - last.1);
+                    if delta.0.hypot(delta.1) > 3. {
+                        s.zoom.pan(layout, delta);
+                        s.drag = Some((to, None));
+                    }
+                }
+            }
+            Event::PointerLeft => {
+                self.pointer = None;
+                s.drag = None;
+            }
+            Event::Release(_) => {
+                if let Some((_, Some(c))) = s.drag.take() {
+                    s.country = (s.country != Some(c)).then_some(c);
+                    s.scroll = 0.;
+                }
+            }
+            Event::Key(Key::Escape) => {
+                control = Some(if s.confirm {
+                    Control::Cancel
+                } else if s.trace.is_some() {
+                    Control::Back
+                } else if s.editing || !s.query.is_empty() {
+                    Control::Erase
+                } else if s.country.is_some() {
+                    Control::Unfilter
+                } else {
+                    Control::Done
+                })
+            }
+            _ if s.confirm => return Response::Nothing,
+            Event::Scroll(by) => {
+                if let Some(at) = self.pointer.filter(|p| layout.plot.contains(*p)) {
+                    self.stream_zoom(at, (-by / 200.).exp());
+                } else {
+                    if let Some(trace) = &mut s.trace {
+                        trace.scroll = (trace.scroll + by).max(0.);
+                        return Response::Redraw;
+                    }
+                    s.scroll = (s.scroll + by).max(0.);
+                    if s.scroll > 0.
+                        && s.filtered(self.language).0.len() as f32 * LINE
+                            > layout.footer.y - layout.plot.bottom() - 44.
+                    {
+                        s.paused = true;
+                    }
+                }
+            }
+            Event::Key(Key::Space) if s.trace.is_none() && !s.editing => control = Some(Control::Pause),
+            Event::Key(Key::Find) if s.trace.is_none() => control = Some(Control::Search),
+            Event::Key(Key::Backspace) if s.trace.is_none() => {
+                s.query.pop();
+                s.editing = true;
+                s.scroll = 0.;
+            }
+            Event::Key(Key::Enter) => s.editing = false,
+            Event::Key(Key::Small) => return self.show_small(true),
+            Event::Key(Key::Settings) => return self.show_settings(),
+            Event::Text(c) if !s.editing && matches!(c, '+' | '=' | '-' | '0') => s.zoom.step(
+                layout,
+                match c {
+                    '0' => map_zoom::Action::Reset,
+                    '-' => map_zoom::Action::Out,
+                    _ => map_zoom::Action::In,
+                },
+            ),
+            Event::Text(c)
+                if s.trace.is_none() && !c.is_control() && s.query.len() < super::LONGEST_QUERY =>
+            {
+                s.editing = true;
+                s.query.push(c);
+                s.scroll = 0.;
+            }
+            _ => return Response::Nothing,
+        }
+        if let Some(c) = control {
+            let Some(s) = self.stream.as_mut() else { return Response::Nothing };
+            match c {
+                Control::Fiber => {
+                    s.fiber = !s.fiber;
+                    if s.fiber
+                        && !matches!(s.extra, IpCheck::Waiting(_))
+                        && let Some(folder) = self.host.folder.0.clone()
+                    {
+                        s.extra = IpCheck::start(self.host.now, move || geo::fiber::load(&folder));
+                    }
+                }
+                Control::Inspect(ip)
+                    if trace::allowed(ip)
+                        && s.records.iter().any(|r| r.remote.is_some_and(|p| p.address == ip)) =>
+                {
+                    s.trace = Some(Trace::new(ip));
+                    self.links.clear();
+                }
+                Control::Probe => {
+                    if let Some(trace) = &mut s.trace {
+                        trace.start();
+                        self.links.clear();
+                    }
+                }
+                Control::Back => {
+                    s.trace = None;
+                    self.links.clear();
+                }
+                Control::Done => {
+                    self.stream = None;
+                    self.pointer = None;
+                    self.links.clear();
+                }
+                Control::Pause => {
+                    s.paused = !s.paused;
+                    if !s.paused {
+                        s.scroll = 0.;
+                    }
+                }
+                Control::Clear => {
+                    s.records.clear();
+                    s.country = None;
+                    s.scroll = 0.;
+                    s.limited = false;
+                }
+                Control::Search => s.editing = true,
+                Control::Erase => {
+                    s.query.clear();
+                    s.editing = false;
+                    s.scroll = 0.;
+                }
+                Control::Unfilter => {
+                    s.country = None;
+                    s.scroll = 0.;
+                }
+                Control::Locate if !self.ip.iter().any(|v| matches!(v, IpCheck::Waiting(_))) => {
+                    s.confirm = true;
+                    self.links.clear();
+                }
+                Control::Cancel => {
+                    s.confirm = false;
+                    self.links.clear();
+                }
+                Control::Confirm if s.confirm => {
+                    s.confirm = false;
+                    self.links.clear();
+                    if !self.settings.privacy
+                        && !self.is_remote()
+                        && !self.ip.iter().any(|v| matches!(v, IpCheck::Waiting(_)))
+                    {
+                        self.refresh_network();
+                        self.lookup_ip();
+                    }
+                }
+                _ => {}
+            }
+        }
+        Response::Redraw
+    }
+}

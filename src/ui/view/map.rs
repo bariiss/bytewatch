@@ -50,8 +50,36 @@ fn bubble_radius(part: f64) -> f32 {
     (17.0 * part.clamp(0.0, 1.0).sqrt() as f32).max(2.8)
 }
 
-fn on_map(map: Rect, (x, y): (f32, f32)) -> (f32, f32) {
+pub(super) fn on_map(map: Rect, (x, y): (f32, f32)) -> (f32, f32) {
     (map.x + x * map.w, map.y + y * map.h)
+}
+
+/// Clip long strokes before allocating a coverage bitmap, including at 8× zoom.
+/// Keep the widest stroke's end caps outside the visible plot.
+pub(super) fn visible_line(plot: Rect, a: (f32, f32), b: (f32, f32)) -> Option<[(f32, f32); 2]> {
+    let (mut start, mut end) = (0f32, 1f32);
+    for (x, y, low, high) in
+        [(a.0, b.0, plot.x - 10., plot.right() + 10.), (a.1, b.1, plot.y - 10., plot.bottom() + 10.)]
+    {
+        if x.min(y) > high || x.max(y) < low {
+            return None;
+        }
+        if x != y {
+            let (left, right) = ((low - x) / (y - x), (high - x) / (y - x));
+            start = start.max(left.min(right));
+            end = end.min(left.max(right));
+        }
+    }
+    let at = |t| (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1));
+    (start <= end).then(|| [at(start), at(end)])
+}
+
+#[test]
+fn zoomed_lines_are_bounded_before_rasterization() {
+    let plot = Rect::new(0., 0., 128., 64.);
+    assert_eq!(visible_line(plot, (-1024., 32.), (1024., 32.)), Some([(-10., 32.), (138., 32.)]));
+    assert_eq!(visible_line(plot, (64., 1024.), (64., -1024.)), Some([(64., 74.), (64., -10.)]));
+    assert_eq!(visible_line(plot, (-30., 15.), (-30., 4096.)), None);
 }
 
 // Clip before rasterizing. At 8× a bitmap of the entire world would use
@@ -246,10 +274,23 @@ impl Frame<'_> {
         view: MapView,
         pointer_row: Option<usize>,
         avoid: Rect,
+        cables: Option<&[geo::fiber::Edge]>,
     ) -> MapResult {
         let (world, layout, plot) = (geo::world(), self.layout, self.layout.plot);
         let (map, direction) = (view.zoom.bounds(layout), view.direction);
         let (theme, mirrored) = (self.theme, self.canvas.mirror);
+        let origin = view.layer.filter(|l| l.enabled).map(|layer| {
+            layer
+                .exit
+                .and_then(|c| world.centroid(c))
+                .map(|p| on_map(map, p))
+                .unwrap_or_else(|| device_anchor(plot, mirrored))
+        });
+        let ink = match direction {
+            Direction::Download => theme.download,
+            _ => 0xf58b28,
+        };
+        let accent = if origin.is_some() { ink } else { theme.accent };
         let mut nodes: Vec<Node> = Vec::new();
         if !self.privacy {
             for (row, (destination, flow)) in rows.iter().enumerate() {
@@ -267,7 +308,11 @@ impl Frame<'_> {
                     part,
                     active: direction.active(*flow),
                     center: on_map(map, unit),
-                    radius: bubble_radius(part),
+                    radius: if origin.is_some() {
+                        4. + 19. * part.clamp(0., 1.).sqrt() as f32
+                    } else {
+                        bubble_radius(part)
+                    },
                 });
             }
         }
@@ -308,7 +353,7 @@ impl Frame<'_> {
         let first_link = self.links.len();
 
         // Labels keep clear of the legend too.
-        let legend = (!nodes.is_empty() && !zoomed)
+        let legend = (!nodes.is_empty() && !zoomed && view.layer.is_none_or(|l| !l.enabled && plot.h > 196.))
             .then(|| legend_area(layout, map, mirrored))
             .flatten()
             .and_then(|area| {
@@ -352,6 +397,13 @@ impl Frame<'_> {
             label_order.insert(0, at);
         }
         let mut placed: Vec<Rect> = Vec::new();
+        if let Some((x, y)) = origin {
+            placed.push(Rect::new(x - 18., y - 18., 36., 36.));
+        }
+        if let Some(layer) = view.layer {
+            let side = Rect::new(8., plot.y, 142., if layer.expanded { 89. } else { 78. });
+            placed.push(if mirrored { self.canvas.flip(side) } else { side });
+        }
         placed.push(Rect::new(avoid.x - 6., avoid.y - 6., avoid.w + 12., avoid.h + 12.));
         if let Some(legend) = &legend {
             placed.push(Rect {
@@ -426,6 +478,29 @@ impl Frame<'_> {
             .collect();
         self.canvas.polygons(all, land, 1.0);
 
+        if let Some(lines) = cables {
+            // Batch strokes in one pass. Adjacent pieces overlap by half a pixel.
+            let segments = geo::fiber::BASE
+                .iter()
+                .chain(lines)
+                .filter_map(|&(a, b)| {
+                    let [(x, y), (u, v)] = visible_line(plot, on_map(map, a), on_map(map, b))?;
+                    let length = (u - x).hypot(v - y);
+                    if length < 0.001 {
+                        return None;
+                    }
+                    let (dx, dy) = ((u - x) * 0.64 / length, (v - y) * 0.64 / length);
+                    Some(vec![
+                        (x - dx - dy, y - dy + dx),
+                        (u + dx - dy, v + dy + dx),
+                        (u + dx + dy, v + dy - dx),
+                        (x - dx + dy, y - dy - dx),
+                    ])
+                })
+                .collect();
+            self.canvas.polygons(segments, 0x21b8c8, 0.82);
+        }
+
         if !nodes.is_empty() {
             let mut seen: Vec<Country> = Vec::new();
             let mut tinted: Vec<Vec<(f32, f32)>> = Vec::new();
@@ -435,19 +510,31 @@ impl Frame<'_> {
                     tinted.extend(outlines_of(map, plot, node.country));
                 }
             }
-            self.canvas.polygons(tinted, theme.accent, 0.30);
+            self.canvas.polygons(tinted, accent, if origin.is_some() { 0.10 } else { 0.30 });
         }
         if let Some(at) = focus_node {
             let node = &nodes[at];
             let outline = outlines_of(map, plot, node.country);
             if !outline.is_empty() {
-                self.canvas.polygons(outline.clone(), theme.accent, 0.62);
+                self.canvas.polygons(outline.clone(), accent, if origin.is_some() { 0.20 } else { 0.62 });
                 for line in outline {
                     let mut line = line;
                     if let Some(&first) = line.first() {
                         line.push(first);
                     }
                     self.canvas.polyline(&line, 0.9, theme.text);
+                }
+            }
+        }
+
+        if let Some(source) = origin {
+            // Exactly one spoke per destination. Draw thinner spokes last
+            // so they remain distinct where several routes leave the hub.
+            for &i in order.iter().filter(|&&i| Some(i) != focus_node).chain(focus_node.iter()) {
+                let node = &nodes[i];
+                let width = 1.3 + 13. * node.part.clamp(0., 1.).sqrt() as f32;
+                if let Some([a, b]) = visible_line(plot, source, node.center) {
+                    spoke(self.canvas, a, b, ink, width, Some(i) == focus_node, direction);
                 }
             }
         }
@@ -466,9 +553,12 @@ impl Frame<'_> {
                 r + 1.6
             };
             self.canvas.circle(center, outer, theme.surface);
-            self.canvas.circle(center, r, theme.accent);
+            self.canvas.circle(center, r, accent);
+            if origin.is_some() {
+                self.canvas.circle(center, (r * 0.28).max(1.8), 0x24190f);
+            }
             if node.active {
-                ring(self.canvas, center, r + 2.0, 1.1, theme.accent);
+                ring(self.canvas, center, r + 2.0, 1.1, accent);
             }
             if focused {
                 ring(self.canvas, center, r + 4.1, 1.15, theme.text);
@@ -484,6 +574,13 @@ impl Frame<'_> {
             self.links.push((hit, Link::Destination(node.destination)));
         }
 
+        if let Some((x, y)) = origin {
+            self.canvas.circle((x, y), 13., theme.surface);
+            ring(self.canvas, (x, y), 12., 1.5, theme.text);
+            self.canvas.circle((x, y), 9., ink);
+            self.canvas.circle((x, y), 5., 0x24190f);
+            self.canvas.circle((x, y), 2.5, 0xffffff);
+        }
         // Labels sit on top of the map and its circles.
         for label in &labels {
             let node = &nodes[label.node];
@@ -614,6 +711,49 @@ impl Frame<'_> {
             x += self.canvas.text_width(caption, caption_style) + 5.0;
             self.label(value, (x, y), value_style, theme.text, Align::Left);
             x += self.canvas.text_width(value, value_style);
+        }
+    }
+}
+
+fn device_anchor(plot: Rect, mirrored: bool) -> (f32, f32) {
+    let x = if plot.h < 102. { 148. } else { 123. };
+    (if mirrored { plot.right() - x } else { x }, plot.bottom() - 17.)
+}
+
+/// Single origin, one tapered band per country. Aggregated endpoints in
+/// the exit country share its marker and need no fictitious route.
+fn spoke(
+    canvas: &mut Canvas,
+    home: (f32, f32),
+    end: (f32, f32),
+    ink: Color,
+    width: f32,
+    highlight: bool,
+    direction: Direction,
+) {
+    let (dx, dy) = (end.0 - home.0, end.1 - home.1);
+    let len = dx.hypot(dy);
+    if len < 1. {
+        return;
+    }
+    let (along, across) = ((dx / len, dy / len), (-dy / len, dx / len));
+    let p = |d: f32, w: f32| (home.0 + d * along.0 + w * across.0, home.1 + d * along.1 + w * across.1);
+    let (a, b) = (width * 0.56, width * 0.40);
+    canvas.polygon(
+        vec![p(0., a), p(len, b), p(len, -b), p(0., -a)],
+        ink,
+        if highlight { 0.86 } else { 0.56 },
+    );
+    for sign in [-1., 1.] {
+        canvas.polyline(&[p(0., sign * a), p(len, sign * b)], 0.65, ink);
+    }
+    if direction != Direction::Both && len > 56. {
+        let side = if direction == Direction::Upload { 1. } else { -1. };
+        let mid = len * 0.55;
+        let wing = mid - side * 4.;
+        canvas.polygon(vec![p(mid + side * 5., 0.), p(wing, 5.), p(wing, -5.)], ink, 1.);
+        if width > 5. {
+            canvas.polyline(&[p(wing, 3.), p(mid + side * 1.5, 0.), p(wing, -3.)], 1.2, 0x24190f);
         }
     }
 }

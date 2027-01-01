@@ -20,6 +20,7 @@ mod origin;
 mod power;
 mod speed;
 pub mod terminal;
+pub(crate) mod trace;
 mod update;
 
 use crate::collect::site_name;

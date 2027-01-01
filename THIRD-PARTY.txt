@@ -53,3 +53,18 @@ https://creativecommons.org/licenses/by/4.0/
 
 World map shapes and label points from Natural Earth (https://www.naturalearthdata.com),
 public domain.
+
+Subsea cable overlay (data/fiber.bin)
+
+EMODnet Human Activities, Telecommunication Cables, 21 December 2026.
+European Marine Observation and Data Network (EMODnet).
+Source layers in this edition include DE BSH CONTIS, ES CICA, FR SIGCables,
+MT IOI MOC and UK OGA. See the dataset record for provider and coverage details.
+https://emodnet.ec.europa.eu/geonetwork/srv/api/records/39ebe289-410b-4a5d-88a4-51bfcde538de
+
+Creative Commons Attribution 4.0 International (CC BY 4.0)
+https://creativecommons.org/licenses/by/4.0/
+
+Bytewatch converted the WGS84 shapefile lines to display segments, rounded
+coordinates to 0.1 degree, removed attributes, duplicate segments and
+large discontinuities, and packed the result for offline use.

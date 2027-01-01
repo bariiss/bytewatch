@@ -11,6 +11,7 @@ pub enum Command {
     Action(super::page::Action),
     /// Shows the map or the chart in the countries view.
     CountryMap(bool),
+    Stream,
     Settings,
     /// The same as a click on the row.
     Open(Target),

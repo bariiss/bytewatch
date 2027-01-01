@@ -3,6 +3,7 @@
 //! The answers come from data inside the program, so no address is ever sent to
 //! a lookup service. `examples/pack.rs` writes the files read here.
 
+pub(crate) mod fiber;
 mod flags;
 mod networks;
 mod world;

@@ -61,7 +61,8 @@ start off. [My IP](#my-ip) contacts ipify.org on request or if you explicitly
 enable refresh on network changes. The optional speed test contacts Cloudflare.
 Its separate connection test resolves example.com and pings the local IPv4 gateway.
 [Outage monitoring](#outage-monitoring) is off by default and checks two public
-IPv4 addresses and DNS when enabled.
+IPv4 addresses and DNS when enabled. [Trace route](#traffic-map-and-route-checks)
+sends ICMP only after you select an observed peer and start the check.
 A window about
 [another computer](#another-computer) uses the SSH connection that you ask for. An
 [AI assistant](#ai-assistants) that you connect yourself sends what it reads to the
@@ -463,6 +464,47 @@ its identity. Typing in the search box switches back to word matching.
 
 Your local network has a row of its own. **Unknown address** is
 traffic for which the system did not tell the address, or whose address is in no database.
+
+### Traffic map and route checks
+
+In the local **Countries → Map** view, turn on **Paths** for a single origin
+and one line per destination country. Line width reflects the selected
+direction's share. A separate device marker stands in for an unknown exit.
+**Check my IP** is optional and uses the [My IP](#my-ip) service only with
+your consent. A stale result or conflicting exit countries leave the origin
+at the device marker. An exit may belong to a proxy or VPN.
+
+Open **Traffic map** from the map or the commands menu. A new log starts
+when you open it. Each row is a sample of transferred bytes, with a time,
+app, interface type and peer where available. Search the log, click a country
+to filter, or press Space to pause. Scrolling down freezes the list.
+The live view keeps up to 400 rows from the last 60 seconds in memory.
+A plus sign indicates limited coverage. Pausing or inspecting a peer freezes
+that snapshot. Closing the view discards it. Privacy mode, screen sharing
+and remote windows disable the log.
+
+Select a public peer marked with a chevron. Review the numeric address and
+choose **Trace route** to send up to 24 ICMP echo requests, one per hop
+limit, with a 900 ms reply timeout each. Cancel or leave the page to stop
+after the current request. Bytewatch uses datagram sockets on macOS and Linux
+and IP Helper on Windows. No external command, DNS lookup, additional
+package or privilege prompt is involved. OS policy may block ICMP.
+
+The blue ring marks the estimated destination. Orange segments connect
+consecutive responses with known countries. Missing replies leave gaps.
+Times measure a round trip from this computer. One missing reply cannot
+establish packet loss. VPNs, load balancing and anycast can change the
+path or the apparent country. The app's existing connection may use a
+different route.
+
+**Subsea cables** adds a separate turquoise reference layer from
+[EMODnet Human Activities](https://emodnet.ec.europa.eu/geonetwork/srv/api/records/39ebe289-410b-4a5d-88a4-51bfcde538de).
+Coverage is regional. A trace cannot establish which physical cable carried
+traffic. For additional coverage, put a local WGS84 GeoJSON FeatureCollection
+named `fiber.geojson` in the Bytewatch settings directory and toggle the
+layer on. Use LineString or MultiLineString coordinates in longitude,
+latitude order, at most 2 MiB and 60,000 segments. The app reads no remote
+URLs. A warning beside the filename indicates a rejected file.
 
 ### Network Inspector
 
@@ -973,3 +1015,7 @@ The code is under the [MIT](LICENSE) license. The app also contains:
   [Unicode License](THIRD-PARTY.txt)
 - World map shapes and label points from [Natural Earth](https://www.naturalearthdata.com),
   public domain
+- Subsea cable geometry from EMODnet Human Activities, [CC BY 4.0](THIRD-PARTY.txt).
+  To rebuild the overlay, download the pinned archive listed in
+  [the converter](data/pack-fiber.py) and run `python3 data/pack-fiber.py archive.zip`.
+  The converter checks the archive's SHA-256 before reading it.

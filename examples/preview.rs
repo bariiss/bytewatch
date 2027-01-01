@@ -3,7 +3,7 @@
 //! Usage: cargo run --example preview -- OUT.png [light|dark] [WIDTHxHEIGHT] [VIEW] [LANGUAGE]
 //!
 //! VIEW is one of: apps app app-map app-inspector quality app-quality search about settings languages limit
-//! alerts alert slow small ports vpn vpn-app countries countries-map countries-zoom networks call ways menu version remote
+//! alerts alert slow small ports vpn vpn-app countries countries-map countries-zoom paths stream cables trace networks call ways menu version remote
 //! version-notice version-settings
 //! zoom history health travel sharing rates events commands processes fleet ip ip-start ip-button small-options small-selected small-empty idle settings-search
 
@@ -16,6 +16,8 @@ use bytewatch::quota::{Date, Moment};
 use bytewatch::settings::Folder;
 use bytewatch::ui::{App, Event, Family, Group, Host, IpInfo, Key};
 use std::sync::Arc;
+
+static SAMPLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -75,7 +77,11 @@ fn main() {
         folder: Folder(Some(folder.clone())),
         languages: vec![language],
         origins: Source { stamp: |_| None, origin },
-        now,
+        now: if matches!(view.as_str(), "stream" | "cables" | "trace") {
+            || Moment { seconds: 45240 + SAMPLE.load(std::sync::atomic::Ordering::Relaxed), ..now() }
+        } else {
+            now
+        },
         open_at_login: |_| Some(true),
         has_status_item: true,
         newest: || None,
@@ -141,6 +147,13 @@ fn main() {
             },
         );
     for second in 0..125 {
+        SAMPLE.store(second, std::sync::atomic::Ordering::Relaxed);
+        if matches!(view.as_str(), "stream" | "cables" | "trace") && second == 119 {
+            app.render(width, height, 1., dark);
+            app.handle(Event::Key(Key::Commands));
+            let label = app.texts().flow_map;
+            choose(&mut app, label);
+        }
         let mut total = Traffic::default();
         let mut apps = Vec::new();
         for (i, (name, via, rx, tx, habit)) in profile.iter().enumerate() {
@@ -228,11 +241,15 @@ fn main() {
     if view == "ports" {
         app.handle(Event::Key(Key::Tab));
     }
-    if matches!(view.as_str(), "countries" | "countries-map" | "countries-zoom" | "networks") {
+    if matches!(view.as_str(), "countries" | "countries-map" | "countries-zoom" | "networks" | "paths") {
         app.render(width, height, 1.0, dark);
         app.group(if view == "networks" { Group::Networks } else { Group::Countries });
-        if matches!(view.as_str(), "countries-map" | "countries-zoom") {
+        if matches!(view.as_str(), "countries-map" | "countries-zoom" | "paths") {
             app.show_country_map(true);
+            if view == "paths" {
+                app.render(width, height, 1., dark);
+                app.handle(Event::Click(if app.is_rtl() { width as f32 - 60. } else { 60. }, 149.));
+            }
             if view == "countries-zoom" {
                 app.render(width, height, 1., dark);
                 app.handle(Event::PointerMoved(width as f32 * 0.55, 180.));
@@ -347,6 +364,16 @@ fn main() {
 
     if view == "sharing" {
         app.handle(Event::Key(Key::ScreenSharing));
+    }
+    if matches!(view.as_str(), "cables" | "trace") {
+        app.render(width, height, 1., dark);
+        app.handle(Event::Click(76., 153.));
+        if view == "trace" {
+            app.render(width, height, 1., dark);
+            let y =
+                52. + (height as f32 * 0.46).clamp(156., 530.).min((width as f32 - 202.) / 2.535 + 12.) + 65.;
+            app.handle(Event::Click(175., y));
+        }
     }
     let pixels = app.render(width * 2, height * 2, 2.0, dark);
     let rgba: Vec<u8> =

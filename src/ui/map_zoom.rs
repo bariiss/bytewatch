@@ -73,7 +73,24 @@ impl Zoom {
         self.center.1 = self.center.1.clamp(edge, 1. - edge);
     }
 
-    fn scale(&mut self, layout: Layout, anchor: Point, ratio: f32) {
+    pub(super) fn pan(&mut self, layout: Layout, delta: Point) {
+        let map = self.bounds(layout);
+        self.center.0 -= delta.0 / map.w.max(1.);
+        self.center.1 -= delta.1 / map.h.max(1.);
+        self.constrain();
+    }
+
+    pub(super) fn step(&mut self, layout: Layout, action: Action) {
+        if action == Action::Reset {
+            *self = Self::default();
+            return;
+        }
+        let area = layout.map();
+        let anchor = (area.x + area.w / 2., area.y + area.h / 2.);
+        self.scale(layout, anchor, if action == Action::In { 2. } else { 0.5 });
+    }
+
+    pub(super) fn scale(&mut self, layout: Layout, anchor: Point, ratio: f32) {
         let factor = (self.factor * ratio).clamp(1., Self::MAX);
         if !factor.is_finite() || factor == self.factor {
             return;
@@ -89,6 +106,7 @@ impl Zoom {
 
 #[derive(Clone, Copy)]
 pub(super) struct MapView {
+    pub layer: Option<super::stream::Layer>,
     pub zoom: Zoom,
     pub direction: Direction,
     pub sum: u64,
@@ -183,6 +201,12 @@ impl App {
 
     /// Native windows request one more paint only while the map needs it.
     pub(crate) fn map_delay(&self) -> Option<Duration> {
+        if self.stream.as_ref().is_some_and(|s| {
+            matches!(s.extra, super::IpCheck::Waiting(_))
+                || s.trace.as_ref().is_some_and(|t| t.state == crate::platform::trace::State::Running)
+        }) {
+            return Some(Duration::from_millis(180));
+        }
         if self.navigation.motion.is_some() {
             Some(FRAME)
         } else {
@@ -229,6 +253,9 @@ impl App {
         if self.map_drag.is_some() {
             return false;
         }
+        if self.stream.is_some() {
+            return !self.sharing && self.stream_zoom(self.locate(x, y), ratio);
+        }
         self.zoom_map(self.locate(x, y), ratio)
     }
 
@@ -270,7 +297,7 @@ impl App {
 
     pub(super) fn pan_map(&mut self, at: Point) {
         let point = self.map_point(at);
-        let map = self.map_zoom.bounds(self.layout());
+        let layout = self.layout();
         let Some(drag) = &mut self.map_drag else { return };
         let (dx, dy) = (point.0 - drag.last.0, point.1 - drag.last.1);
         if !drag.moved && dx.hypot(dy) < 4. {
@@ -278,9 +305,7 @@ impl App {
         }
         drag.moved = true;
         drag.last = point;
-        self.map_zoom.center.0 -= dx / map.w.max(1.);
-        self.map_zoom.center.1 -= dy / map.h.max(1.);
-        self.map_zoom.constrain();
+        self.map_zoom.pan(layout, (dx, dy));
     }
 
     pub(super) fn finish_map_drag(&mut self, x: f32) -> Option<Response> {

@@ -26,6 +26,7 @@ mod search;
 mod shield;
 mod small;
 mod speed;
+mod stream;
 mod theme;
 mod timeline;
 mod travel;
@@ -271,6 +272,9 @@ enum Link {
     CountryMap(bool),
     MapZoom(map_zoom::Action),
     MapDirection(map_zoom::Direction),
+    Paths,
+    OpenStream,
+    StreamButton(stream::Control),
     CountrySwitchBackground,
     Alert,
     CloseAlert,
@@ -432,6 +436,8 @@ pub struct App {
     exact_connections: Option<(Grouping, Destination)>,
     /// Whether the countries view shows the map instead of the chart.
     country_map: bool,
+    paths: bool,
+    stream: Option<stream::Stream>,
     map_zoom: map_zoom::Zoom,
     navigation: map_zoom::Navigation,
     map_drag: Option<map_zoom::Drag>,
@@ -578,6 +584,8 @@ impl App {
             exact_apps: None,
             exact_connections: None,
             country_map: false,
+            paths: false,
+            stream: None,
             map_zoom: map_zoom::Zoom::default(),
             navigation: map_zoom::Navigation::default(),
             map_drag: None,
@@ -670,6 +678,7 @@ impl App {
             self.refresh_history(now);
         }
         self.record_travel(&update.reading, now);
+        self.record_stream(now, &update.reading, update.seconds);
         let sample = self.live.measured + update.seconds.max(0.001);
         self.network_transitions(now, sample, &update.reading);
         self.last_sample = Some((now, std::time::Instant::now()));
@@ -915,6 +924,9 @@ impl App {
 
     /// Chooses the kind of window. The system has to follow.
     pub fn show_small(&mut self, small: bool) -> Response {
+        if self.stream.take().is_some() {
+            self.links.clear();
+        }
         if self.settings.small_window == small && !self.small_options() {
             return Response::Redraw;
         }
@@ -956,6 +968,10 @@ impl App {
     }
 
     fn apply_settings(&mut self) {
+        if self.settings.privacy || self.is_remote() {
+            self.stream = None;
+            self.paths = false;
+        }
         self.poll_profile_network();
         if self.settings.privacy || !self.settings.monitor_outages || self.is_remote() {
             self.outages.pause();
@@ -1058,6 +1074,7 @@ impl App {
     pub fn handle(&mut self, event: Event) -> Response {
         if event == Event::Key(Key::ScreenSharing) {
             self.sharing = !self.sharing;
+            self.stream = None;
             self.menu = None;
             self.pointer = None;
             self.navigation.cancel_click();
@@ -1071,6 +1088,9 @@ impl App {
         }
         if self.sharing {
             return Response::Nothing;
+        }
+        if self.stream.is_some() {
+            return self.handle_stream(self.place(event));
         }
         if matches!(event, Event::Release(_)) && self.small_drag.take().is_some() {
             return self.change_settings();
@@ -1323,6 +1343,7 @@ impl App {
                 self.switch_map(map);
                 Response::Redraw
             }
+            Some(Command::Stream) => self.open_stream(),
             Some(Command::Settings) => self.show_settings(),
             Some(Command::Action(action)) => self.act(action),
             Some(Command::Copy(text)) => self.hand_over(text, Response::Copy),
@@ -1352,6 +1373,7 @@ impl App {
         items.push(Item { name: texts.events, command: Command::Action(Action::Events) });
         if !self.is_remote() {
             if !self.settings.privacy {
+                items.push(Item { name: texts.flow_map, command: Command::Stream });
                 items.push(Item { name: texts.health, command: Command::Action(Action::Health) });
                 items.push(Item { name: texts.travel, command: Command::Action(Action::Travel) });
                 items.push(Item { name: texts.processes, command: Command::Action(Action::Processes) });
@@ -1695,6 +1717,13 @@ impl App {
             }
             Link::Group(group) if group == self.group => self.sort_by(SortBy::Name),
             Link::Group(group) => self.group(group),
+            Link::OpenStream => return self.open_stream(),
+            Link::Paths => {
+                if !self.settings.privacy && !self.is_remote() {
+                    self.paths = !self.paths;
+                }
+            }
+            Link::StreamButton(_) => return Response::Nothing,
             Link::MapZoom(action) => self.map_action(action),
             Link::MapDirection(direction) => self.navigation.direction = direction,
             Link::CountrySwitchBackground => return Response::Nothing,
@@ -2846,6 +2875,11 @@ impl App {
         let (model, origins) = (self.frozen.as_ref().unwrap_or(&self.live), self.origins.known());
         let sort = (self.sort, self.descending);
         let pointer = self.pointer.filter(|_| !self.about && self.menu.is_none());
+        let layer = if self.stream.is_some() || (can_switch && self.country_map) {
+            self.stream_layer()
+        } else {
+            None
+        };
         let mut frame = Frame {
             canvas: &mut self.canvas,
             icons: &mut self.icons,
@@ -2866,6 +2900,15 @@ impl App {
             cursor,
             newer,
         };
+        if let (Some(stream), Some(layer)) = (&mut self.stream, layer) {
+            stream.extra.poll(self.host.now);
+            if let Some(trace) = &mut stream.trace {
+                trace.poll();
+            }
+            frame.stream_screen(stream, layer, self.ip.iter().any(|v| matches!(v, IpCheck::Waiting(_))));
+            self.links = frame.links;
+            return &self.canvas.pixels;
+        }
         if let (Some(page), Some(open)) = (&page, &self.page)
             && open.report == Some(Action::SmallOptions)
         {
@@ -2964,6 +3007,7 @@ impl App {
                 sort,
                 self.scroll,
                 Some(map_zoom::MapView {
+                    layer,
                     zoom: self.map_zoom,
                     direction,
                     sum: all.iter().map(|(_, flow)| direction.bytes(*flow)).sum(),
@@ -3046,6 +3090,7 @@ impl App {
                         sort,
                         self.scroll,
                         mapping.then(|| map_zoom::MapView {
+                            layer,
                             zoom: self.map_zoom,
                             direction,
                             sum: all.iter().map(|(_, flow)| direction.bytes(*flow)).sum(),
@@ -3116,6 +3161,9 @@ impl App {
             if mapping {
                 frame.zoom_controls(self.map_zoom.factor);
                 frame.direction_controls(self.navigation.direction);
+                if let Some(layer) = layer {
+                    frame.layer_controls(layer);
+                }
             }
         }
         if self.view == View::Traffic && selected.is_none() {
@@ -4940,6 +4988,106 @@ mod tests {
         let tip = below(&mut app);
         app.handle(Event::PointerLeft);
         assert!(tip != below(&mut app));
+    }
+
+    #[test]
+    fn traffic_log_is_bounded_filterable_and_frozen_on_inspection() {
+        use crate::platform::trace::{Hop, State};
+        use stream::Control;
+        let mut app = app(&[]);
+        assert_eq!(app.open_stream(), Response::Redraw);
+        let mut time = (app.host.now)();
+        time.seconds = 10;
+        let mut sample = Reading {
+            apps: (0..410).map(|n| usage("Mail", n, 0)).collect(),
+            complete: true,
+            ..Reading::default()
+        };
+        app.record_stream(time, &sample, 1.);
+        let log = app.stream.as_ref().unwrap();
+        assert_eq!(log.records.len(), 400);
+        assert_eq!(log.records.front().unwrap().traffic.rx, 409);
+        assert!(log.limited);
+        time.seconds += 60;
+        let mut local = usage("Local", 0, 100);
+        local.remote.as_mut().unwrap().address = [192, 168, 0, 1].into();
+        sample.apps = vec![usage("Browser", 108, 0), local];
+        app.record_stream(time, &sample, 1.);
+        assert_eq!(app.stream.as_ref().unwrap().records.len(), 2);
+        app.handle(Event::Text('B'));
+        let log = app.stream.as_ref().unwrap();
+        let (entries, flows) = log.filtered(app.language);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(flows[0].1.total.rx, 108);
+        key(&mut app, Key::Escape);
+        let tap = |app: &mut App, c| {
+            let area = link(app, &Link::StreamButton(c));
+            click(app, area);
+        };
+        tap(&mut app, Control::Fiber);
+        assert!(app.stream.as_ref().unwrap().fiber);
+        let peer = [8, 8, 8, 8].into();
+        let row = link(&mut app, &Link::StreamButton(Control::Inspect(peer)));
+        assert_eq!(
+            app.links.iter().filter(|(_, l)| matches!(l, Link::StreamButton(Control::Inspect(_)))).count(),
+            1
+        );
+        click(&mut app, row);
+        app.record_stream(time, &sample, 1.);
+        let log = app.stream.as_mut().unwrap();
+        assert_eq!(log.records.len(), 2);
+        let trace = log.trace.as_mut().unwrap();
+        assert_eq!(trace.target, peer);
+        assert_eq!(trace.state, State::Ready);
+        assert!(trace.hops.is_empty());
+        trace.hops = vec![
+            Hop { number: 1, address: Some([193, 140, 0, 1].into()), ms: Some(3.), unreachable: false },
+            Hop { number: 2, address: None, ms: None, unreachable: false },
+            Hop { number: 3, address: Some([133, 11, 0, 1].into()), ms: Some(21.), unreachable: false },
+            Hop { number: 4, address: Some(peer), ms: Some(40.), unreachable: false },
+        ];
+        trace.state = State::Reached;
+        for language in Language::ALL {
+            app.language = language;
+            app.render(560, 460, 1., true);
+            assert!(app.links.iter().any(|(_, l)| matches!(l, Link::StreamButton(Control::Back))));
+        }
+        app.language = app.system_language;
+        key(&mut app, Key::Escape);
+        tap(&mut app, Control::Pause);
+        app.record_stream(time, &sample, 1.);
+        assert_eq!(app.stream.as_ref().unwrap().records.len(), 2);
+        tap(&mut app, Control::Clear);
+        assert!(app.stream.as_ref().unwrap().records.is_empty());
+        app.stop_monitors();
+        assert!(app.stream.is_none());
+    }
+
+    #[test]
+    fn traffic_map_respects_privacy_and_never_chooses_between_conflicting_exits() {
+        use stream::Control;
+        let mut app = app(&[]);
+        let now = (app.host.now)();
+        let info = |ip: [u8; 4]| {
+            IpCheck::Finished(Some(IpInfo { public: ip.into(), local: [192, 168, 1, 1].into() }), now)
+        };
+        app.ip[0] = info([8, 8, 8, 8]);
+        assert!(app.stream_layer().unwrap().exit.is_some());
+        app.ip[1] = info([193, 140, 0, 1]);
+        assert!(app.stream_layer().unwrap().exit.is_none());
+        app.ip = [IpCheck::Idle, IpCheck::Idle];
+        app.open_stream();
+        let area = link(&mut app, &Link::StreamButton(Control::Locate));
+        click(&mut app, area);
+        assert!(app.stream.as_ref().unwrap().confirm);
+        key(&mut app, Key::Escape);
+        assert!(app.ip.iter().all(|check| matches!(check, IpCheck::Idle)));
+        key(&mut app, Key::ScreenSharing);
+        assert!(app.stream.is_none());
+        key(&mut app, Key::ScreenSharing);
+        app.settings.privacy = true;
+        assert!(app.stream_layer().is_none());
+        assert_eq!(app.open_stream(), Response::Nothing);
     }
 
     #[test]

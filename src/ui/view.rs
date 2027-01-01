@@ -1,6 +1,7 @@
 //! Draws one frame.
 
 mod map;
+mod stream;
 
 use super::layout::{CONNECTION_ROW, Layout, MARGIN, ROW};
 use super::map_zoom::{Action as ZoomAction, MapView, Zoom};
@@ -1086,7 +1087,7 @@ impl Frame<'_> {
             let left = track.x.min(controls.x).min(filters.x);
             let avoid = Rect::new(left, track.y, track.right() - left, filters.bottom() - track.y);
             let avoid = if self.canvas.mirror { self.canvas.flip(avoid) } else { avoid };
-            self.destination_map(rows, view, pointer_row, avoid)
+            self.destination_map(rows, view, pointer_row, avoid, None)
         });
         self.canvas.clip(layout.rows);
         for (index, (destination, flow)) in visible(rows, ROW, scroll, layout.rows) {
