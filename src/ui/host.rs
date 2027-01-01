@@ -87,7 +87,7 @@ pub struct Host {
     pub test_speed: fn(&std::sync::atomic::AtomicBool) -> super::Speed,
     /// What to type for the newest version. Empty when it has to be downloaded.
     pub update_command: &'static str,
-    /// Optional fixed Homebrew installer. Only invoked on explicit request.
+    /// Fixed Homebrew installer. Requires a manual click or explicit opt-in.
     pub install_update: Option<fn(Version) -> bool>,
     /// The other computer, if the window shows one.
     pub remote: Option<String>,
@@ -112,6 +112,9 @@ impl Host {
             check_dns: nothing.check_dns,
             test_speed: nothing.test_speed,
             open_at_login: nothing.open_at_login,
+            newest: nothing.newest,
+            install_update: None,
+            update_command: "",
             has_status_item: false,
             status_item_has_text: false,
             file: nothing.file,

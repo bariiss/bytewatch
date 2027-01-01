@@ -109,6 +109,8 @@ pub struct Settings {
     pub assistants: bool,
     /// Whether to ask GitHub for the newest version.
     pub new_versions: bool,
+    /// Separate consent, effective only for scheduled checks of a Homebrew installation.
+    pub auto_update: bool,
 }
 
 pub const TEXT_SIZES: [u32; 3] = [100, 115, 130];
@@ -163,6 +165,7 @@ impl Default for Settings {
             fleet_favorites: Vec::new(),
             assistants: false,
             new_versions: false,
+            auto_update: false,
         }
     }
 }
@@ -270,6 +273,7 @@ impl Settings {
                 "fleet_favorite" if this.can_save_alias(value) => this.fleet_favorites.push(value.to_owned()),
                 "answer_assistants" => this.assistants = value == "yes",
                 "look_for_new_versions" => this.new_versions = value == "yes",
+                "auto_update_homebrew" => this.auto_update = value == "yes",
                 _ => {}
             }
         }
@@ -278,6 +282,7 @@ impl Settings {
         this.limit = (limit.bytes > 0).then_some(limit);
         this.small_custom &= !this.small_apps.is_empty();
         this.profiles.finish();
+        this.auto_update &= this.new_versions;
         // Before 0.12, switching off speeds also hid the chart.
         this.menu_bar_chart = menu_chart.unwrap_or(this.menu_bar_speeds);
         this
@@ -374,6 +379,7 @@ impl Settings {
         }
         add("answer_assistants", yes(self.assistants));
         add("look_for_new_versions", yes(self.new_versions));
+        add("auto_update_homebrew", yes(self.new_versions && self.auto_update));
         out
     }
 }
@@ -478,6 +484,18 @@ mod tests {
     }
 
     #[test]
+    fn auto_update_requires_separate_consent() {
+        assert!(!Settings::default().auto_update);
+        for settings in [
+            "look_for_new_versions = yes",
+            "auto_update_homebrew = yes",
+            "look_for_new_versions = yes\nauto_update_homebrew = 1",
+        ] {
+            assert!(!Settings::read(settings).auto_update);
+        }
+    }
+
+    #[test]
     fn settings_survive_a_restart() {
         let settings = Settings {
             language: Some(Language::Urdu),
@@ -540,6 +558,7 @@ mod tests {
             fleet_favorites: vec!["web-01".into()],
             assistants: true,
             new_versions: true,
+            auto_update: true,
         };
         assert_eq!(Settings::read(&settings.write()), settings);
         assert_eq!(Settings::read(&Settings::default().write()), Settings::default());

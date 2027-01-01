@@ -4,6 +4,7 @@
 //!
 //! VIEW is one of: apps app app-map app-inspector quality app-quality search about settings languages limit
 //! alerts alert slow small ports vpn vpn-app countries countries-map countries-zoom networks call ways menu version remote
+//! version-notice version-settings
 //! zoom history health travel sharing rates events commands processes fleet ip ip-start ip-button small-options small-selected small-empty idle settings-search
 
 use bytewatch::collect::{Notice, Update};
@@ -46,11 +47,20 @@ fn main() {
         "travel" => "travel_days = 1\n",
         "rates" => "small_window = yes\nsmall_rates_only = yes\n",
         "history" => "history_days = 7\n",
-        "version" => "look_for_new_versions = yes\n",
+        "version" | "version-notice" => "look_for_new_versions = yes\n",
+        "version-settings" => "look_for_new_versions = yes\nauto_update_homebrew = yes\n",
         _ => "",
     };
     std::fs::write(folder.join(Folder::SETTINGS), format!("{settings}{more}")).expect("could not write");
-    let version = format!("newest = 99.0.0\nasked = {}\n", now().number());
+    // A synthetic next release. The preview host has no real installer.
+    let patch: u64 = env!("CARGO_PKG_VERSION_PATCH").parse().expect("numeric patch");
+    let version = format!(
+        "newest = {}.{}.{}\nasked = {}\n",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        patch + 1,
+        now().number()
+    );
     std::fs::write(folder.join(Folder::VERSION), version).expect("could not write");
     // New apps are not reported on the first day.
     let used = if matches!(view.as_str(), "alert" | "events") { 1_950_000_000u64 } else { 400_000_000 };
@@ -262,7 +272,13 @@ fn main() {
     }
     let page = matches!(
         view.as_str(),
-        "settings" | "settings-search" | "panel-settings" | "languages" | "limit" | "alerts"
+        "settings"
+            | "settings-search"
+            | "panel-settings"
+            | "languages"
+            | "limit"
+            | "alerts"
+            | "version-settings"
     );
     if page {
         app.handle(Event::Key(Key::Settings));

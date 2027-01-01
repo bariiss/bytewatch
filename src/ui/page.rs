@@ -31,6 +31,7 @@ pub enum Action {
     TextSize(u32),
     OpenAtLogin(bool),
     NewVersions(bool),
+    AutoUpdate(bool),
     KeepRunning(bool),
     MenuBarSpeeds(bool),
     MenuBarChart(bool),
@@ -164,6 +165,7 @@ pub struct State<'a> {
     pub editing: Option<(Amount, &'a str)>,
     /// `None` when the system does not support it.
     pub open_at_login: Option<bool>,
+    pub can_auto_update: bool,
     pub has_status_item: bool,
     pub status_item_has_text: bool,
     pub meter: Option<&'a Meter>,
@@ -315,6 +317,10 @@ impl Page {
         if !state.is_remote {
             let (on, help) = (settings.new_versions, Some(texts.new_versions_help));
             page.toggle(texts.new_versions, help, on, Action::NewVersions(!on));
+            if on && state.can_auto_update {
+                let auto = settings.auto_update;
+                page.toggle(texts.auto_update, Some(texts.auto_update_help), auto, Action::AutoUpdate(!auto));
+            }
         }
         if state.has_status_item {
             let choices = [true, false];

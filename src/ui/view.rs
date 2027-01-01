@@ -16,7 +16,7 @@ use crate::model::{
     AppId, Connection, Destination, Flow, OpenPort, Quality, Rate, Rating, Reach, Remote, Route, Sample,
     Series, SortBy, Traffic, UNATTRIBUTED,
 };
-use crate::newest::{State, Version};
+use crate::newest::State;
 use crate::origin::Origin;
 use crate::quota::Level;
 use crate::units::Format;
@@ -70,10 +70,10 @@ pub struct Frame<'a> {
     /// The row that the keyboard has chosen.
     pub cursor: Option<usize>,
     /// A version that is newer than this one.
-    pub newer: Option<Version>,
+    pub newer: Option<News>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Install {
     Ready,
     Running,
@@ -93,12 +93,29 @@ pub struct News {
 }
 
 impl News {
+    fn headline(self, texts: &Texts) -> String {
+        match self.install {
+            Some(Install::Failed) => texts.upgrade_failed.to_owned(),
+            Some(Install::Complete) => texts.upgrade_done.to_owned(),
+            Some(Install::Running) => texts.upgrading.to_owned(),
+            _ => match self.state {
+                Some(State::Available(version)) => fill(texts.version_available, &[&version.to_string()]),
+                _ => fill(texts.about, &[TITLE]),
+            },
+        }
+    }
+
     /// How much larger the card is.
     pub fn height(news: Option<Self>) -> f32 {
         match news {
             None => 0.0,
-            Some(Self { state: Some(State::Available(_)), command, .. }) if !command.is_empty() => 84.0,
-            Some(Self { state: Some(State::Available(_)), .. }) => 62.0,
+            Some(Self {
+                state: Some(State::Available(_)),
+                install: Some(Install::Running | Install::Complete),
+                ..
+            }) => 58.,
+            Some(Self { state: Some(State::Available(_)), .. }) => 116.,
+            Some(Self { state: Some(State::Failed | State::Current), .. }) => 62.,
             Some(_) => 36.0,
         }
     }
@@ -1478,7 +1495,7 @@ impl Frame<'_> {
         }
         if let Some((button, link)) = self.links.iter().rev().find(|(area, _)| area.contains(pointer)) {
             let name = match link {
-                Link::CloseAlert => self.texts.close,
+                Link::CloseAlert | Link::DismissUpdate => self.texts.close,
                 Link::Ways(app) if open.contains(app) => self.texts.collapse_app,
                 Link::Ways(_) => self.texts.expand_app,
                 _ => return,
@@ -1490,7 +1507,7 @@ impl Frame<'_> {
             return;
         }
         let about = match self.newer {
-            Some(version) => fill(self.texts.version_available, &[&version.to_string()]),
+            Some(news) => news.headline(self.texts),
             None => fill(self.texts.about, &[TITLE]),
         };
         let names = [
@@ -1562,6 +1579,29 @@ impl Frame<'_> {
         self.label(&text, (MARGIN, y), 12.0, t.text, Align::Left);
     }
 
+    /// Non-modal, below network alerts in priority. Only the About card can initiate an upgrade.
+    pub fn update_notice(&mut self, news: News, visible: bool) {
+        let t = self.theme;
+        // Keep the close target stationary as the installer changes state.
+        let width = (self.layout.width - 32.).clamp(100., 360.);
+        let label = self.canvas.elide(&news.headline(self.texts), bold(13.), width - 74.);
+        let y = self.layout.footer.y - 34.;
+        let card = Rect::new((self.layout.width - width) / 2., y - 21., width, 42.);
+        // Don't place a newly arrived banner over a control under the pointer.
+        if !visible && self.hovers(card) {
+            return;
+        }
+        self.card(card, 14.);
+        let close = Rect::new(card.right() - 34., y - 14., 28., 28.);
+        let color = if news.install == Some(Install::Failed) { t.poor } else { t.accent };
+        self.canvas.circle((card.x + 17., y), 4., color);
+        let text = if self.hovers(card) && !self.hovers(close) { t.on_tint } else { t.text };
+        self.label(&label, (card.x + 31., y), bold(13.), text, Align::Left);
+        self.cross((close.x + 14., y), if self.hovers(close) { t.text } else { t.muted });
+        self.links.push((card, Link::UpdateDetails));
+        self.links.push((close, Link::DismissUpdate));
+    }
+
     pub fn about(&mut self, news: Option<News>) {
         let more = News::height(news);
         let (t, texts, card) = (self.theme, self.texts, self.layout.about_card(more));
@@ -1594,9 +1634,10 @@ impl Frame<'_> {
     fn news(&mut self, news: News, (center, y): (f32, f32), room: f32) {
         let (t, texts) = (self.theme, self.texts);
         let button = |frame: &mut Self, y: f32, label: &str, link| {
-            let width = frame.button_width(label);
+            let label = frame.canvas.elide(label, 12., room - 24.);
+            let width = frame.button_width(&label);
             let area = Rect::new(center - width / 2.0, y, width, 26.0);
-            frame.button(area, label);
+            frame.button(area, &label);
             frame.links.push((area, link));
         };
         let copy_label = match news.copied {
@@ -1607,34 +1648,44 @@ impl Frame<'_> {
         let text = match news.state {
             None => return button(self, y + 2.0, texts.check_new_versions, Link::CheckVersions),
             Some(State::Available(version)) => {
-                let text = fill(texts.version_available, &[&version.to_string()]);
+                let title = if matches!(news.install, Some(Install::Complete | Install::Running)) {
+                    texts.version
+                } else {
+                    texts.version_available
+                };
+                let text = fill(title, &[&version.to_string()]);
+                let text = self.canvas.elide(&text, bold(13.), room);
                 self.label(&text, (center, y + 12.0), bold(13.0), t.on_tint, Align::Center);
-                if news.command.is_empty() {
-                    return button(self, y + 27.0, texts.open_download, Link::OpenDownload);
-                }
-                if let Some(install) = news.install {
-                    let (line, action) = match install {
-                        Install::Ready => (news.command, Some((texts.upgrade_now, Link::InstallUpdate))),
-                        Install::Failed => (texts.upgrade_failed, Some((copy_label, Link::CopyCommand))),
-                        Install::Running => ("Homebrew…", None),
-                        Install::Complete => (texts.upgrade_done, None),
-                    };
-                    let line = self.canvas.elide(line, 12., room);
-                    self.label(&line, (center, y + 34.), 12., t.muted, Align::Center);
-                    if let Some((label, link)) = action {
-                        button(self, y + 48., label, link);
+                let line = match news.install {
+                    Some(Install::Failed | Install::Running | Install::Complete) => news.headline(texts),
+                    _ => news.command.to_owned(),
+                };
+                let line = self.canvas.elide(&line, 12., room);
+                self.label(&line, (center, y + 34.), 12., t.muted, Align::Center);
+                match news.install {
+                    Some(Install::Running | Install::Complete) => return,
+                    Some(Install::Failed) => {
+                        button(self, y + 48., texts.retry, Link::InstallUpdate(version));
+                        return button(self, y + 80., copy_label, Link::CopyCommand);
                     }
-                    return;
+                    Some(Install::Ready) => {
+                        button(self, y + 48., texts.upgrade_now, Link::InstallUpdate(version))
+                    }
+                    None if news.command.is_empty() => {
+                        button(self, y + 39., texts.open_download, Link::OpenDownload)
+                    }
+                    None => button(self, y + 48., copy_label, Link::CopyCommand),
                 }
-                let command = self.canvas.elide(news.command, 11.5, room);
-                self.label(&command, (center, y + 33.0), 11.5, t.muted, Align::Center);
-                return button(self, y + 48.0, copy_label, Link::CopyCommand);
+                return button(self, y + 80., texts.check_new_versions, Link::CheckVersions);
             }
             Some(State::Checking) => texts.checking,
             Some(State::Current) => texts.newest_version,
             Some(State::Failed) => texts.no_answer,
         };
         self.label(text, (center, y + 13.0), 12.0, t.muted, Align::Center);
+        if news.state != Some(State::Checking) {
+            button(self, y + 27., texts.check_new_versions, Link::CheckVersions);
+        }
     }
 
     pub fn button_width(&self, label: &str) -> f32 {

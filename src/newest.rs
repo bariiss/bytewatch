@@ -18,14 +18,33 @@ impl Version {
     }
 
     pub fn read(text: &str) -> Option<Self> {
-        let numbers: Vec<u32> =
-            text.trim_prefix('v').split('.').map(|part| part.parse().ok()).collect::<Option<_>>()?;
-        numbers.try_into().ok().map(Self)
+        let mut parts = text.trim_prefix('v').split('.');
+        let mut numbers = [0u32; 3];
+        for number in &mut numbers {
+            let part = parts.next()?;
+            if !part.bytes().all(|b| b.is_ascii_digit()) || (part.len() > 1 && part.starts_with('0')) {
+                return None;
+            }
+            *number = part.parse().ok()?;
+        }
+        parts.next().is_none().then_some(Self(numbers))
     }
 
     /// Reads what GitHub says about the newest release.
     pub fn of_release(answer: &str) -> Option<Self> {
-        Self::read(json::parse(answer)?.get("tag_name")?.text()?)
+        let json::Value::Object(fields) = json::parse(answer)? else { return None };
+        // Reject ambiguous metadata, including duplicate tags or conflicting release flags.
+        let field = |key: &str| {
+            let mut values = fields.iter().filter(|(name, _)| name == key);
+            let (_, value) = values.next()?;
+            values.next().is_none().then_some(value)
+        };
+        if ["draft", "prerelease"].iter().any(|key| field(key) != Some(&json::Value::Bool(false))) {
+            return None;
+        }
+        let tag = field("tag_name")?.text()?;
+        let version = Self::read(tag)?;
+        (tag == format!("v{version}")).then_some(version)
     }
 }
 
@@ -55,6 +74,10 @@ pub struct Newest {
     /// While a question is open.
     answer: Option<Receiver<Option<Version>>>,
     this: Version,
+    failed: bool,
+    /// Keep these across restarts. Cached data can suppress, never authorize, an installation.
+    pub(crate) attempted: Option<Version>,
+    pub(crate) dismissed: Option<Version>,
 }
 
 impl Newest {
@@ -64,32 +87,59 @@ impl Newest {
         let answered = value("asked").and_then(|value| value.parse().ok());
         let known = value("newest").and_then(Version::read);
         let known = known.filter(|_| answered.is_some());
-        Self { ask, known, answered, asked: answered, answer: None, this: Version::current() }
+        let answered = answered.filter(|_| known.is_some());
+        Self {
+            ask,
+            known,
+            answered,
+            asked: answered,
+            answer: None,
+            this: Version::current(),
+            failed: false,
+            attempted: value("attempted").and_then(Version::read),
+            dismissed: value("dismissed").and_then(Version::read),
+        }
     }
 
     pub fn write(&self) -> Option<String> {
         let (known, answered) = (self.known?, self.answered?);
-        Some(format!("# Newest version of Bytewatch\nnewest = {known}\nasked = {answered}\n"))
+        let mut text = format!("# Newest version of Bytewatch\nnewest = {known}\nasked = {answered}\n");
+        for (key, version) in [("attempted", self.attempted), ("dismissed", self.dismissed)] {
+            if let Some(version) = version {
+                text.push_str(&format!("{key} = {version}\n"));
+            }
+        }
+        Some(text)
     }
 
     /// Asks when it is time to. Returns whether there is something new to store.
     pub fn update(&mut self, now: i64) -> bool {
-        if let Some(answer) = &self.answer {
-            let answer = answer.try_recv();
-            if answer == Err(TryRecvError::Empty) {
-                return false;
-            }
-            self.answer = None;
-            let Some(version) = answer.ok().flatten() else { return false };
-            (self.known, self.answered) = (Some(version), Some(now));
-            return true;
+        if self.answer.is_some() {
+            return self.poll(now);
         }
-        let wait = if self.answered < self.asked { HOUR } else { DAY };
-        // The clock may have been set back.
-        if self.asked.is_none_or(|asked| !(asked..asked + wait).contains(&now)) {
+        let wait = if self.failed { HOUR } else { DAY };
+        // The clock may have been set back. The timestamp on disk can be arbitrary.
+        if self.asked.is_none_or(|asked| !(0..wait).contains(&now.saturating_sub(asked))) {
             self.ask(now);
         }
         false
+    }
+
+    /// Accept an outstanding reply without scheduling another check.
+    pub(crate) fn poll(&mut self, now: i64) -> bool {
+        let Some(receiver) = &self.answer else { return false };
+        let answer = receiver.try_recv();
+        if answer == Err(TryRecvError::Empty) {
+            return false;
+        }
+        self.answer = None;
+        let Some(version) = answer.ok().flatten() else {
+            self.failed = true;
+            return false;
+        };
+        self.failed = false;
+        (self.known, self.answered, self.asked) = (Some(version), Some(now), Some(now));
+        true
     }
 
     /// Asks now, unless it already does.
@@ -105,9 +155,10 @@ impl Newest {
 
     pub fn state(&self) -> State {
         match self.known {
-            Some(version) if version > self.this => State::Available(version),
             _ if self.answer.is_some() => State::Checking,
-            Some(_) if self.answered >= self.asked => State::Current,
+            _ if self.failed => State::Failed,
+            Some(version) if version > self.this => State::Available(version),
+            Some(_) => State::Current,
             _ => State::Failed,
         }
     }
@@ -123,13 +174,26 @@ mod tests {
         let read = |text| Version::read(text).unwrap();
         assert!(read("v0.10.0") > read("0.9.1") && read("1.0.0") > read("0.99.99"));
         assert_eq!(read("v1.2.3").to_string(), "1.2.3");
-        for bad in ["", "1.2", "1.2.3.4", "v1.2.3-rc1", "1.2.-3", "latest"] {
+        for bad in
+            ["", "1.2", "1.2.3.4", "v1.2.3-rc1", "1.2.-3", "1.+2.3", "01.2.3", "1.2.4294967296", "latest"]
+        {
             assert_eq!(Version::read(bad), None, "{bad}");
         }
-        let answer = r#"{"url":"x","tag_name":"v0.11.2","assets":[]}"#;
+        let answer = r#"{"draft":false,"prerelease":false,"tag_name":"v0.11.2","assets":[]}"#;
         assert_eq!(Version::of_release(answer), Some(read("0.11.2")));
         assert_eq!(Version::of_release(r#"{"message":"rate limit"}"#), None);
         assert_eq!(Version::of_release("<html>"), None);
+        for bad in [
+            answer.replacen("false", "true", 1),
+            answer.replace("prerelease", "other"),
+            answer.replace("v0.", "0."),
+            answer.replace("v0.11.2", "v0.11.2-beta"),
+            answer.replace("false", "true"),
+            answer.replace(r#""assets":[]"#, r#""prerelease":true"#),
+            answer.replace(r#""assets":[]"#, r#""tag_name":"v9.9.9""#),
+        ] {
+            assert_eq!(Version::of_release(&bad), None);
+        }
     }
 
     fn settle(newest: &mut Newest, now: i64) -> bool {
@@ -164,6 +228,22 @@ mod tests {
         // The clock was set back.
         again.update(5);
         assert!(again.answer.is_some());
+    }
+
+    #[test]
+    fn invalid_cache_or_a_failed_recheck_cannot_report_current() {
+        for cache in ["newest = not-a-version\nasked = 0", "newest = 9.0.0\nasked = 9223372036854775807"] {
+            let mut checker = Newest::new(|| None, cache);
+            checker.update(0);
+            assert_eq!(checker.state(), State::Checking);
+            assert!(!settle(&mut checker, 0));
+            assert_eq!(checker.state(), State::Failed);
+        }
+        let mut checker = Newest::new(|| None, "newest = 0.0.1\nasked = 1");
+        assert_eq!(checker.state(), State::Current);
+        checker.ask(1);
+        assert!(!settle(&mut checker, 1));
+        assert_eq!(checker.state(), State::Failed);
     }
 
     #[test]

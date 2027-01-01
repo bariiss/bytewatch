@@ -668,16 +668,28 @@ Settings, the use of the data limit and what the alerts remember are text files 
 
 ### New versions
 
-Turn on **Tell me about new versions** in the settings, or click **Check for new versions**
-behind the **i**. Bytewatch then asks GitHub once a day which version is the newest. A dot on
-the **i** means that there is one. Standard Homebrew installations offer
-**Update with Homebrew**. This starts `brew update`, then upgrades the
-Bytewatch formula in the background. Restart Bytewatch after it succeeds.
-Other installations offer a command to copy or a download link.
-Bytewatch never starts an installation without your click.
+Open **About Bytewatch → Check for new versions** for a one-time check.
+It leaves your preferences alone. **Settings → General → Tell me about new
+versions** enables daily checks. A new stable release shows an in-app
+notice. Click it for details, or dismiss it for that version. The About
+panel remains available. Checks contact GitHub, which sees your IP address.
+They send no usage history or app names. Remote windows never check.
 
-GitHub sees your address, as with every website, but no name or number that belongs to you.
-While this is off, Bytewatch never contacts GitHub.
+On supported Homebrew installations, choose **Update with Homebrew** for
+a manual upgrade. If you also want unattended updates, turn on **Install
+updates automatically** under the daily check setting. Both settings start
+off. Enabling notifications alone does not authorize installation. Automatic
+installation requires a fresh release check on an unmetered connection.
+A cached announcement cannot trigger an automatic installation.
+
+Bytewatch refreshes Homebrew metadata, checks the official tap, stable
+version, package location and pin status, then asks Homebrew to upgrade
+only `bariiss/bytewatch/bytewatch`. Homebrew verifies the package against
+the formula checksum. Bytewatch checks the active package after installation.
+You choose when to quit and reopen the app. If the tap has not caught up
+or an upgrade fails, retry manually in About. Other installations offer a
+download link or a command to copy. Bytewatch never runs a command taken
+from a release description.
 
 ### Connection quality
 

@@ -29,6 +29,7 @@ mod speed;
 mod theme;
 mod timeline;
 mod travel;
+mod updates;
 mod view;
 
 pub use host::{Diagnostics, Family, Host, IpInfo, Network};
@@ -47,7 +48,7 @@ use crate::mcp::{self, Desk, Facts, LimitUse};
 use crate::model::{
     AppId, AppTraffic, Connection, Destination, Flow, Grouping, Model, OpenPort, Remote, SortBy, UNATTRIBUTED,
 };
-use crate::newest::{Newest, State as NewestState};
+use crate::newest::{State as NewestState, Version};
 use crate::origin::{self, Origins};
 use crate::quota::{Level, Limit, Meter, Moment, Renewal};
 use crate::remote::{Feed, Source};
@@ -275,7 +276,9 @@ enum Link {
     CloseAlert,
     CheckVersions,
     CopyCommand,
-    InstallUpdate,
+    InstallUpdate(Version),
+    UpdateDetails,
+    DismissUpdate,
     OpenDownload,
 }
 
@@ -398,10 +401,7 @@ pub struct App {
     origins: Origins,
     /// Takes the questions of AI assistants while the user allows it.
     desk: Option<Desk>,
-    /// Looks for new versions while the user wants that.
-    newest: Option<Newest>,
-    installer: Option<std::sync::mpsc::Receiver<bool>>,
-    installed: Option<bool>,
+    updates: updates::Updates,
     /// The connection to another computer, until measuring starts.
     feed: Option<Feed>,
     // Session only. Reopening the page must not repeat external requests.
@@ -495,6 +495,7 @@ impl App {
                 settings.small_apps.clear();
                 settings.small_custom = false;
             }
+            settings.auto_update = false;
             settings.history_days = 0;
             settings.travel_days = 0;
             settings.keep_events = false;
@@ -554,9 +555,7 @@ impl App {
             unsaved: 0.0,
             lookup: None,
             desk: None,
-            newest: None,
-            installer: None,
-            installed: None,
+            updates: updates::Updates::default(),
             feed: None,
             ip: [IpCheck::Idle, IpCheck::Idle],
             previous_public: [None; 2],
@@ -729,16 +728,6 @@ impl App {
             messages.clear();
         }
         messages
-    }
-
-    fn look_for_new_version(&mut self, now: i64) {
-        if let Some(newest) = &mut self.newest
-            && newest.update(now)
-            && let Some(text) = newest.write()
-            && let Err(error) = self.host.folder.save(Folder::VERSION, &text)
-        {
-            eprintln!("bytewatch: cannot store the newest version: {error}");
-        }
     }
 
     /// What assistants can ask about.
@@ -998,17 +987,7 @@ impl App {
             (_, false, _) => self.desk = None,
             _ => {}
         }
-        match (&self.newest, self.settings.new_versions) {
-            (None, true) => {
-                self.newest = Some(Newest::new(self.host.newest, &self.host.folder.load(Folder::VERSION)));
-                self.look_for_new_version((self.host.now)().number());
-            }
-            (Some(_), false) => {
-                self.newest = None;
-                self.host.folder.delete(Folder::VERSION);
-            }
-            _ => {}
-        }
+        self.configure_updates();
         match (&self.meter, self.settings.limit) {
             (None, Some(_)) => self.meter = Some(Meter::new((self.host.now)())),
             (Some(_), None) => {
@@ -1753,29 +1732,13 @@ impl App {
                     self.select(Some(app));
                 }
             }
-            Link::CheckVersions => {
-                self.settings.new_versions = true;
-                return self.change_settings();
-            }
+            Link::CheckVersions => return self.check_now(),
+            Link::UpdateDetails => self.show_about(),
+            Link::DismissUpdate => self.dismiss_update(),
             Link::CopyCommand => {
                 return self.hand_over(self.host.update_command.to_owned(), Response::Copy);
             }
-            Link::InstallUpdate => {
-                if self.is_remote() || !self.about || self.installer.is_some() || self.installed == Some(true)
-                {
-                    return Response::Nothing;
-                }
-                let (Some(run), Some(NewestState::Available(version))) =
-                    (self.host.install_update, self.newest.as_ref().map(Newest::state))
-                else {
-                    return Response::Nothing;
-                };
-                let (send, receive) = std::sync::mpsc::channel();
-                self.installer = Some(receive);
-                self.installed = None;
-                std::thread::spawn(move || send.send(run(version)));
-                return Response::Redraw;
-            }
+            Link::InstallUpdate(version) => return self.install_version(version, false),
             Link::OpenDownload => return Response::OpenDownload,
         }
         Response::Redraw
@@ -2125,6 +2088,7 @@ impl App {
             listing_languages: open.listing_languages,
             editing: open.editing.as_ref().map(|(amount, text)| (*amount, text.as_str())),
             open_at_login: (self.host.open_at_login)(None),
+            can_auto_update: self.host.install_update.is_some() && self.host.folder.0.is_some(),
             has_status_item: self.host.has_status_item,
             status_item_has_text: self.host.status_item_has_text,
             meter: self.meter.as_ref(),
@@ -2600,7 +2564,23 @@ impl App {
                 self.selected = None;
                 return Response::Redraw;
             }
-            Action::NewVersions(on) => settings.new_versions = on,
+            Action::NewVersions(on) => {
+                if self.host.remote.is_some() {
+                    return Response::Nothing;
+                }
+                settings.new_versions = on;
+                settings.auto_update &= on;
+            }
+            Action::AutoUpdate(on) => {
+                if self.host.remote.is_some()
+                    || !settings.new_versions
+                    || self.host.install_update.is_none()
+                    || self.host.folder.0.is_none()
+                {
+                    return Response::Nothing;
+                }
+                settings.auto_update = on;
+            }
             Action::OpenAtLogin(on) => {
                 (self.host.open_at_login)(Some(on));
                 return Response::Redraw;
@@ -2723,23 +2703,7 @@ impl App {
         self.show_small(false);
         self.links.clear();
         (self.about, self.copy_result, self.menu) = (true, None, None);
-        if let Some(newest) = self.newest.as_mut().filter(|newest| newest.state() == NewestState::Failed) {
-            newest.ask((self.host.now)().number());
-        }
-    }
-
-    /// What to say about new versions. Nothing in a window about another computer.
-    fn news(&self) -> Option<News> {
-        let state = self.newest.as_ref().map(Newest::state);
-        let install = self.host.install_update.map(|_| match (self.installer.is_some(), self.installed) {
-            (true, _) => view::Install::Running,
-            (false, Some(true)) => view::Install::Complete,
-            (false, Some(false)) => view::Install::Failed,
-            (false, None) => view::Install::Ready,
-        });
-        let copied = self.copy_result.map(|(_, success)| success);
-        let news = News { state, command: self.host.update_command, copied, install };
-        (!self.is_remote()).then_some(news)
+        self.dismiss_update();
     }
 
     /// Current speed of everything together, for a tooltip.
@@ -2821,15 +2785,7 @@ impl App {
     /// `system_dark` says which colors the system uses.
     pub fn render(&mut self, width: usize, height: usize, scale: f32, system_dark: bool) -> &[u32] {
         self.advance_map(std::time::Instant::now());
-        if let Some(receiver) = &self.installer {
-            match receiver.try_recv() {
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                result => {
-                    self.installed = Some(result.unwrap_or(false));
-                    self.installer = None;
-                }
-            }
-        }
+        self.poll_install();
         if self.copy_result.is_some_and(|(at, _)| at.elapsed() >= Duration::from_secs(2)) {
             self.copy_result = None;
         }
@@ -2883,10 +2839,7 @@ impl App {
             _ => None,
         };
         let (cursor, news) = (self.chosen().map(|(index, _)| index), self.news());
-        let newer = match news.and_then(|news| news.state) {
-            Some(NewestState::Available(version)) => Some(version),
-            _ => None,
-        };
+        let newer = news.filter(|news| matches!(news.state, Some(NewestState::Available(_))));
 
         let back_label = self.back_label();
         let has_search = !self.query().is_empty();
@@ -3178,6 +3131,16 @@ impl App {
                 None
             };
             frame.alert(card, origin);
+        } else if self.updates.announce()
+            && let Some(news) = news
+            && self.drag.is_none()
+            && self.menu.is_none()
+            && !self.save_error
+            && self.copy_result.is_none()
+            && !self.about
+        {
+            let visible = self.links.iter().any(|(_, link)| matches!(link, Link::UpdateDetails));
+            frame.update_notice(news, visible);
         }
         if self.drag.is_none() {
             frame.button_names(has_search, &self.open);
@@ -3623,14 +3586,14 @@ mod tests {
             ..Host::default()
         };
         let mut app = app_on(host, &["a"]);
-        assert!(app.newest.is_none() && app.news().unwrap().state.is_none());
+        assert!(app.news().unwrap().state.is_none());
         app.show_about();
         let button = link(&mut app, &Link::CheckVersions);
-        assert_eq!(click(&mut app, button), Response::SettingsChanged);
-        assert!(app.settings.new_versions && app.about);
+        assert_eq!(click(&mut app, button), Response::Redraw);
+        assert!(!app.settings.new_versions && app.about);
         for _ in 0..2000 {
             app.update(Update { reading: Reading::default(), seconds: 0.0, notice: None });
-            if path.join(Folder::VERSION).exists() {
+            if matches!(app.news().unwrap().state, Some(NewestState::Available(_))) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -3651,33 +3614,221 @@ mod tests {
         app.copy_finished(true);
         assert_eq!(app.news().unwrap().copied, Some(true));
         // Nothing behind the card can be clicked.
-        assert_eq!(app.links.len(), 1);
-
-        app.host.install_update = Some(|version| version.to_string() == "999.1.0");
-        let button = link(&mut app, &Link::InstallUpdate);
-        assert!(app.installer.is_none());
-        assert_eq!(click(&mut app, button), Response::Redraw);
-        assert_eq!(app.follow(Link::InstallUpdate), Response::Nothing);
-        for _ in 0..50 {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            app.render(560, 460, 1., true);
-            if app.installer.is_none() {
-                break;
-            }
-        }
-        assert_eq!(app.installed, Some(true));
-        assert!(!app.links.iter().any(|(_, link)| *link == Link::InstallUpdate));
-        app.host.install_update = None;
+        assert_eq!(app.links.len(), 2);
+        assert!(!path.join(Folder::VERSION).exists());
         app.host.update_command = "";
         let button = link(&mut app, &Link::OpenDownload);
         assert_eq!(click(&mut app, button), Response::OpenDownload);
-        app.about = false;
-        app.show_settings();
-        press(&mut app, Action::NewVersions(false));
-        assert!(app.newest.is_none() && !path.join(Folder::VERSION).exists());
-        std::fs::remove_dir_all(path).unwrap();
+        app.host.update_command = "brew upgrade";
+        app.host.install_update = Some(|version| version.to_string() == "999.1.0");
+        let install = Link::InstallUpdate(Version::read("999.1.0").unwrap());
+        let button = link(&mut app, &install);
+        assert_eq!(app.news().unwrap().install, Some(view::Install::Ready));
+        assert_eq!(click(&mut app, button), Response::Redraw);
+        assert_eq!(app.follow(install), Response::Nothing);
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            app.render(560, 460, 1., true);
+            if app.news().unwrap().install != Some(view::Install::Running) {
+                break;
+            }
+        }
+        assert_eq!(app.news().unwrap().install, Some(view::Install::Complete));
+        assert!(!app.links.iter().any(|(_, link)| matches!(link, Link::InstallUpdate(_))));
+        assert!(!path.join(Folder::VERSION).exists());
+        assert!(!path.join(Folder::SETTINGS).exists());
+        if path.exists() {
+            std::fs::remove_dir_all(path).unwrap();
+        }
     }
 
+    fn update_host(case: &str, auto: bool) -> Host {
+        let path = std::env::temp_dir().join(format!("bytewatch-{case}-{}", std::process::id()));
+        let folder = Folder(Some(path));
+        let settings = Settings { new_versions: true, auto_update: auto, ..Settings::default() };
+        folder.save(Folder::SETTINGS, &settings.write()).unwrap();
+        Host {
+            folder,
+            newest: || Version::read("999.2.0"),
+            update_command: "brew upgrade",
+            install_update: Some(|_| true),
+            ..Host::default()
+        }
+    }
+
+    fn settle_update(app: &mut App, metered: bool) {
+        for _ in 0..2000 {
+            let reading = Reading { metered, ..Reading::default() };
+            app.update(Update { reading, seconds: 0., notice: None });
+            let news = app.news().unwrap();
+            if news.state != Some(NewestState::Checking) && news.install != Some(view::Install::Running) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("update worker did not settle");
+    }
+
+    #[test]
+    fn version_notice_waits_until_the_pointer_leaves_its_target() {
+        let host = update_host("notice-pointer", false);
+        let mut app = App::new(Font::system().unwrap(), host.clone());
+        let visible = |app: &App| app.links.iter().any(|(_, link)| matches!(link, Link::UpdateDetails));
+        settle_update(&mut app, false);
+        app.handle(Event::PointerMoved(430., 568.));
+        app.render(860, 640, 1., true);
+        assert!(app.updates.announce());
+        assert!(!visible(&app), "pointer {:?}, footer {}", app.pointer, app.layout().footer.y);
+        app.handle(Event::PointerMoved(10., 100.));
+        let close = link(&mut app, &Link::DismissUpdate);
+        app.handle(Event::PointerMoved(close.x + 12., close.y + 12.));
+        assert_eq!(link(&mut app, &Link::DismissUpdate).x, close.x);
+        assert_eq!(click(&mut app, close), Response::Redraw);
+        assert!(!app.about && !app.updates.announce());
+        std::fs::remove_dir_all(host.folder.0.unwrap()).unwrap();
+    }
+
+    #[test]
+    fn version_notice_dismissal_is_per_release_and_auto_install_is_separate() {
+        let host = update_host("notice", false);
+        let mut app = app_on(host.clone(), &[]);
+        settle_update(&mut app, false);
+        assert_eq!(app.news().unwrap().install, Some(view::Install::Ready));
+        let close = link(&mut app, &Link::DismissUpdate);
+        assert_eq!(click(&mut app, close), Response::Redraw);
+        assert!(!app.updates.announce());
+        let mut again = app_on(host.clone(), &[]);
+        assert!(!again.updates.announce());
+        again.show_settings();
+        press(&mut again, Action::AutoUpdate(true));
+        assert!(again.settings.auto_update);
+        // The cached release alone must never authorize an installation.
+        settle_update(&mut again, false);
+        assert_eq!(again.news().unwrap().install, Some(view::Install::Ready));
+        press(&mut again, Action::NewVersions(false));
+        assert!(!again.settings.auto_update && again.news().unwrap().state.is_none());
+        assert!(again.page().unwrap().area_of(Action::AutoUpdate(true)).is_none());
+        assert!(host.folder.load(Folder::VERSION).is_empty());
+
+        let newer = update_host("next", false);
+        newer
+            .folder
+            .save(Folder::VERSION, "newest = 999.1.0\nasked = -86400\ndismissed = 999.1.0\n")
+            .unwrap();
+        let mut next = app_on(newer.clone(), &[]);
+        settle_update(&mut next, false);
+        let details = link(&mut next, &Link::UpdateDetails);
+        assert_eq!(click(&mut next, details), Response::Redraw);
+        assert!(next.about && !next.updates.announce());
+        std::fs::remove_dir_all(newer.folder.0.unwrap()).unwrap();
+        std::fs::remove_dir_all(host.folder.0.unwrap()).unwrap();
+    }
+
+    #[test]
+    fn automatic_update_waits_for_measurement_and_checks_again_next_day() {
+        let host = update_host("metered", true);
+        let mut app = App::new(Font::system().unwrap(), host.clone());
+        assert_eq!(app.news().unwrap().install, Some(view::Install::Ready));
+        settle_update(&mut app, true);
+        assert_eq!(app.news().unwrap().install, Some(view::Install::Ready));
+        app.show_about();
+        assert_eq!(app.follow(Link::CheckVersions), Response::Redraw);
+        assert_eq!(app.follow(Link::CheckVersions), Response::Nothing);
+        settle_update(&mut app, false);
+        assert_eq!(app.news().unwrap().install, Some(view::Install::Ready));
+        key(&mut app, Key::Escape);
+        app.host.now = || Moment { date: Date { day: 2, ..Date::default() }, seconds: 0 };
+        settle_update(&mut app, false);
+        assert_eq!(app.news().unwrap().install, Some(view::Install::Complete));
+        assert!(app.updates.announce());
+        let details = link(&mut app, &Link::UpdateDetails);
+        click(&mut app, details);
+        app.render(560, 460, 1., true);
+        assert!(app.about && !app.updates.announce());
+        assert!(app.links.is_empty());
+        assert_eq!(app.follow(Link::CheckVersions), Response::Nothing);
+        app.show_settings();
+        press(&mut app, Action::NewVersions(false));
+        assert!(host.folder.load(Folder::VERSION).is_empty());
+        assert_eq!(app.news().unwrap().install, Some(view::Install::Complete));
+        std::fs::remove_dir_all(host.folder.0.unwrap()).unwrap();
+    }
+
+    #[test]
+    fn automatic_update_requires_a_persistent_attempt_marker() {
+        let host = update_host("no-marker", true);
+        host.folder.save("version.txt.new", "occupied").unwrap();
+        let mut app = app_on(host.clone(), &[]);
+        settle_update(&mut app, false);
+        assert_eq!(app.news().unwrap().install, Some(view::Install::Ready));
+        assert!(app.updates.announce());
+        assert_eq!(host.folder.load("version.txt.new"), "occupied");
+        std::fs::remove_dir_all(host.folder.0.unwrap()).unwrap();
+    }
+
+    #[test]
+    fn failed_automatic_update_can_only_be_retried_manually_even_after_restart() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let mut host = update_host("retry", true);
+        host.install_update = Some(|_| CALLS.fetch_add(1, Ordering::Relaxed) > 0);
+        let mut app = app_on(host.clone(), &[]);
+        settle_update(&mut app, false);
+        assert_eq!(app.news().unwrap().install, Some(view::Install::Failed));
+        assert!(app.updates.announce());
+        let details = link(&mut app, &Link::UpdateDetails);
+        click(&mut app, details);
+        let version = Version::read("999.2.0").unwrap();
+        link(&mut app, &Link::InstallUpdate(version));
+        link(&mut app, &Link::CopyCommand);
+        assert!(host.folder.load(Folder::VERSION).contains("attempted = 999.2.0"));
+        host.now = || Moment { date: Date { day: 2, ..Date::default() }, seconds: 0 };
+        let mut again = app_on(host.clone(), &[]);
+        settle_update(&mut again, false);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        assert!(!again.updates.announce());
+        assert_eq!(again.follow(Link::InstallUpdate(version)), Response::Nothing);
+        again.show_about();
+        assert_eq!(again.follow(Link::InstallUpdate(Version::current())), Response::Nothing);
+        let retry = link(&mut again, &Link::InstallUpdate(version));
+        assert_eq!(click(&mut again, retry), Response::Redraw);
+        settle_update(&mut again, false);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(again.news().unwrap().install, Some(view::Install::Complete));
+        std::fs::remove_dir_all(host.folder.0.unwrap()).unwrap();
+    }
+
+    #[test]
+    fn one_off_check_has_no_timer_and_no_installer_on_manual_builds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CHECKS: AtomicUsize = AtomicUsize::new(0);
+        let mut app = app_on(
+            Host {
+                newest: || {
+                    CHECKS.fetch_add(1, Ordering::Relaxed);
+                    None
+                },
+                ..Host::default()
+            },
+            &[],
+        );
+        app.show_about();
+        app.follow(Link::CheckVersions);
+        settle_update(&mut app, false);
+        assert_eq!(app.news().unwrap().state, Some(NewestState::Failed));
+        assert!(app.news().unwrap().install.is_none());
+        app.host.now = || Moment { date: Date { day: 2, ..Date::default() }, seconds: 0 };
+        settle_update(&mut app, false);
+        assert_eq!(CHECKS.load(Ordering::Relaxed), 1);
+        let retry = link(&mut app, &Link::CheckVersions);
+        click(&mut app, retry);
+        settle_update(&mut app, false);
+        assert_eq!(CHECKS.load(Ordering::Relaxed), 2);
+        app.show_settings();
+        press(&mut app, Action::NewVersions(true));
+        assert!(app.page().unwrap().area_of(Action::AutoUpdate(true)).is_none());
+        assert_eq!(app.act(Action::AutoUpdate(true)), Response::Nothing);
+    }
     #[test]
     fn about_keeps_input_out_of_the_window_behind_it() {
         let mut app = app(&["a", "aa", "aaa", "aaaa", "aaaaa", "aaaaaa"]);
@@ -3711,8 +3862,7 @@ mod tests {
     fn another_computer_has_a_window_of_its_own() {
         let path = std::env::temp_dir().join(format!("bytewatch-remote-{}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
-        let ours =
-            "language = tr\nlimit_bytes = 5000\nanswer_assistants = yes\nlook_for_new_versions = yes\n";
+        let ours = "language = tr\nlimit_bytes = 5000\nanswer_assistants = yes\nlook_for_new_versions = yes\nauto_update_homebrew = yes\n";
         std::fs::write(path.join(Folder::SETTINGS), ours).unwrap();
         let host = Host {
             folder: Folder(Some(path.clone())),
@@ -3725,7 +3875,12 @@ mod tests {
         let mut app = app_on(host.clone().watching("server1", false), &["nginx"]);
         assert_eq!((app.title().as_str(), app.language), ("server1 – Bytewatch", Language::Turkish));
         assert!(app.is_remote() && !app.keeps_running() && app.news().is_none());
-        assert!(app.meter.is_none() && app.desk.is_none() && app.newest.is_none());
+        assert!(
+            app.meter.is_none()
+                && app.desk.is_none()
+                && !app.settings.new_versions
+                && !app.settings.auto_update
+        );
 
         // The last numbers stay while the connection is lost.
         let lost = Update { reading: Reading::default(), seconds: 0.0, notice: Some(Notice::ConnectionLost) };

@@ -96,50 +96,10 @@ pub fn command() -> &'static str {
     command_for(&program.unwrap_or_default().to_string_lossy())
 }
 
-/// Only offer an in-app upgrade for this formula in a known Homebrew prefix.
+mod homebrew;
+
 pub fn installer() -> Option<fn(Version) -> bool> {
-    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    brew_for(&exe)?;
-    Some(install)
-}
-
-fn brew_for(exe: &std::path::Path) -> Option<&'static str> {
-    [
-        ("/opt/homebrew", "/opt/homebrew/bin/brew"),
-        ("/usr/local", "/usr/local/bin/brew"),
-        ("/home/linuxbrew/.linuxbrew", "/home/linuxbrew/.linuxbrew/bin/brew"),
-    ]
-    .into_iter()
-    .find(|(prefix, _)| exe.starts_with(std::path::Path::new(prefix).join("Cellar/bytewatch")))
-    .map(|(_, brew)| brew)
-}
-
-fn install(target: Version) -> bool {
-    let Some(brew) =
-        std::env::current_exe().ok().and_then(|path| path.canonicalize().ok()).and_then(|exe| brew_for(&exe))
-    else {
-        return false;
-    };
-    const FORMULA: &str = "bariiss/bytewatch/bytewatch";
-    let run = |args: &[&str]| {
-        Command::new(brew)
-            .args(args)
-            .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(Stdio::null())
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-    };
-    if run(&["update"]).is_none() || run(&["upgrade", FORMULA]).is_none() {
-        return false;
-    }
-    run(&["list", "--versions", FORMULA]).is_some_and(|result| {
-        String::from_utf8_lossy(&result.stdout)
-            .split_whitespace()
-            .filter_map(Version::read)
-            .any(|v| v >= target)
-    })
+    homebrew::installer()
 }
 
 fn command_for(program: &str) -> &'static str {
@@ -159,6 +119,7 @@ mod tests {
 
     #[test]
     fn brew_is_resolved_from_the_owning_formula_only() {
+        use super::homebrew::brew_for;
         use std::path::Path;
         assert_eq!(
             brew_for(Path::new(
