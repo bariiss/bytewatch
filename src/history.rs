@@ -88,10 +88,12 @@ type Series = BTreeMap<(Date, u32), Bucket>;
 
 pub(crate) fn in_range(date: Date, days: u8, now: Moment) -> bool {
     let midnight = Moment { date, seconds: 0 };
-    (0..i64::from(days)).contains(&((now.number() - midnight.number()).div_euclid(86_400)))
+    let today = Moment { date: now.date, seconds: 0 };
+    (0..i64::from(days)).contains(&((today.number() - midnight.number()) / 86_400))
 }
 
 fn recent(date: Date, minute: u32, days: u8, now: Moment) -> bool {
+    let now = Moment { seconds: now.seconds.min(86_399), ..now };
     let then = Moment { date, seconds: minute * 60 };
     in_range(date, days, now) && (0..60).contains(&(now.number() / 60 - then.number() / 60))
 }
@@ -746,6 +748,19 @@ mod tests {
             assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
         }
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn history_leap_second_stays_in_the_last_local_minute() {
+        let now = at("2028-06-30", 1440);
+        let mut history = History::load(&Folder::default(), 7, now);
+        history.record(&sample(), at("2028-06-24", 0));
+        history.record(&sample(), at("2028-06-30", 1380));
+        history.record(&sample(), now);
+        assert_eq!(history.summary(1, now).hourly[23].rx, 40);
+        assert_eq!(history.summary(7, now).daily.len(), 2);
+        assert_eq!(history.recent(now).len(), 2);
+        assert!(!in_range(at("2028-07-01", 0).date, 1, now));
     }
 
     #[test]

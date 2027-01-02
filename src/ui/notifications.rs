@@ -69,30 +69,31 @@ impl App {
         self.change_settings()
     }
 
-    pub(super) fn deliver_alerts(&mut self, now: Moment, alerts: Vec<Alert>, messages: &mut Vec<String>) {
+    pub(super) fn deliver_alerts(
+        &mut self,
+        now: Moment,
+        alerts: Vec<Alert>,
+        messages: &mut Vec<String>,
+    ) -> Vec<Option<u64>> {
+        // Keep each target with its alert. Grouped, shortened and localized text
+        // need not equal the corresponding timeline entry.
+        let mut ids = self.timeline_alerts(now, &alerts, messages);
         let rules = &mut self.settings.alerts;
         let time = now.number();
         rules.muted.retain(|_, until| *until > time);
         if messages.is_empty() {
-            return;
+            return ids;
         }
         if (rules.quiet_calls && self.live.calls.app().is_some())
             || (rules.quiet_nights && !(7..22).contains(&(now.seconds / 3600)))
         {
             messages.clear();
-            return;
+            return Vec::new();
         }
         // The optional quota message precedes the per-app messages.
         messages.truncate(messages.len() - alerts.len());
         let mut added = 0;
-        for alert in alerts {
-            let text = notes::alert_text(
-                &alert,
-                self.language,
-                &Format { bits: self.settings.bits, ..self.language.texts().units },
-                self.settings.privacy,
-            );
-            let event = self.events.rows.iter().find(|e| e.at == now && e.message == text).map(|e| e.id);
+        for (alert, event) in alerts.into_iter().zip(ids.drain(messages.len()..)) {
             // Call alerts use a display name (e.g. FaceTime for avconferenced).
             let name = if matches!(alert.kind, Kind::Call(_)) {
                 self.live.calls.app().map_or(&alert.app, |app| &app.name)
@@ -118,7 +119,9 @@ impl App {
         // and the cumulative count, including events from later samples.
         for card in &self.alerts[self.alerts.len().saturating_sub(added)..] {
             messages.push(card.text(self.language, &self.units(), self.settings.privacy));
+            ids.push(card.event);
         }
+        ids
     }
 }
 

@@ -104,6 +104,16 @@ fn placed(size: Point, screen: RectF, saved: Option<Point>) -> RectF {
     fit(RectF { origin, size }, screen, false)
 }
 
+fn restored_frame(size: Point, screen: RectF, saved: Option<Point>) -> RectF {
+    // When displays change with the picker open, its temporary frame and
+    // the rates-only frame must both follow the new display's offset.
+    if let Some(base) = PICKER_BASE.get() {
+        picker_frame(placed(base.size, screen, saved), size, screen, true)
+    } else {
+        placed(size, screen, saved)
+    }
+}
+
 fn parse(value: &str) -> Option<Point> {
     let (x, y) = value.split_once(' ')?;
     let point = Point { x: x.parse().ok()?, y: y.parse().ok()? };
@@ -147,7 +157,7 @@ pub(super) fn restore(window: Id, remote: bool, legacy: bool) {
             parse(CStr::from_ptr(bytes).to_str().ok()?)
         });
         let saved = saved.or_else(|| legacy.then(|| offset(frame, bounds)));
-        let frame = placed(resting.unwrap_or(frame).size, bounds, saved);
+        let frame = restored_frame(resting.unwrap_or(frame).size, bounds, saved);
         RESTING.set(None);
         send!(window, c"setFrame:display:", frame => RectF, 1 => i8; ());
     }
@@ -279,6 +289,21 @@ mod tests {
         let restored = picker_frame(expanded, small.size, bounds, false);
         assert_eq!(restored.origin.y, 80.);
         assert_eq!(restored.size.y, 38.);
+    }
+
+    #[test]
+    fn small_picker_restores_the_new_displays_saved_position_after_a_screen_change() {
+        let mut old = rect(1280., 800.);
+        old.origin.x = -1280.;
+        let rates = placed(rect(290., 38.).size, old, None);
+        let picker = picker_frame(rates, rect(290., 154.).size, old, true);
+        let screen = rect(1024., 720.);
+        let saved = Point { x: 600., y: 680. };
+        let moved = restored_frame(picker.size, screen, Some(saved));
+        assert_eq!(moved.origin.y, 0.);
+        let closed = picker_frame(moved, rates.size, screen, false);
+        assert_eq!(offset(closed, screen).x, saved.x);
+        assert_eq!(offset(closed, screen).y, saved.y);
     }
 
     #[test]

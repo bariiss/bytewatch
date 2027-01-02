@@ -100,7 +100,7 @@ impl Snapshot {
                 let today = hour.date == at.date;
                 for (applies, period) in [(today, &mut totals.today), (span == 7, &mut totals.week)] {
                     if applies {
-                        period.hours += 1;
+                        period.hours += usize::from(!hour.rows.is_empty());
                         period.vpn_minutes += hour.vpn_minutes;
                         period.limited |= hour.limited;
                     }
@@ -287,7 +287,7 @@ mod tests {
     use crate::gfx::Font;
     use crate::model::{Protocol, Reading, Remote, Usage};
     use crate::settings::Folder;
-    use crate::ui::{Host, Response, outages::Day};
+    use crate::ui::{Event, Host, Key, Response, outages::Day};
 
     fn now() -> Moment {
         Moment { date: Date::read("2028-03-01").unwrap(), seconds: 3601 }
@@ -342,10 +342,57 @@ mod tests {
         }
         assert_eq!(app.act(Action::HistoryJson), Response::Copy);
         assert_eq!(app.subject(), app.history.summary(7, now()).json(7));
+        app.handle(Event::Key(Key::ScreenSharing));
+        app.refresh_history(now());
+        assert!(!report(&app));
+        assert!(app.page.as_ref().unwrap().history.periods.iter().all(|p| p.leaders.is_empty()));
+        app.handle(Event::Key(Key::ScreenSharing));
+        app.refresh_history(now());
+        assert!(report(&app));
         app.act(Action::Privacy(true));
         assert!(!report(&app));
         assert!(app.page().unwrap().area_of(Action::HistoryRefresh).is_none());
         assert!(app.page.as_ref().unwrap().history.periods.iter().all(|p| p.leaders.is_empty()));
+    }
+
+    #[test]
+    fn history_snapshot_stops_at_the_displayed_minute_after_a_clock_change() {
+        let mut app = app();
+        app.act(Action::Travel);
+        app.act(Action::TravelDays(7));
+        let mut second = sample();
+        second.apps[0].owner = Arc::new("Mail".into());
+        app.record_travel(&sample(), now());
+        app.record_travel(&second, now());
+        let later = Moment { seconds: 7199, ..now() };
+        app.record_travel(&sample(), later);
+        let snapshot = Snapshot::start(&app.travel, now(), 7);
+        let summary = snapshot.result.wait();
+        for period in [&summary.today, &summary.week] {
+            assert_eq!(period.vpn_minutes, 1);
+            assert_eq!(period.bytes, 220);
+        }
+        let refreshed = Snapshot::start(&app.travel, later, 7);
+        assert_eq!(refreshed.result.wait().today.vpn_minutes, 2);
+    }
+
+    #[test]
+    fn history_snapshot_ignores_empty_hours_and_future_compacted_minutes() {
+        let dir = std::env::temp_dir().join(format!("bytewatch-overview-gap-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("travel-2028-03-01-00.tsv"), "Bytewatch travel 1\ttrue\n").unwrap();
+        let compact = "Bytewatch travel 2\tfalse\ns0\tMail\t50\t5\ns1\tMail\t42\t1\n";
+        std::fs::write(dir.join("travel-2028-03-01-01.tsv"), compact).unwrap();
+        let mut app = app();
+        app.host.folder = Folder(Some(dir.clone()));
+        app.settings.travel_days = 7;
+        app.configure_travel(now());
+        let snapshot = Snapshot::start(&app.travel, now(), 7);
+        let summary = snapshot.result.wait();
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(!summary.error && summary.today.limited);
+        assert_eq!((summary.today.hours, summary.today.bytes), (1, 55));
     }
 
     #[test]
@@ -388,6 +435,7 @@ mod tests {
         app.outages.days.insert(now().date, Day { observed: 30, down: 0 });
         assert!(outages(&app, 1, now()).unwrap().contains("00:00:00"));
         let week = outages(&app, 7, now()).unwrap();
+        assert!(week.contains(&app.units().number("75.00%")));
         assert!(week.contains("00:02:00") && week.contains("00:00:30"));
     }
 }

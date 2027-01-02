@@ -211,4 +211,70 @@ mod tests {
         assert_eq!(app.handle(Event::Press(10., 91.)), Response::MoveWindow);
         assert!(!app.reordering_small());
     }
+
+    #[test]
+    fn small_picker_drop_uses_the_actual_selected_row_under_the_pointer() {
+        for compact in [true, false] {
+            let mut app = selected(7, false);
+            app.show_small(compact);
+            app.act(Action::SmallOptions);
+            app.page.as_mut().unwrap().small_choices.push("unselected".into());
+            let (w, h) = if compact { (290, 242) } else { (900, 600) };
+            app.render(w, h, 1., false);
+            let page = app.page().unwrap();
+            let row = |i| page.area_of(Action::SmallApp(i)).unwrap();
+            let x = row(0).x + 12.;
+            let y = |i| row(i).y + row(i).h / 2.;
+            for (dx, dy) in [(x, y(3)), (x, 18.), (-1., y(1))] {
+                app.handle(Event::Press(x, y(0)));
+                app.handle(Event::PointerMoved(x, y(1)));
+                app.handle(Event::Lift(dx, dy));
+                assert_eq!(app.settings.small_apps, ["a", "b", "c"]);
+                assert!(app.small_options());
+            }
+            app.handle(Event::Press(x, y(0)));
+            assert_eq!(app.handle(Event::Lift(x, y(2))), Response::SettingsChanged);
+            assert_eq!(app.settings.small_apps, ["b", "c", "a"]);
+        }
+    }
+
+    #[test]
+    fn small_picker_edge_scroll_does_not_repeat_on_lift() {
+        let mut app = selected(1, false);
+        app.act(Action::SmallOptions);
+        app.render(290, 110, 1., false);
+        let bottom = app.layout().page().bottom() - 4.;
+        app.handle(Event::Press(20., 82.));
+        app.handle(Event::PointerMoved(20., bottom));
+        assert_eq!(app.page.as_ref().unwrap().scroll, ROW);
+        assert_eq!(app.handle(Event::Lift(20., bottom)), Response::SettingsChanged);
+        assert_eq!(app.page.as_ref().unwrap().scroll, ROW);
+        assert_eq!(app.settings.small_apps, ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn small_picker_and_resize_drags_end_when_hidden() {
+        let mut app = selected(3, false);
+        app.act(Action::SmallOptions);
+        app.render(290, 154, 1., false);
+        for sharing in [false, true] {
+            app.handle(Event::Press(20., 82.));
+            app.handle(Event::PointerMoved(20., 120.));
+            assert_eq!(app.page.as_ref().unwrap().picker.drag, Some((0, 1)));
+            if sharing {
+                app.handle(Event::Key(Key::ScreenSharing));
+                app.handle(Event::Key(Key::ScreenSharing));
+            } else {
+                app.window_hidden();
+            }
+            assert!(app.pointer.is_none());
+            app.handle(Event::Lift(20., 120.));
+            assert_eq!(app.settings.small_apps, ["a", "b", "c"]);
+        }
+        app.handle(Event::Press(145., 149.));
+        assert!(app.small_drag.is_some());
+        app.window_hidden();
+        app.handle(Event::PointerMoved(145., 100.));
+        assert_eq!(app.small_size(), (WIDTH, height(3)));
+    }
 }

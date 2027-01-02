@@ -68,11 +68,17 @@ impl App {
     }
 
     /// Capture all threshold crossings before notification grouping or muting.
-    pub(super) fn timeline_alerts(&mut self, now: Moment, alerts: &[Alert], messages: &[String]) {
+    pub(super) fn timeline_alerts(
+        &mut self,
+        now: Moment,
+        alerts: &[Alert],
+        messages: &[String],
+    ) -> Vec<Option<u64>> {
+        let mut ids = Vec::with_capacity(messages.len());
         let (quota, apps) = messages.split_at(messages.len() - alerts.len());
         let sample = Some(self.live.measured);
         for message in quota {
-            self.events.record(now, Category::Limit, message.clone(), None, sample);
+            ids.push(self.events.record(now, Category::Limit, message.clone(), None, sample));
         }
         for (alert, message) in alerts.iter().zip(apps) {
             let name = if matches!(alert.kind, super::Kind::Call(_)) {
@@ -80,20 +86,12 @@ impl App {
             } else {
                 (!alert.app.is_empty()).then_some(alert.app.as_str())
             };
-            self.events.record(now, Category::Alert, message.clone(), name, sample);
+            ids.push(self.events.record(now, Category::Alert, message.clone(), name, sample));
         }
         if self.events.rows.front().is_some_and(|entry| entry.sample == sample) {
             self.events.save();
         }
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn notification_event(&self, message: &str) -> Option<u64> {
-        self.events
-            .rows
-            .iter()
-            .find(|entry| entry.message == message && entry.sample == Some(self.live.measured))
-            .map(|entry| entry.id)
+        ids
     }
 
     pub(crate) fn open_notification(&mut self, id: Option<u64>) -> Response {

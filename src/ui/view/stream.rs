@@ -202,13 +202,12 @@ impl Frame<'_> {
         let slots = s.minute.map(|_| s.minute_slots());
         let gap = s.minute.zip(slots).is_some_and(|(minute, slots)| !slots[(minute / 60 % 60) as usize]);
         let selected = s.trace.as_ref().and_then(|trace| {
-            stream::peers(&entries, &s.inspected_app)
-                .into_iter()
-                .find(|p| p.ip.to_canonical() == trace.target)
+            stream::peers(&entries, &s.inspected_app).into_iter().find(|p| p.ip == trace.target)
         });
         let layout = self.layout;
         let pointer = self.pointer;
-        let panel = selected.as_ref().and_then(|_| self.peer_panel());
+        let can_probe = s.minute.is_none();
+        let panel = selected.as_ref().and_then(|_| self.peer_panel(can_probe));
         if selected.is_some() {
             self.pointer = None;
         }
@@ -377,7 +376,7 @@ impl Frame<'_> {
             {
                 let line = Rect::new(list.x, top + index as f32 * LINE - scroll, list.w, LINE);
                 let active = selected.as_ref().is_some_and(|p| match row {
-                    LogRow::Sample(e) => p.latest.app == e.app && e.remote.is_some_and(|r| r.address == p.ip),
+                    LogRow::Sample(e) => p.latest.app == e.app && e.ip() == Some(p.ip),
                     LogRow::Peer(peer) => peer.ip == p.ip && peer.latest.app == p.latest.app,
                     _ => false,
                 });
@@ -392,7 +391,7 @@ impl Frame<'_> {
                 }
                 let action = match row {
                     LogRow::Sample(e) => {
-                        let ip = e.remote.map(|p| p.address).filter(|&ip| trace::allowed(ip));
+                        let ip = e.ip().filter(|&ip| trace::allowed(ip));
                         self.stream_row(line, e, hovered == Some(e.destination), ip.is_some());
                         ip.map(|ip| Control::Inspect(e.app.clone(), ip))
                     }
@@ -471,7 +470,7 @@ impl Frame<'_> {
         self.layout = layout;
         self.pointer = pointer;
         if let Some(peer) = selected {
-            self.peer_card(&peer, panel);
+            self.peer_card(&peer, panel, can_probe);
         }
         s.active_motion = active_motion;
         s.scroll = resting_scroll;

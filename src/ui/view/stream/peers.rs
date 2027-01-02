@@ -22,7 +22,7 @@ impl Frame<'_> {
                 let name = self.canvas.elide(self.app_name(&entry.app), bold(13.), right - x - 204.);
                 self.label(&name, (x, y - 8.), bold(13.), theme.text, Align::Left);
                 self.label(&format!("{ips} IP"), (x, y + 8.), 11.5, theme.muted, Align::Left);
-                self.label(self.texts.session_total, (right - 115., y - 8.), 11., theme.muted, Align::Right);
+                self.label(self.texts.transfer_both, (right - 115., y - 8.), 11., theme.muted, Align::Right);
                 self.label(
                     &self.units.bytes(traffic.sum() as f64),
                     (right - 115., y + 8.),
@@ -70,18 +70,22 @@ impl Frame<'_> {
         control
     }
 
-    pub(super) fn peer_panel(&self) -> Option<Rect> {
+    fn probe_help(&self, width: f32, can_probe: bool) -> Vec<String> {
+        if can_probe { self.canvas.wrap(self.texts.trace_help, 12., width - 40.) } else { Vec::new() }
+    }
+
+    pub(super) fn peer_panel(&self, can_probe: bool) -> Option<Rect> {
         let w = (self.layout.width - 580.).min(420.);
         if w < 360. {
             return None;
         }
         let top = self.layout.title_bar().bottom();
         let h = self.layout.footer.y - top;
-        let lines = self.canvas.wrap(self.texts.trace_help, 12., w - 40.);
+        let lines = self.probe_help(w, can_probe);
         (h >= 310. + lines.len() as f32 * 17.).then(|| Rect::new(self.layout.width - w - 12., top, w, h))
     }
 
-    pub(super) fn peer_card(&mut self, p: &stream::Peer<'_>, panel: Option<Rect>) {
+    pub(super) fn peer_card(&mut self, p: &stream::Peer<'_>, panel: Option<Rect>, can_probe: bool) {
         let (t, theme, width, height) =
             (self.texts, self.theme, self.layout.width, self.layout.footer.bottom());
         if panel.is_some() {
@@ -92,7 +96,7 @@ impl Frame<'_> {
             self.canvas.rect(Rect::new(0., 0., width, height), theme.surface, 0.74);
         }
         let w = panel.map_or((width - 32.).min(506.), |r| r.w);
-        let lines = self.canvas.wrap(t.trace_help, 12., w - 40.);
+        let lines = self.probe_help(w, can_probe);
         let h = 310. + lines.len() as f32 * 17.;
         let card = panel.unwrap_or_else(|| Rect::new((width - w) / 2., (height - h) / 2., w, h));
         self.card(card, 18.);
@@ -117,7 +121,7 @@ impl Frame<'_> {
         let col = (w - 40.) / 3.;
         self.canvas.rounded_rect(Rect::new(x, y + 68., w - 40., 57.), 10., theme.raised, 1.);
         for (i, (label, amount, color)) in [
-            (t.session_total, p.traffic.sum(), theme.text),
+            (t.transfer_both, p.traffic.sum(), theme.text),
             (t.download, p.traffic.rx, theme.download),
             (t.upload, p.traffic.tx, theme.upload),
         ]
@@ -150,16 +154,18 @@ impl Frame<'_> {
         }
         let half = (w - 50.) / 2.;
         self.chip(
-            Rect::new(x, card.bottom() - 46., half, 30.),
+            Rect::new(x, card.bottom() - 46., if can_probe { half } else { w - 40. }, 30.),
             t.done,
             false,
             Link::StreamButton(Control::Back),
         );
-        self.chip(
-            Rect::new(right - half, card.bottom() - 46., half, 30.),
-            t.flow_trace,
-            true,
-            Link::StreamButton(Control::Probe),
-        );
+        if can_probe {
+            self.chip(
+                Rect::new(right - half, card.bottom() - 46., half, 30.),
+                t.flow_trace,
+                true,
+                Link::StreamButton(Control::Probe),
+            );
+        }
     }
 }

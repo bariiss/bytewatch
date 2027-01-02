@@ -171,7 +171,11 @@ impl App {
             }
             Event::Lift(x, y) => {
                 let Some(pressed) = self.press.take() else {
-                    if self.map_drag.is_some() || self.stream_visible() || self.reordering_small() {
+                    if self.map_drag.is_some()
+                        || self.stream_visible()
+                        || self.reordering_small()
+                        || self.page.as_ref().is_some_and(|open| open.picker.drag.is_some())
+                    {
                         self.handle_event(Event::PointerMoved(x, y));
                     }
                     return self.handle_event(Event::Release(x));

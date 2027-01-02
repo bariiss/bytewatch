@@ -9,6 +9,7 @@ pub(super) struct Watch {
     last: Option<Instant>,
     stale: bool,
     manual_snapshot: bool,
+    refresh_pending: bool,
     changed: bool,
     #[cfg(any(target_os = "macos", test))]
     pub route_change: Option<(Instant, String)>,
@@ -22,6 +23,7 @@ impl Watch {
     pub(super) fn restart(&mut self) {
         self.last = None;
         self.route = None;
+        self.refresh_pending = false;
         #[cfg(any(target_os = "macos", test))]
         {
             self.route_change = None;
@@ -37,6 +39,7 @@ impl App {
     pub(super) fn lookup_ip(&mut self) {
         let lookup = self.host.public_ip;
         self.network_watch.manual_snapshot = matches!(self.network, IpCheck::Waiting(_));
+        self.network_watch.refresh_pending = false;
         self.network_watch.stale = false;
         for (previous, result) in self.previous_public.iter_mut().zip(&self.ip) {
             if let IpCheck::Finished(Some(info), _) = result {
@@ -89,10 +92,12 @@ impl App {
                     if changed && !manual {
                         self.diagnostics = IpCheck::Idle;
                         self.network_watch.stale = self.ip.iter().any(|v| !matches!(v, IpCheck::Idle));
-                        if self.settings.check_ip_on_change
-                            && !self.ip.iter().any(|v| matches!(v, IpCheck::Waiting(_)))
-                        {
-                            self.lookup_ip();
+                        if self.settings.check_ip_on_change {
+                            if self.ip.iter().any(|v| matches!(v, IpCheck::Waiting(_))) {
+                                self.network_watch.refresh_pending = true;
+                            } else {
+                                self.lookup_ip();
+                            }
                         }
                     }
                 }
@@ -108,7 +113,16 @@ impl App {
                 }
             }
         }
-        if self.network_watch.changed && !self.ip.iter().any(|v| matches!(v, IpCheck::Waiting(_))) {
+        let ready = !self.ip.iter().any(|v| matches!(v, IpCheck::Waiting(_)));
+        if ready && std::mem::take(&mut self.network_watch.refresh_pending) {
+            // All results from the previous route are obsolete. Coalesce
+            // multiple changes and compare only with the last good pair.
+            self.network_watch.changed = false;
+            if self.settings.check_ip_on_change {
+                self.ip = [IpCheck::Idle, IpCheck::Idle];
+                self.lookup_ip();
+            }
+        } else if ready && self.network_watch.changed {
             self.network_watch.changed = false;
             if !self.network_watch.stale {
                 self.remember_network((self.host.now)(), self.texts().ip_changed);

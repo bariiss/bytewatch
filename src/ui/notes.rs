@@ -164,6 +164,7 @@ impl Frame<'_> {
         const CLOSE: f32 = 26.0;
         let (t, footer) = (self.theme, self.layout.footer);
         let alert = &card.alert;
+        let card_event = card.event;
         let mut text = card.text(self.language, &self.units, self.privacy);
         if let Some(origin) = origin {
             text.push_str(" · ");
@@ -191,8 +192,8 @@ impl Frame<'_> {
             self.canvas.circle((close.x + CLOSE / 2.0, y), CLOSE / 2.0, t.raised);
         }
         self.cross((close.x + CLOSE / 2.0, y), if self.hovers(close) { t.text } else { t.muted });
-        self.links.push((card, Link::Alert));
-        self.links.push((close, Link::CloseAlert));
+        self.links.push((card, Link::Alert(card_event)));
+        self.links.push((close, Link::CloseAlert(card_event)));
     }
 }
 

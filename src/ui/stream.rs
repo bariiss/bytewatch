@@ -85,6 +85,7 @@ pub(super) enum Control {
 #[derive(Clone)]
 pub(super) struct Entry {
     pub at: Moment,
+    current_sample: bool,
     pub app: String,
     via: Vec<String>,
     pub path: String,
@@ -94,6 +95,12 @@ pub(super) struct Entry {
     pub traffic: Traffic,
     pub udp_without_peer: Traffic,
     pub seconds: f64,
+}
+
+impl Entry {
+    pub(super) fn ip(&self) -> Option<IpAddr> {
+        self.remote.map(|r| r.address.to_canonical())
+    }
 }
 
 pub(super) enum LogRow<'a> {
@@ -125,7 +132,7 @@ pub(super) fn peers<'a>(entries: &[&'a Entry], name: &str) -> Vec<Peer<'a>> {
     let mut peers = HashMap::new();
     for &e in entries.iter().filter(|e| e.app == name) {
         let Some(remote) = e.remote else { continue };
-        let ip = remote.address;
+        let ip = remote.address.to_canonical();
         let peer = peers.entry(ip).or_insert_with(|| Peer {
             latest: e,
             first: e.at,
@@ -246,7 +253,6 @@ impl Stream {
 
     fn show_minute(&mut self, seconds: u32) {
         self.minute = Some(seconds);
-        self.last = self.records.iter().find(|e| e.at.seconds == seconds).map(|e| e.at);
         self.scroll = 0.;
         self.expanded = None;
     }
@@ -279,6 +285,9 @@ impl Stream {
                 }
                 self.frame = Some(now);
             }
+        } else {
+            // Time spent in a modal must not consume the current replay minute.
+            self.frame = None;
         }
     }
 
@@ -347,8 +356,8 @@ impl Stream {
                 .entry(entry.app.as_str())
                 .or_insert_with(|| (entry, Traffic::default(), BTreeSet::new()));
             group.1 += entry.traffic;
-            if let Some(r) = entry.remote {
-                group.2.insert(r.address);
+            if let Some(ip) = entry.ip() {
+                group.2.insert(ip);
             }
         }
         let expanded = |e: &Entry| self.expanded.as_ref() == Some(&e.app);
@@ -438,6 +447,11 @@ impl Stream {
 
     fn record(&mut self, now: Moment, reading: &Reading, seconds: f64) {
         self.expire(now);
+        // Several readings can share a wall-clock second. Only the latest
+        // batch drives activity, even when it contains no matching traffic.
+        for e in self.records.iter_mut().take_while(|e| e.current_sample) {
+            e.current_sample = false;
+        }
         if !seconds.is_finite() || seconds <= 0. {
             return;
         }
@@ -466,6 +480,7 @@ impl Stream {
         for usage in incoming {
             self.records.push_front(Entry {
                 at: now,
+                current_sample: true,
                 app: usage.owner.app.name.clone(),
                 via: usage.owner.app.via.clone(),
                 path: usage.owner.path.clone(),
@@ -515,7 +530,7 @@ impl Stream {
             }
             let flow = flows.entry(e.destination).or_default();
             flow.total += e.traffic;
-            if self.last == Some(e.at) {
+            if e.current_sample {
                 flow.rate.rx += e.traffic.rx as f64 / e.seconds;
                 flow.rate.tx += e.traffic.tx as f64 / e.seconds;
             }
@@ -582,6 +597,7 @@ impl App {
         self.navigation.cancel_click();
         if let Some(s) = &mut self.stream {
             s.drag = None;
+            s.frame = None;
             s.seeking = false;
             s.confirm = false;
             s.editing = false;
@@ -657,6 +673,8 @@ impl App {
             .into_iter()
             .map(|(at, row)| Entry {
                 at,
+                // Replay filters down to a single batch of minute totals.
+                current_sample: true,
                 app: row.app.unwrap_or_default(),
                 via: Vec::new(),
                 path: String::new(),
@@ -672,7 +690,6 @@ impl App {
         self.stream = Some(Stream {
             archive: self.page.take().map(Box::new),
             scope: scope.map(Choice::Program),
-            last: Some(last),
             minute: Some(last.seconds),
             playing: records.front().is_some_and(|e| e.at != last),
             paused: true,
@@ -915,13 +932,13 @@ impl App {
                         && s.filtered(self.language)
                             .0
                             .iter()
-                            .any(|r| r.app == name && r.remote.is_some_and(|p| p.address == ip)) =>
+                            .any(|r| r.app == name && r.ip() == Some(ip)) =>
                 {
                     s.inspected_app = name;
                     s.trace = Some(Trace::new(ip));
                     self.links.clear();
                 }
-                Control::Probe => {
+                Control::Probe if s.minute.is_none() => {
                     s.remember_route();
                     if let Some(trace) = &mut s.trace {
                         s.saved_zoom.get_or_insert(s.zoom);

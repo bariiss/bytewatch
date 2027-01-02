@@ -29,6 +29,82 @@ fn button(app: &App, control: Control) -> Rect {
 }
 
 #[test]
+fn mapped_peers_share_one_card_and_keep_all_filtered_ports() {
+    let mut app = App::new(Font::system().unwrap(), Host::default());
+    app.language = Language::English;
+    app.open_stream();
+    let mut reading = sample();
+    let peer = reading.apps[1].remote.as_mut().unwrap();
+    peer.address = "::ffff:8.8.8.8".parse().unwrap();
+    peer.port = 8080;
+    app.record_stream(at(1), &reading, 1.);
+    let ip = [8, 8, 8, 8].into();
+    let s = app.stream.as_mut().unwrap();
+    s.grouping = LogMode::Apps;
+    s.expanded = Some("Mail".to_owned());
+    let entries = s.filtered(app.language).0;
+    let rows = s.rows(&entries);
+    let [LogRow::App { ips: 1, .. }, LogRow::Peer(p)] = rows.as_slice() else {
+        panic!("expected a single address for both representations");
+    };
+    assert_eq!(p.ip, ip);
+    assert_eq!(p.traffic, Traffic { rx: 57, tx: 200 });
+    assert_eq!(p.ports.len(), 2);
+    s.query = "8080".to_owned();
+    app.render(800, 650, 1., true);
+    let row = button(&app, Control::Inspect("Mail".into(), ip));
+    app.handle(Event::Click(row.x + 1., row.y + 1.));
+    app.render(800, 650, 1., true);
+    assert!(app.stream.as_ref().unwrap().inspecting());
+    assert!(app.links.iter().any(|(_, l)| *l == Link::StreamButton(Control::Probe)));
+}
+
+#[test]
+fn replay_card_stays_local_and_returns_to_the_same_minute() {
+    let mut app = App::new(Font::system().unwrap(), Host::default());
+    app.language = Language::English;
+    app.act(Action::Travel);
+    app.act(Action::TravelDays(1));
+    for seconds in [3600, 3780] {
+        app.record_travel(&sample(), at(seconds));
+    }
+    app.open_travel_interval(3600, 3660, Some("Mail"));
+    app.act(Action::TravelReplay);
+    app.render(1100, 650, 1., true);
+    let row = button(&app, Control::Inspect("Mail".into(), [8, 8, 8, 8].into()));
+    app.handle(Event::Click(row.x + 1., row.y + 1.));
+    for width in [1100, 560] {
+        app.render(width, 650, 1., true);
+        assert!(app.stream.as_ref().unwrap().inspecting());
+        assert!(!app.links.iter().any(|(_, l)| *l == Link::StreamButton(Control::Probe)));
+    }
+    let later = Instant::now() + Duration::from_secs(10);
+    app.stream.as_mut().unwrap().animate(later, false);
+    app.handle(Event::Key(Key::Escape));
+    let s = app.stream.as_mut().unwrap();
+    s.animate(later, false);
+    assert_eq!(s.minute, Some(3600));
+    s.animate(later + Duration::from_secs(1), false);
+    assert_eq!(s.minute, Some(3660));
+    assert!(s.filtered(app.language).0.is_empty());
+}
+
+#[test]
+fn latest_sample_rates_are_independent_of_wall_clock_resolution() {
+    let mut s = Stream::default();
+    let reading = sample();
+    s.record(at(42), &reading, 0.5);
+    s.record(at(42), &reading, 0.5);
+    let flow = s.filtered(Language::English).1[0].1;
+    assert_eq!(flow.total.rx, 114);
+    assert_eq!(flow.rate.rx, 114.);
+    s.record(at(42), &Reading::default(), 0.5);
+    let flow = s.filtered(Language::English).1[0].1;
+    assert_eq!(flow.total.rx, 114);
+    assert_eq!(flow.rate.rx, 0.);
+}
+
+#[test]
 fn timeline_drag_includes_gaps_and_preserves_the_hour_and_report() {
     for lang in [Language::Turkish, Language::Arabic] {
         let mut app = App::new(Font::system().unwrap(), Host::default());
